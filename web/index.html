@@ -3,7 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <!-- viewport-fit=cover lets the page paint under a phone's notch and home
-         indicator; the WeChat shell puts the content back inside the safe area. -->
+         indicator; the WeChat-style shell puts the content back inside the safe
+         area. -->
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <!--
       Tighter than the desktop build's policy in one place and looser in another:
@@ -44,7 +45,7 @@
     <link rel="stylesheet" href="./styles/harness.css" />
     <!-- Last: what a browser window needs that an Electron window did not. -->
     <link rel="stylesheet" href="./web.css" />
-    <!-- Last of all: the WeChat-style shell (rail, chat list, tabs, bubbles). -->
+    <!-- Last of all: the WeChat-style layout and skin over the existing shell. -->
     <link rel="stylesheet" href="./wechat.css" />
   </head>
   <body data-glass="off" data-web="on" data-wx-view="chats">
@@ -54,9 +55,10 @@
       1. the desktop renderer's required markup (message list, composer, search
          bar, settings/dialog anchors, hidden window controls). The renderer
          queries these by id at boot without testing for their absence, so every
-         id it wires has to exist even when the WeChat shell repaints the area.
-      2. the WeChat shell: an icon rail, a chat-list pane (会话 / 通讯录), the
-         conversation pane, the mobile tab bar and the 发现 / 我 pages.
+         id it wires has to exist even when the WeChat layout repaints the area.
+      2. the WeChat layout around the *existing* pages: an icon rail, the room
+         list as a WeChat chat list, and the conversation pane. No new page is
+         added here — the app still only has its room list and its chat view.
 
       The renderer's ids are unchanged and it finds them wherever they sit in the
       tree, so the shell is pure layout around them.
@@ -65,7 +67,7 @@
 
     <div id="app">
       <!-- Renderer compatibility chrome: the renderer wires these window controls
-           at boot, and a page has no window to control. The WeChat shell hides
+           at boot, and a page has no window to control. The WeChat layout hides
            this strip, but the elements must stay (removing them made boot throw
            on a null addEventListener). -->
       <header class="titlebar" aria-hidden="true">
@@ -80,23 +82,15 @@
       </header>
 
       <div class="app-body">
-        <!-- ── Icon rail (desktop) ─────────────────────────────────────── -->
+        <!-- ── Icon rail (desktop): the same app, WeChat's narrow left strip ── -->
         <aside class="wx-rail" id="wx-rail" aria-label="功能栏">
-          <button class="wx-rail-avatar" id="wx-rail-avatar" type="button" title="我的资料" aria-label="我的资料">
+          <button class="wx-rail-avatar" id="wx-rail-avatar" type="button" title="我的头像 / 设置" aria-label="我的头像 / 设置">
             <span class="wx-avatar wx-avatar-xl" data-avatar-self="1"></span>
           </button>
           <nav class="wx-rail-nav" aria-label="主导航">
-            <button class="wx-rail-btn" id="wx-nav-chats" type="button" title="聊天" data-wx-go="chats">
+            <button class="wx-rail-btn" id="wx-nav-chats" type="button" title="聊天">
               <span class="wx-ico" data-icon="chat"></span>
               <span class="wx-rail-tip">聊天</span>
-            </button>
-            <button class="wx-rail-btn" id="wx-nav-contacts" type="button" title="通讯录" data-wx-go="contacts">
-              <span class="wx-ico" data-icon="contacts"></span>
-              <span class="wx-rail-tip">通讯录</span>
-            </button>
-            <button class="wx-rail-btn" id="wx-nav-discover" type="button" title="发现" data-wx-go="discover">
-              <span class="wx-ico" data-icon="compass"></span>
-              <span class="wx-rail-tip">发现</span>
             </button>
           </nav>
           <div class="wx-rail-bottom">
@@ -104,90 +98,72 @@
               <span class="dot" id="conn-dot"></span>
               <span id="conn-text" class="wx-sr-only">正在连接…</span>
             </div>
-            <button class="wx-rail-btn" id="btn-settings" type="button" title="设置">
-              <span class="wx-ico" data-icon="settings"></span>
-              <span class="wx-rail-tip">设置</span>
-            </button>
-            <button class="wx-rail-btn" id="room-signout" type="button" title="退出登录">
-              <span class="wx-ico" data-icon="logout"></span>
-              <span class="wx-rail-tip">退出登录</span>
-            </button>
           </div>
           <!-- Read by the e2e suites and the shell; visually redundant with the
                avatar's tooltip, so it stays hidden but populated. -->
           <span class="wx-sr-only" id="room-account"></span>
         </aside>
 
-        <!-- ── Chat list pane: 会话 page + 通讯录 page ─────────────────── -->
+        <!-- ── The room list, dressed as WeChat's chat list ───────────── -->
         <aside class="room-sidebar wx-list" id="room-sidebar" aria-label="房间列表">
-          <section class="wx-listpage wx-chatpage" id="wx-chatpage" aria-label="微信">
-            <header class="wx-pagehead">
-              <h1 class="wx-page-title">微信</h1>
-              <div class="wx-searchbox" id="wx-chat-searchbox">
-                <span class="wx-ico" data-icon="search"></span>
-                <input
-                  id="wx-chat-search-input"
-                  type="search"
-                  placeholder="搜索"
-                  autocomplete="off"
-                  spellcheck="false"
-                  aria-label="搜索聊天"
-                />
-              </div>
-              <div class="wx-pagehead-actions">
-                <button class="wx-iconbtn" id="wx-chat-search-btn" type="button" title="搜索">
-                  <span class="wx-ico" data-icon="search"></span>
-                </button>
-                <button
-                  class="room-add wx-iconbtn"
-                  id="room-add"
-                  type="button"
-                  title="新建或加入房间"
-                  aria-label="新建或加入房间"
-                >
-                  <span class="wx-ico" data-icon="plus"></span>
-                </button>
-              </div>
-            </header>
-            <div class="wx-listscroll" id="wx-chat-scroll">
-              <!-- 小T is inserted here before #room-list by web/shim.js. -->
-              <div class="room-list" id="room-list" role="list"></div>
+          <header class="wx-pagehead">
+            <h1 class="wx-page-title">微信</h1>
+            <div class="wx-searchbox" id="wx-chat-searchbox">
+              <span class="wx-ico" data-icon="search"></span>
+              <input
+                id="wx-chat-search-input"
+                type="search"
+                placeholder="搜索"
+                autocomplete="off"
+                spellcheck="false"
+                aria-label="搜索聊天"
+              />
             </div>
-          </section>
+            <div class="wx-pagehead-actions">
+              <button class="wx-iconbtn" id="wx-chat-search-btn" type="button" title="搜索">
+                <span class="wx-ico" data-icon="search"></span>
+              </button>
+              <button
+                class="room-add wx-iconbtn"
+                id="room-add"
+                type="button"
+                title="新建或加入房间"
+                aria-label="新建或加入房间"
+              >
+                <span class="wx-ico" data-icon="plus"></span>
+              </button>
+            </div>
+          </header>
+          <div class="wx-listscroll" id="wx-chat-scroll">
+            <!-- 小T is inserted here before #room-list by web/shim.js. -->
+            <div class="room-list" id="room-list" role="list"></div>
+          </div>
 
-          <section class="wx-listpage wx-contactspage" id="wx-contactspage" aria-label="通讯录">
-            <header class="wx-pagehead">
-              <h1 class="wx-page-title">通讯录</h1>
-              <div class="wx-searchbox" id="wx-contacts-searchbox">
-                <span class="wx-ico" data-icon="search"></span>
-                <input
-                  id="wx-contacts-search-input"
-                  type="search"
-                  placeholder="搜索"
-                  autocomplete="off"
-                  spellcheck="false"
-                  aria-label="搜索联系人"
-                />
-              </div>
-              <div class="wx-pagehead-actions">
-                <button class="wx-iconbtn" id="wx-contacts-search-btn" type="button" title="搜索">
-                  <span class="wx-ico" data-icon="search"></span>
-                </button>
-                <button class="wx-iconbtn" id="wx-contacts-add" type="button" title="新建或加入房间">
-                  <span class="wx-ico" data-icon="person-add"></span>
-                </button>
-              </div>
-            </header>
-            <div class="wx-listscroll wx-contacts-scroll" id="wx-contacts-scroll">
-              <div class="wx-quicklist" id="wx-contact-quick"></div>
-              <div class="wx-contacts-body" id="wx-contacts-body"></div>
-              <p class="wx-contacts-foot" id="wx-contacts-foot"></p>
+          <!-- Who is connected right now, pushed by the room socket. The same
+               panel the web shell always had, below the chat list. -->
+          <div class="presence-panel" id="presence-panel" hidden>
+            <div class="presence-head">
+              <span class="presence-title">在线 <span class="presence-count" id="presence-count">0</span></span>
+              <button
+                class="btn btn-ghost presence-call"
+                id="presence-call"
+                type="button"
+                title="发起或加入语音/视频通话"
+              >
+                📞 通话
+              </button>
             </div>
-            <nav class="wx-index" id="wx-contact-index" aria-label="字母索引"></nav>
-          </section>
+            <div class="presence-list" id="presence-list"></div>
+          </div>
+
+          <div class="room-sidebar-foot">
+            <span class="room-account-label">当前账号</span>
+            <span class="room-account-name" id="room-account"></span>
+            <button class="room-signout" id="room-signout" type="button" title="退出登录">退出登录</button>
+          </div>
         </aside>
 
-        <!-- ── Conversation pane ──────────────────────────────────────── -->
+        <!-- ── The conversation, dressed as WeChat's chat pane ────────── -->
         <div class="chat-pane wx-chat" id="chat-pane">
           <header class="wx-chathead" id="wx-chathead">
             <button class="wx-iconbtn wx-back" id="wx-chat-back" type="button" title="返回" aria-label="返回">
@@ -195,25 +171,21 @@
             </button>
             <div class="wx-chathead-main">
               <span class="wx-chathead-title" id="titlebar-room" hidden></span>
-              <span class="wx-chathead-sub" id="wx-chat-sub"></span>
             </div>
             <div class="wx-chathead-actions">
-              <button class="wx-iconbtn" id="wx-chat-members" type="button" title="聊天信息">
-                <span class="wx-ico" data-icon="group"></span>
-              </button>
               <button class="wx-iconbtn" id="btn-search" type="button" title="搜索 (Ctrl+F)">
                 <span class="wx-ico" data-icon="search"></span>
               </button>
               <button class="wx-iconbtn room-manage" id="btn-room-manage" type="button" title="群管理" hidden>
                 <span class="wx-ico" data-icon="group"></span>
               </button>
-              <button class="wx-iconbtn" id="wx-chat-more" type="button" title="更多">
-                <span class="wx-ico" data-icon="more"></span>
+              <button class="wx-iconbtn" id="btn-settings" type="button" title="设置">
+                <span class="wx-ico" data-icon="settings"></span>
               </button>
             </div>
           </header>
 
-          <!-- Message search: the renderer wires these ids; the shell only styles
+          <!-- Message search: the renderer wires these ids; the layout only puts
                them as a bar under the conversation header. -->
           <div class="searchbar hidden" id="searchbar">
             <span aria-hidden="true">🔍</span>
@@ -240,22 +212,6 @@
               <div id="empty-text">正在连接…</div>
             </div>
           </main>
-
-          <!-- Chat info drawer: online members and the room call (web/call.js
-               fills the list; the shell only opens/closes it). -->
-          <aside class="wx-members" id="presence-panel" hidden aria-label="聊天信息">
-            <header class="wx-members-head">
-              <span class="presence-title">在线 <span class="presence-count" id="presence-count">0</span></span>
-              <button class="btn btn-ghost presence-call" id="presence-call" type="button" title="发起或加入语音/视频通话">
-                <span class="wx-ico" data-icon="phone"></span>
-                通话
-              </button>
-              <button class="wx-iconbtn" id="wx-members-close" type="button" title="关闭" aria-label="关闭聊天信息">
-                <span class="wx-ico" data-icon="close"></span>
-              </button>
-            </header>
-            <div class="presence-list" id="presence-list"></div>
-          </aside>
 
           <!-- The call's video tiles: hidden while nobody has a camera on. -->
           <section class="web-video-stage hidden" id="web-video-stage" aria-label="视频通话" tabindex="-1">
@@ -295,8 +251,8 @@
             <div class="web-call-audio" id="web-call-audio" hidden></div>
           </div>
 
-          <!-- The WeChat composer: text row over a tool row, send on the right,
-               and the ＋ panel above it on phones. -->
+          <!-- The WeChat-style composer: text row over a tool row, send on the
+               right, and the ＋ panel above it on phones. -->
           <footer class="composer" id="composer">
             <div class="composer-reply hidden" id="composer-reply">
               <div class="txt" id="reply-text"></div>
@@ -327,6 +283,9 @@
               ></textarea>
               <button class="btn btn-primary" id="btn-send" type="button" title="发送 (Enter)">发送</button>
             </div>
+            <!-- The phone ＋ panel: the composer's existing actions, WeChat's
+                 nine-grid shape. Only entries that map to an existing action
+                 are offered. -->
             <div class="wx-plus-panel hidden" id="wx-plus-panel" role="dialog" aria-label="更多功能">
               <button class="wx-plus-item" type="button" data-plus="album">
                 <span class="wx-plus-icon"><span class="wx-ico" data-icon="image"></span></span>
@@ -335,18 +294,6 @@
               <button class="wx-plus-item" type="button" data-plus="camera">
                 <span class="wx-plus-icon"><span class="wx-ico" data-icon="camera"></span></span>
                 <span>拍摄</span>
-              </button>
-              <button class="wx-plus-item" type="button" data-plus="location">
-                <span class="wx-plus-icon"><span class="wx-ico" data-icon="location"></span></span>
-                <span>位置</span>
-              </button>
-              <button class="wx-plus-item" type="button" data-plus="favorite">
-                <span class="wx-plus-icon"><span class="wx-ico" data-icon="bookmark"></span></span>
-                <span>收藏</span>
-              </button>
-              <button class="wx-plus-item" type="button" data-plus="card">
-                <span class="wx-plus-icon"><span class="wx-ico" data-icon="card"></span></span>
-                <span>个人名片</span>
               </button>
               <button class="wx-plus-item" type="button" data-plus="file">
                 <span class="wx-plus-icon"><span class="wx-ico" data-icon="file"></span></span>
@@ -368,121 +315,6 @@
             <button class="btn btn-primary" id="web-no-room-add" type="button">新建 / 加入房间</button>
           </div>
         </div>
-
-        <!-- ── Full-area pages: 发现 / 我 / 联系人资料 ─────────────────── -->
-        <section class="wx-subpage wx-discoverpage" id="wx-discoverpage" aria-label="发现">
-          <header class="wx-subpage-head">
-            <button class="wx-iconbtn wx-back" id="wx-discover-back" type="button" title="返回" aria-label="返回">
-              <span class="wx-ico" data-icon="back"></span>
-            </button>
-            <h1>发现</h1>
-          </header>
-          <div class="wx-subpage-body">
-            <div class="wx-cellgroup">
-              <button class="wx-cell" type="button" data-wx-action="call">
-                <span class="wx-cell-icon wx-tone-green"><span class="wx-ico" data-icon="phone"></span></span>
-                <span class="wx-cell-label">语音 / 视频通话</span>
-                <span class="wx-cell-note">当前房间</span>
-                <span class="wx-ico wx-cell-arrow" data-icon="forward"></span>
-              </button>
-              <button class="wx-cell" type="button" data-wx-action="presence">
-                <span class="wx-cell-icon wx-tone-blue"><span class="wx-ico" data-icon="contacts"></span></span>
-                <span class="wx-cell-label">在线成员</span>
-                <span class="wx-cell-note" id="wx-discover-presence">0</span>
-                <span class="wx-ico wx-cell-arrow" data-icon="forward"></span>
-              </button>
-            </div>
-            <div class="wx-cellgroup">
-              <button class="wx-cell" type="button" data-wx-action="search">
-                <span class="wx-cell-icon wx-tone-orange"><span class="wx-ico" data-icon="search"></span></span>
-                <span class="wx-cell-label">搜索聊天记录</span>
-                <span class="wx-cell-note">Ctrl+F</span>
-                <span class="wx-ico wx-cell-arrow" data-icon="forward"></span>
-              </button>
-            </div>
-            <div class="wx-cellgroup">
-              <button class="wx-cell" type="button" data-wx-action="settings">
-                <span class="wx-cell-icon wx-tone-gray"><span class="wx-ico" data-icon="settings"></span></span>
-                <span class="wx-cell-label">设置</span>
-                <span class="wx-ico wx-cell-arrow" data-icon="forward"></span>
-              </button>
-            </div>
-          </div>
-        </section>
-
-        <section class="wx-subpage wx-mepage" id="wx-mepage" aria-label="我">
-          <header class="wx-subpage-head">
-            <button class="wx-iconbtn wx-back" id="wx-me-back" type="button" title="返回" aria-label="返回">
-              <span class="wx-ico" data-icon="back"></span>
-            </button>
-            <h1>我</h1>
-          </header>
-          <div class="wx-subpage-body">
-            <button class="wx-me-card" id="wx-me-profile" type="button" title="更换头像">
-              <span class="wx-avatar wx-avatar-profile" data-avatar-self="1" id="wx-me-avatar"></span>
-              <span class="wx-me-copy">
-                <span class="wx-me-name" id="wx-me-name"></span>
-                <span class="wx-me-id" id="wx-me-id"></span>
-              </span>
-              <span class="wx-me-qr"><span class="wx-ico" data-icon="qr"></span></span>
-            </button>
-            <div class="wx-cellgroup">
-              <button class="wx-cell" type="button" data-wx-action="notify">
-                <span class="wx-cell-icon wx-tone-blue"><span class="wx-ico" data-icon="bell"></span></span>
-                <span class="wx-cell-label">消息通知</span>
-                <span class="wx-cell-note" id="wx-me-notify">—</span>
-                <span class="wx-ico wx-cell-arrow" data-icon="forward"></span>
-              </button>
-              <button class="wx-cell" type="button" data-wx-action="settings">
-                <span class="wx-cell-icon wx-tone-gray"><span class="wx-ico" data-icon="settings"></span></span>
-                <span class="wx-cell-label">设置</span>
-                <span class="wx-ico wx-cell-arrow" data-icon="forward"></span>
-              </button>
-              <button class="wx-cell" type="button" data-wx-action="about">
-                <span class="wx-cell-icon wx-tone-green"><span class="wx-ico" data-icon="info"></span></span>
-                <span class="wx-cell-label">关于 TCP Chat</span>
-                <span class="wx-cell-note" id="wx-me-version"></span>
-                <span class="wx-ico wx-cell-arrow" data-icon="forward"></span>
-              </button>
-            </div>
-            <div class="wx-cellgroup">
-              <button class="wx-cell wx-cell-danger" type="button" id="wx-me-signout">
-                <span class="wx-cell-label">退出登录</span>
-              </button>
-            </div>
-            <p class="wx-me-note" id="wx-me-admin" hidden>总管理员</p>
-          </div>
-        </section>
-
-        <section class="wx-subpage wx-profilepage" id="wx-profilepage" aria-label="联系人资料">
-          <header class="wx-subpage-head">
-            <button class="wx-iconbtn wx-back" id="wx-profile-back" type="button" title="返回" aria-label="返回">
-              <span class="wx-ico" data-icon="back"></span>
-            </button>
-            <h1>详细资料</h1>
-          </header>
-          <div class="wx-subpage-body" id="wx-profile-body"></div>
-        </section>
-
-        <!-- ── Mobile tab bar ─────────────────────────────────────────── -->
-        <nav class="wx-tabbar" id="wx-tabbar" aria-label="底部导航">
-          <button class="wx-tab" type="button" data-wx-go="chats">
-            <span class="wx-tab-icon"><span class="wx-ico" data-icon="chat"></span></span>
-            <span class="wx-tab-label">微信</span>
-          </button>
-          <button class="wx-tab" type="button" data-wx-go="contacts">
-            <span class="wx-tab-icon"><span class="wx-ico" data-icon="contacts"></span></span>
-            <span class="wx-tab-label">通讯录</span>
-          </button>
-          <button class="wx-tab" type="button" data-wx-go="discover">
-            <span class="wx-tab-icon"><span class="wx-ico" data-icon="compass"></span><i class="wx-tab-dot"></i></span>
-            <span class="wx-tab-label">发现</span>
-          </button>
-          <button class="wx-tab" type="button" data-wx-go="me">
-            <span class="wx-tab-icon"><span class="wx-ico" data-icon="me"></span></span>
-            <span class="wx-tab-label">我</span>
-          </button>
-        </nav>
       </div>
 
       <!-- Renderer-owned status bar: hidden on the web, but main.js writes into

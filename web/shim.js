@@ -3900,9 +3900,19 @@ async function promptNotificationPermission(force) {
 
 /** Schedule the prompt a beat after the UI that triggered it has settled. */
 function scheduleNotificationPrompt(force, delay) {
-  setTimeout(() => {
+  /* The permission prompt is a modal overlay; if the account already opened a
+     dialog (add room / 群管理 / settings) the prompt would appear on top of it
+     and swallow the dialog's own buttons. Wait for the overlays to close first,
+     then ask. */
+  const show = (attempt) => {
+    const overlayOpen = Boolean(document.querySelector('.web-gate.web-modal, .modal-mask'))
+    if (overlayOpen && attempt < 60) {
+      setTimeout(() => show(attempt + 1), 1000)
+      return
+    }
     void promptNotificationPermission(force)
-  }, typeof delay === 'number' ? delay : 800)
+  }
+  setTimeout(() => show(0), typeof delay === 'number' ? delay : 800)
 }
 
 /* ------------------------------------------------------------------ */

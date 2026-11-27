@@ -18,8 +18,6 @@
  * client, which keeps a list of unseen accounts readable.
  */
 
-import { iconSvg } from './icons.js'
-
 const PALETTE = [
   '#5b8def', '#57c07a', '#f0a04b', '#e8684a', '#7b68ee',
   '#2fb5c5', '#d977b8', '#8a9b6e', '#e6b422', '#6086a8',
@@ -46,7 +44,6 @@ const state = {
   contacts: [],
   /** roomId → [{ name, avatar }] (co-members only; self is added when painting) */
   roomMembers: new Map(),
-  roomCounts: new Map(),
   loaded: false,
   loadedAt: 0,
   inflight: null,
@@ -66,7 +63,7 @@ function emitChange(reason) {
   }
 }
 
-/** Subscribe to "the avatar data changed" (contacts page rerenders on it). */
+/** Subscribe to "the avatar data changed". */
 export function onAvatarsChange(handler) {
   if (typeof handler !== 'function') return () => {}
   changeHandlers.add(handler)
@@ -243,7 +240,6 @@ function applyContacts(payload) {
   contacts.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 
   const roomMembers = new Map()
-  const roomCounts = new Map()
   const source = payload && payload.roomMembers && typeof payload.roomMembers === 'object' ? payload.roomMembers : {}
   for (const [room, rows] of Object.entries(source)) {
     if (typeof room !== 'string' || !Array.isArray(rows)) continue
@@ -255,13 +251,11 @@ function applyContacts(payload) {
       if (avatar) avatars.set(row.name.toLowerCase(), avatar)
     }
     roomMembers.set(room, members)
-    roomCounts.set(room, members.length + 1 < 0 ? 0 : members.length + 1)
   }
 
   state.contacts = contacts
   state.avatars = avatars
   state.roomMembers = roomMembers
-  state.roomCounts = roomCounts
   state.loaded = true
   state.loadedAt = Date.now()
 }
@@ -336,7 +330,7 @@ export async function setSelfAvatar(dataUrl) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Queries used by the shell and the contacts page                     */
+/* Queries                                                            */
 /* ------------------------------------------------------------------ */
 
 export function selfName() {
@@ -345,37 +339,6 @@ export function selfName() {
 
 export function selfAvatar() {
   return state.selfAvatar
-}
-
-export function contactsList() {
-  return state.contacts.slice()
-}
-
-export function roomMemberNames(roomId) {
-  const members = state.roomMembers.get(roomId) || []
-  return members.map((member) => member.name)
-}
-
-export function roomMemberCount(roomId) {
-  const count = state.roomCounts.get(roomId)
-  if (typeof count === 'number') return count
-  return 0
-}
-
-export function contactsLoaded() {
-  return state.loaded
-}
-
-/** Who shares each room with the account: roomId → contact names. */
-export function contactsByRoom() {
-  const map = new Map()
-  for (const contact of state.contacts) {
-    for (const roomId of contact.sharedRooms) {
-      if (!map.has(roomId)) map.set(roomId, [])
-      map.get(roomId).push(contact.name)
-    }
-  }
-  return map
 }
 
 /* ------------------------------------------------------------------ */
@@ -410,13 +373,3 @@ export function installAvatars() {
 }
 
 export { BOT_AVATAR, BOT_NAME }
-
-/** Replace one avatar image element's mark with the group-collage path. */
-export function botAvatarUrl() {
-  return BOT_AVATAR
-}
-
-/** A tiny preview block for the "add avatar" dialog: icon + two lines. */
-export function avatarIconSvg(name) {
-  return iconSvg(name)
-}

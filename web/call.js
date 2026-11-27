@@ -108,9 +108,9 @@ function renderPresence() {
   if (!panel || !list) return
   const members = state.presence
   if (count) count.textContent = String(members.length)
-  /* The online panel is the chat-info drawer in the WeChat shell: it stays
-     closed until the conversation header asks for it. Filling the list while it
-     is closed keeps the first open instant. */
+  /* The online panel is the socket's live state; it hides when nobody is
+     connected (and when there is no room, because the list is empty then). */
+  panel.hidden = members.length === 0
   list.replaceChildren()
   if (members.length === 0) return
   for (const member of members) {

@@ -3009,6 +3009,127 @@ body[data-web='on'] .wx-tabbar {
 }
 
 /* ------------------------------------------------------------------ */
+/* Re-scoped shell: WeChat layout/skin over the existing two views     */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The shell only dresses the page the app always had: the room list (as
+ * WeChat's chat list) and the chat view (as WeChat's conversation). No extra
+ * pages exist below, so the rules that used to lay out 通讯录 / 发现 / 我 are
+ * simply unused; these rules finish the two-view layout.
+ */
+
+/* Rail: avatar, the chat view and the connection dot are all the app has. */
+body[data-web='on'] .wx-rail-nav {
+  margin-top: 4px;
+}
+
+body[data-web='on'] .wx-rail-bottom .wx-rail-status {
+  margin-top: 4px;
+}
+
+/* Settings dialog: the avatar row the avatar feature adds to it. */
+body[data-web='on'] .wx-avatar-setting {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+body[data-web='on'] .wx-avatar-setting-preview {
+  width: 52px;
+  height: 52px;
+  border-radius: 6px;
+  font-size: 20px;
+}
+
+body[data-web='on'] .wx-avatar-setting-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+body[data-web='on'] .wx-avatar-setting-copy .caption {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--wx-text-caption);
+}
+
+@media (max-width: 720px) {
+  /* The existing search / 群管理 / 设置 entries stay available in the phone's
+     conversation header. */
+  body[data-web='on'] #btn-search,
+  body[data-web='on'] #btn-room-manage,
+  body[data-web='on'] #btn-settings {
+    display: inline-flex !important;
+  }
+
+  /* The room-list search opens in the header; the shell toggles the class on the
+     sidebar itself now that there is no separate 微信 page wrapper. */
+  body[data-web='on'] .room-sidebar.wx-searching .wx-pagehead {
+    justify-content: flex-start;
+    padding-left: 12px;
+  }
+
+  body[data-web='on'] .room-sidebar.wx-searching .wx-page-title {
+    display: none;
+  }
+
+  body[data-web='on'] .room-sidebar.wx-searching .wx-searchbox {
+    display: flex;
+    position: static;
+    flex: 1 1 auto;
+    height: 32px;
+    margin-right: 4px;
+  }
+
+  body[data-web='on'] .room-sidebar.wx-searching .wx-pagehead-actions .room-add {
+    display: none;
+  }
+
+  body[data-web='on'] .room-sidebar.wx-searching #wx-chat-search-btn {
+    display: inline-flex;
+  }
+
+  /* No bottom tab bar to leave room for. */
+  body[data-web='on'] .room-list {
+    padding-bottom: 8px;
+  }
+
+  body[data-web='on'] .wx-listscroll {
+    padding-bottom: 4px;
+  }
+
+  body[data-web='on'] .wx-plus-panel {
+    grid-template-columns: repeat(4, 1fr);
+  }
+
+  /* The room row's remove control stays where it always was on a phone; leave
+     it room on the right so the WeChat time / 群主 badge do not sit under it. */
+  body[data-web='on'] .room-item-main {
+    padding-right: 24px;
+  }
+
+  body[data-web='on'] .room-item-del {
+    display: inline-flex !important;
+    opacity: 1;
+    right: 8px;
+    width: 24px;
+    height: 24px;
+  }
+
+  body[data-web='on'] .room-item-time {
+    position: relative;
+    z-index: 1;
+  }
+
+  /* The existing online panel keeps its place under the chat list on a phone. */
+  body[data-web='on'] .presence-panel {
+    max-height: 160px;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Popover menu (conversation ⋯)                                       */
 /* ------------------------------------------------------------------ */
 

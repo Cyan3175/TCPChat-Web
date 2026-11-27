@@ -1,12 +1,17 @@
 /**
- * The WeChat shell: view state, the icon rail / bottom tabs, the conversation
- * header, the ＋ panel, the 我 page and the avatar upload flow.
+ * The WeChat-style layout and skin for the existing shell.
+ *
+ * This module only arranges and paints the pages the app already had: the room
+ * list becomes WeChat's chat list, the chat view becomes WeChat's conversation
+ * pane, and on phones the same two views become full-screen pages (list, then
+ * conversation with a back button). It does not add pages or new functional
+ * surfaces — settings, search, room management, calls, the emoji panel and the
+ * composer all keep their original controls and handlers.
  *
  * It sits between the existing web shim (which owns rooms, messages and the
- * socket) and the DOM: it never talks to the Worker directly except through the
- * small `window.tcpchat` extensions, and it never re-implements room opening —
- * clicking a chat row still goes through the shim's own handler, and the shell
- * reacts to `room-changed` instead. That keeps one code path for switching rooms.
+ * socket) and the DOM: switching rooms still goes through the shim's own
+ * handlers, and the shell reacts to `room-changed` instead of duplicating the
+ * logic.
  */
 
 import { fillIcons, iconSvg } from './icons.js'
@@ -14,28 +19,14 @@ import {
   installAvatars,
   refreshAvatars,
   refreshSocial,
-  refreshSelfProfile,
-  selfName,
-  contactsLoaded,
-  roomMemberCount,
-  avatarUrlFor,
-  onAvatarsChange,
   setSelfAvatar,
 } from './avatars.js'
-import {
-  installContacts,
-  refreshContactsPage,
-  openContactProfile,
-  hideContactSheet,
-  setContactsSearch,
-} from './contacts.js'
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
 /* ------------------------------------------------------------------ */
 
 const $ = (id) => document.getElementById(id)
-const qs = (selector) => document.querySelector(selector)
 const qsa = (selector) => Array.from(document.querySelectorAll(selector))
 
 function isMobile() {
@@ -44,7 +35,7 @@ function isMobile() {
 
 let toastTimer = null
 
-/** A renderer-independent toast in the same visual language as the app's. */
+/** A small toast in the app's visual language (the renderer has its own). */
 export function wxToast(text, bad = false, timeout = 3200) {
   const box = $('toasts')
   if (!box || !text) return
@@ -57,7 +48,6 @@ export function wxToast(text, bad = false, timeout = 3200) {
     node.classList.add('is-out')
     setTimeout(() => node.remove(), 220)
   }, timeout)
-  /* Never let toasts stack up forever when a burst of failures arrives. */
   const all = box.querySelectorAll('.toast')
   if (all.length > 3) all[0].remove()
 }
@@ -67,49 +57,18 @@ function tcpchat() {
 }
 
 /* ------------------------------------------------------------------ */
-/* View state                                                          */
+/* View state: the two existing views, list and conversation           */
 /* ------------------------------------------------------------------ */
 
-/** chats | contacts | discover | me | chat | profile */
+/** 'chats' | 'chat' */
 let view = 'chats'
-/** Where a mobile back button returns to. */
-let backView = 'chats'
 
-export function currentView() {
-  return view
-}
-
-/**
- * Switch the shell's page.
- * @param {'chats'|'contacts'|'discover'|'me'|'chat'|'profile'} next
- */
+/** Switch which of the two existing views a phone shows. */
 export function go(next) {
-  if (!next) return
-  const previous = view
-  if (next !== 'chat' && next !== 'profile') backView = next
+  if (next !== 'chats' && next !== 'chat') return
   view = next
   document.body.dataset.wxView = next
-  if (next === 'contacts') refreshContactsPage()
-  if (next === 'me') paintMePage()
-  if (next === 'discover') paintDiscoverPage()
-  if (next !== 'profile') closeProfile()
-  hideContactSheet()
-  if (next === 'chats') {
-    /* Coming back to the list: get the badge state and previews fresh. */
-    void refreshSocial({ maxAgeMs: 15000 })
-  }
-  if (previous === 'discover' && next !== 'discover') {
-    /* nothing to unwind */
-  }
-}
-
-function toggleSearch(rowId, button) {
-  const row = $(rowId)
-  if (!row) return
-  const open = row.classList.toggle('is-open')
-  if (button) button.setAttribute('aria-expanded', open ? 'true' : 'false')
-  const input = row.querySelector('input')
-  if (open && input) input.focus()
+  if (next === 'chats') void refreshSocial({ maxAgeMs: 15000 })
 }
 
 /* ------------------------------------------------------------------ */
@@ -118,69 +77,26 @@ function toggleSearch(rowId, button) {
 
 let botMode = false
 let activeRoom = ''
-let presenceCount = 0
-let canManage = false
-let wxSettings = null
-
-/** A short placeholder is all a phone input row can show; the desktop keeps the
-    renderer's full hint (the e2e suite checks it there). */
-function paintComposerPlaceholder() {
-  const input = $('composer-input')
-  if (!input) return
-  if (!isMobile()) return
-  const tcp = tcpchat()
-  const bot = Boolean(tcp && tcp.rooms && tcp.rooms.isBot && tcp.rooms.isBot())
-  if (input.disabled) {
-    if (!bot) input.placeholder = '先新建或加入一个房间'
-    return
-  }
-  input.placeholder = '输入消息'
-}
 
 function paintChatHeader() {
   const title = $('titlebar-room')
-  const sub = $('wx-chat-sub')
   const tcp = tcpchat()
   if (!title || !tcp) return
-  const current = tcp.account && tcp.account.current ? tcp.account.current() : null
   botMode = Boolean(tcp.rooms && tcp.rooms.isBot && tcp.rooms.isBot())
   activeRoom = tcp.rooms && tcp.rooms.active ? tcp.rooms.active() : ''
-  canManage = Boolean(tcp.rooms && tcp.rooms.canManage && tcp.rooms.canManage())
   if (botMode) {
     title.textContent = '小T'
     title.hidden = false
-    if (sub) sub.textContent = '本地好友 · AI'
-    document.body.dataset.chatKind = 'friend'
     return
   }
   if (!activeRoom) {
     title.textContent = ''
     title.hidden = true
-    if (sub) sub.textContent = ''
     return
   }
   const roomTitle = (tcp.rooms && tcp.rooms.title && tcp.rooms.title(activeRoom)) || ''
   title.textContent = roomTitle
   title.hidden = roomTitle === ''
-  document.body.dataset.chatKind = 'group'
-  if (sub) {
-    const members = roomMemberCount(activeRoom)
-    const pieces = []
-    if (members > 0) pieces.push(members + ' 位成员')
-    if (presenceCount > 0) pieces.push('在线 ' + presenceCount)
-    sub.textContent = pieces.length ? pieces.join(' · ') : current ? '' : ''
-  }
-}
-
-function openMembersDrawer() {
-  const panel = $('presence-panel')
-  if (!panel) return
-  panel.hidden = false
-}
-
-function closeMembersDrawer() {
-  const panel = $('presence-panel')
-  if (panel) panel.hidden = true
 }
 
 /* ------------------------------------------------------------------ */
@@ -236,7 +152,7 @@ function filterChatList(rawQuery) {
 }
 
 /* ------------------------------------------------------------------ */
-/* ＋ panel and the extra composer actions                             */
+/* ＋ panel: the composer's existing actions in WeChat's grid shape     */
 /* ------------------------------------------------------------------ */
 
 function closePlusPanel() {
@@ -248,7 +164,6 @@ function togglePlusPanel() {
   if (!panel) return
   const willOpen = panel.classList.contains('hidden')
   if (willOpen) {
-    /* Only one floating composer panel at a time. */
     const emoji = $('emoji-panel')
     if (emoji && !emoji.classList.contains('hidden')) $('btn-emoji')?.click()
     panel.classList.remove('hidden')
@@ -273,18 +188,14 @@ async function pickAndSendFiles(kind) {
     const result = await tcp.chat.sendFiles(files, typeof kind === 'number' ? kind : 0)
     const results = Array.isArray(result && result.results) ? result.results : []
     const failed = results.find((row) => row && row.ok === false)
-    if (failed) {
-      wxToast(failed.error || '发送失败', true)
-    } else {
-      wxToast('已发送 ' + files.length + ' 个文件')
-    }
+    if (failed) wxToast(failed.error || '发送失败', true)
+    else wxToast('已发送 ' + files.length + ' 个文件')
   } catch (err) {
     wxToast(err && err.message ? err.message : '发送失败', true)
   }
 }
 
 function onPlusAction(action) {
-  const tcp = tcpchat()
   switch (action) {
     case 'album':
     case 'camera':
@@ -296,154 +207,15 @@ function onPlusAction(action) {
     case 'music':
       void pickAndSendFiles(4)
       break
-    case 'location':
-      wxToast('位置功能暂未开放')
-      break
-    case 'favorite':
-      wxToast('收藏功能暂未开放')
-      break
-    case 'card':
-      wxToast('个人名片功能暂未开放')
-      break
-    case 'call':
-      $('btn-call')?.click()
-      break
     default:
       break
   }
-  if (!tcp) return
 }
 
 /* ------------------------------------------------------------------ */
-/* Chat "more" menu                                                    */
+/* Avatar upload (inside the existing settings dialog)                 */
 /* ------------------------------------------------------------------ */
 
-let chatMenu = null
-
-function closeChatMenu() {
-  if (chatMenu) {
-    chatMenu.remove()
-    chatMenu = null
-  }
-}
-
-function openChatMenu(anchor) {
-  closeChatMenu()
-  const tcp = tcpchat()
-  if (!tcp) return
-  const menu = document.createElement('div')
-  menu.className = 'wx-popmenu'
-  const items = []
-  if (tcp.rooms && tcp.rooms.active && tcp.rooms.active() && !tcp.rooms.isBot()) {
-    items.push({ label: '在线成员', action: openMembersDrawer })
-    if (tcp.rooms.canManage()) items.push({ label: '群管理', action: () => $('btn-room-manage')?.click() })
-  }
-  if (tcp.rooms && tcp.rooms.isBot()) items.push({ label: '开启新对话', action: () => $('btn-bot-new')?.click() })
-  items.push({ label: '搜索聊天记录', action: () => $('btn-search')?.click() })
-  items.push({ label: '设置', action: () => $('btn-settings')?.click() })
-  for (const item of items) {
-    const button = document.createElement('button')
-    button.type = 'button'
-    button.className = 'wx-popmenu-item'
-    button.textContent = item.label
-    button.addEventListener('click', () => {
-      closeChatMenu()
-      item.action()
-    })
-    menu.append(button)
-  }
-  document.body.append(menu)
-  const rect = anchor.getBoundingClientRect()
-  menu.style.top = rect.bottom + 6 + 'px'
-  menu.style.right = Math.max(8, window.innerWidth - rect.right) + 'px'
-  chatMenu = menu
-}
-
-/* ------------------------------------------------------------------ */
-/* Profile page (contact detail)                                       */
-/* ------------------------------------------------------------------ */
-
-function closeProfile() {
-  const page = $('wx-profilepage')
-  if (page) page.classList.add('is-closed')
-}
-
-async function showContactProfile(contact) {
-  const page = $('wx-profilepage')
-  if (!page) return
-  openContactProfile(contact, (roomId) => {
-    void selectRoomFromShell(roomId)
-  })
-  page.classList.remove('is-closed')
-  go('profile')
-}
-
-async function selectRoomFromShell(roomId) {
-  const tcp = tcpchat()
-  if (!tcp || !tcp.rooms) return
-  if (tcp.rooms.active() === roomId) {
-    go(isMobile() ? 'chat' : 'chats')
-    return
-  }
-  try {
-    await tcp.rooms.select(roomId)
-    go(isMobile() ? 'chat' : 'chats')
-  } catch {
-    wxToast('进入房间失败', true)
-  }
-}
-
-/* ------------------------------------------------------------------ */
-/* 我 page                                                             */
-/* ------------------------------------------------------------------ */
-
-function paintMePage() {
-  const tcp = tcpchat()
-  if (!tcp || !tcp.account) return
-  const current = tcp.account.current()
-  const name = current ? current.name : selfName()
-  const nameNode = $('wx-me-name')
-  const idNode = $('wx-me-id')
-  const adminNode = $('wx-me-admin')
-  const versionNode = $('wx-me-version')
-  const notifyNode = $('wx-me-notify')
-  if (nameNode) nameNode.textContent = name || '—'
-  if (idNode) idNode.textContent = name ? 'TCP Chat 号：' + name : ''
-  if (adminNode) adminNode.hidden = !(current && current.admin)
-  if (versionNode && tcp.versions) versionNode.textContent = 'v' + tcp.versions.app
-  if (notifyNode) {
-    const supported = 'Notification' in window
-    const permission = supported ? Notification.permission : 'unsupported'
-    const enabled = !wxSettings || wxSettings.notifyOnMessage !== false
-    notifyNode.textContent = !supported
-      ? '不支持'
-      : !enabled
-        ? '已关闭'
-        : permission === 'granted'
-          ? '已开启'
-          : '未开启'
-  }
-  refreshAvatars()
-}
-
-/** Toggle the in-app notification switch (the browser permission flow stays in
-    the renderer's settings dialog / boot prompt). */
-async function toggleNotify() {
-  const tcp = tcpchat()
-  if (!tcp || !tcp.settings) return
-  const settings = await tcp.settings.get()
-  const next = settings.notifyOnMessage === false
-  await tcp.settings.update({ notifyOnMessage: next })
-  wxSettings = Object.assign({}, settings, { notifyOnMessage: next })
-  paintMePage()
-  wxToast(next ? '新消息通知已开启' : '新消息通知已关闭')
-}
-
-/* ------------------------------------------------------------------ */
-/* Avatar upload                                                       */
-/* ------------------------------------------------------------------ */
-
-/** Read an image file into an <img> with a usable object URL. */
 function readImageFile(file) {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file)
@@ -460,11 +232,7 @@ function readImageFile(file) {
   })
 }
 
-/**
- * Centre-crop an image to a square and encode it small enough for the server's
- * profile cap (40000 chars of data URL). 128px at quality 0.85 lands around
- * 6–10 KB for a photo and looks right in a 40–64 px avatar.
- */
+/** Centre-crop to a square and encode small enough for the profile cap. */
 async function avatarDataUrlFromFile(file) {
   const image = await readImageFile(file)
   const size = 128
@@ -511,13 +279,42 @@ async function pickAvatar() {
   }
 }
 
-/* ------------------------------------------------------------------ */
-/* 发现 page                                                           */
-/* ------------------------------------------------------------------ */
-
-function paintDiscoverPage() {
-  const count = $('wx-discover-presence')
-  if (count) count.textContent = presenceCount > 0 ? String(presenceCount) : ''
+/**
+ * Add the avatar row to the existing settings dialog when it opens.
+ *
+ * The dialog is the renderer's; it is rebuilt on every open, so this watches
+ * for a fresh `.modal-body` that belongs to the settings card (`#set-ui` is its
+ * own control) and prepends one group. Nothing else in the dialog is touched.
+ */
+function installSettingsAvatar() {
+  const seen = new WeakSet()
+  const observer = new MutationObserver(() => {
+    for (const body of document.querySelectorAll('.modal-mask .modal .modal-body')) {
+      if (seen.has(body)) continue
+      const modal = body.closest('.modal')
+      if (!modal || !modal.querySelector('#set-ui') || body.querySelector('#wx-avatar-setting')) {
+        seen.add(body)
+        continue
+      }
+      seen.add(body)
+      const group = document.createElement('div')
+      group.className = 'settings-group'
+      group.id = 'wx-avatar-setting'
+      group.innerHTML =
+        '<div class="settings-group-title">头像</div>' +
+        '<div class="wx-avatar-setting">' +
+        '<span class="wx-avatar wx-avatar-setting-preview" data-avatar-self="1"></span>' +
+        '<div class="wx-avatar-setting-copy">' +
+        '<button class="btn" id="wx-avatar-pick" type="button">更换头像</button>' +
+        '<div class="caption">选择一张图片，会裁成正方形小图保存在账号里，并显示在会话和消息旁。</div>' +
+        '</div>' +
+        '</div>'
+      body.prepend(group)
+      group.querySelector('#wx-avatar-pick')?.addEventListener('click', () => void pickAvatar())
+      refreshAvatars(group)
+    }
+  })
+  observer.observe(document.body, { childList: true, subtree: true })
 }
 
 /* ------------------------------------------------------------------ */
@@ -531,10 +328,10 @@ export function installShell() {
   installed = true
 
   fillIcons()
-  /* The renderer's four tool buttons ship emoji glyphs; WeChat's toolbar is
+  /* The renderer's four tool buttons ship emoji glyphs; the WeChat toolbar is
      monochrome, so paint SVG icons over them. The original glyph stays in the
      DOM (visually hidden) because the renderer's voice-recording state rewrites
-     the button's text, and the e2e suite also pins the 😊 label. */
+     the button's text and the e2e suite also pins the 😊 label. */
   const toolIcons = {
     'btn-emoji': ['smiley', '😊'],
     'btn-attach': ['folder', '📎'],
@@ -548,8 +345,6 @@ export function installShell() {
     const button = $(id)
     if (button) paintToolIcon(button, name, glyph)
   }
-  /* Recording clears #btn-voice and restores it to the 🎤 glyph; put the icon
-     back once the recording state is over. */
   const voiceButton = $('btn-voice')
   if (voiceButton) {
     new MutationObserver(() => {
@@ -559,73 +354,12 @@ export function installShell() {
     }).observe(voiceButton, { childList: true })
   }
   installAvatars()
-  installContacts({
-    onOpenRoom: (roomId) => void selectRoomFromShell(roomId),
-    onOpenBot: () => {
-      const tcp = tcpchat()
-      if (!tcp || !tcp.rooms) return
-      tcp.rooms.openBot()
-      go(isMobile() ? 'chat' : 'chats')
-    },
-    onOpenProfile: (contact) => void showContactProfile(contact),
-    onToast: (text, bad) => wxToast(text, bad),
-    onSelectRoomList: () => go('chats'),
-  })
+  installSettingsAvatar()
 
-  /* Navigation: rail + tab bar share data-wx-go. */
-  for (const button of qsa('[data-wx-go]')) {
-    button.addEventListener('click', () => {
-      const next = button.dataset.wxGo
-      if (!next) return
-      go(next)
-    })
-  }
-
-  /* On a phone the room list is a page of its own: tapping a chat opens the
-     conversation page. The shim only emits room-changed when the room actually
-     changes, so tapping the room that is already open still has to navigate. */
-  const openChatOnPhone = (event) => {
-    if (!isMobile()) return
-    if (event.target.closest && event.target.closest('.room-item-del')) return
-    const row = event.target.closest('#bot-friend-item') || event.target.closest('.room-item')
-    if (!row) return
-    if (row.id === 'bot-friend-item' || row.classList.contains('is-active')) go('chat')
-  }
-  $('wx-chat-scroll')?.addEventListener('click', openChatOnPhone)
-
-  /* Removing a chat on a phone: long-press the row (WeChat hides the delete
-     action behind a long-press, and a permanent × on every row is not WeChat). */
-  let pressTimer = null
-  let longPressed = false
-  const cancelPress = () => {
-    if (pressTimer) {
-      clearTimeout(pressTimer)
-      pressTimer = null
-    }
-  }
-  $('room-list')?.addEventListener('pointerdown', (event) => {
-    if (!isMobile()) return
-    const row = event.target.closest('.room-item')
-    if (!row || event.target.closest('.room-item-del')) return
-    longPressed = false
-    cancelPress()
-    pressTimer = setTimeout(() => {
-      pressTimer = null
-      longPressed = true
-      const tcp = tcpchat()
-      const room = tcp && tcp.rooms ? tcp.rooms.list().find((entry) => entry.room === row.dataset.room) : null
-      if (room && tcp.rooms.remove) tcp.rooms.remove(room)
-    }, 550)
-  })
-  $('room-list')?.addEventListener('pointerup', cancelPress)
-  $('room-list')?.addEventListener('pointercancel', cancelPress)
-  $('room-list')?.addEventListener('pointermove', cancelPress)
-  $('room-list')?.addEventListener('click', (event) => {
-    if (!longPressed) return
-    longPressed = false
-    event.stopPropagation()
-    event.preventDefault()
-  }, true)
+  /* Rail: the avatar opens the existing settings dialog (its avatar row lets
+     the account change the picture); the chat icon returns a phone to the list. */
+  $('wx-rail-avatar')?.addEventListener('click', () => $('btn-settings')?.click())
+  $('wx-nav-chats')?.addEventListener('click', () => go('chats'))
 
   /* The room-list search field. */
   const chatSearchInput = $('wx-chat-search-input')
@@ -639,80 +373,33 @@ export function installShell() {
       }
     })
   }
-  const chatSearchBtn = $('wx-chat-search-btn')
-  if (chatSearchBtn) {
-    chatSearchBtn.addEventListener('click', () => {
-      const page = $('wx-chatpage')
-      if (!page) return
-      const searching = page.classList.toggle('wx-searching')
-      if (searching) {
-        chatSearchInput?.focus()
-        chatSearchInput?.select()
-      } else {
-        if (chatSearchInput) chatSearchInput.value = ''
-        filterChatList('')
-      }
-    })
-  }
-
-  /* Contacts search. */
-  const contactsSearchBtn = $('wx-contacts-search-btn')
-  const contactsSearchInput = $('wx-contacts-search-input')
-  const contactsPage = $('wx-contactspage')
-  if (contactsSearchBtn && contactsPage) {
-    contactsSearchBtn.addEventListener('click', () => {
-      const open = contactsPage.classList.toggle('wx-searching')
-      if (open) {
-        contactsSearchInput?.focus()
-      } else {
-        if (contactsSearchInput) contactsSearchInput.value = ''
-        setContactsSearch('')
-      }
-    })
-  }
-  if (contactsSearchInput) {
-    contactsSearchInput.addEventListener('input', () => setContactsSearch(contactsSearchInput.value))
-  }
-  $('wx-contacts-add')?.addEventListener('click', () => $('room-add')?.click())
+  $('wx-chat-search-btn')?.addEventListener('click', () => {
+    const page = $('room-sidebar')
+    if (!page) return
+    const searching = page.classList.toggle('wx-searching')
+    if (searching) {
+      chatSearchInput?.focus()
+      chatSearchInput?.select()
+    } else {
+      if (chatSearchInput) chatSearchInput.value = ''
+      filterChatList('')
+    }
+  })
 
   /* Conversation header. */
-  $('wx-chat-back')?.addEventListener('click', () => {
-    closeMembersDrawer()
-    closePlusPanel()
-    go('chats')
-  })
-  $('wx-chat-more')?.addEventListener('click', (event) => {
-    event.stopPropagation()
-    openChatMenu(event.currentTarget)
-  })
-  $('wx-chat-members')?.addEventListener('click', openMembersDrawer)
-  $('wx-members-close')?.addEventListener('click', closeMembersDrawer)
+  $('wx-chat-back')?.addEventListener('click', () => go('chats'))
 
-  /* Subpages / profile back. */
-  $('wx-discover-back')?.addEventListener('click', () => go('chats'))
-  $('wx-me-back')?.addEventListener('click', () => go('chats'))
-  $('wx-profile-back')?.addEventListener('click', () => {
-    closeProfile()
-    go(isMobile() ? 'contacts' : 'contacts')
-  })
-
-  /* Rail avatar opens the profile (我) page. */
-  $('wx-rail-avatar')?.addEventListener('click', () => go('me'))
-  $('wx-me-profile')?.addEventListener('click', () => void pickAvatar())
-  $('wx-me-signout')?.addEventListener('click', () => $('room-signout')?.click())
-
-  /* 我 / 发现 action rows. */
-  for (const cell of qsa('[data-wx-action]')) {
-    cell.addEventListener('click', () => {
-      const action = cell.dataset.wxAction
-      if (action === 'settings') $('btn-settings')?.click()
-      else if (action === 'call') $('btn-call')?.click()
-      else if (action === 'presence') openMembersDrawer()
-      else if (action === 'search') $('btn-search')?.click()
-      else if (action === 'notify') void toggleNotify()
-      else if (action === 'about') wxToast('TCP Chat 网页版 · v' + (tcpchat()?.versions?.app || ''))
-    })
+  /* On a phone the list is a page of its own: tapping a chat opens the
+     conversation page. The shim only emits room-changed when the room changes,
+     so tapping the room that is already open still has to navigate. */
+  const openChatOnPhone = (event) => {
+    if (!isMobile()) return
+    if (event.target.closest && event.target.closest('.room-item-del')) return
+    const row = event.target.closest('#bot-friend-item') || event.target.closest('.room-item')
+    if (!row) return
+    if (row.id === 'bot-friend-item' || row.classList.contains('is-active')) go('chat')
   }
+  $('wx-chat-scroll')?.addEventListener('click', openChatOnPhone)
 
   /* Composer extras. */
   $('btn-plus')?.addEventListener('click', (event) => {
@@ -724,20 +411,26 @@ export function installShell() {
     item.addEventListener('click', () => onPlusAction(item.dataset.plus))
   }
   const composerInput = $('composer-input')
+  const syncComposerState = () => {
+    if (!composerInput) return
+    document.body.classList.toggle('wx-composer-has-text', composerInput.value.trim() !== '')
+  }
   if (composerInput) {
-    composerInput.addEventListener('input', () => {
-      document.body.classList.toggle('wx-composer-has-text', composerInput.value.trim() !== '')
-    })
-    composerInput.addEventListener('focus', () => {
-      closePlusPanel()
+    composerInput.addEventListener('input', syncComposerState)
+    composerInput.addEventListener('focus', () => closePlusPanel())
+    /* The renderer clears the textarea programmatically after a send (and on a
+       room switch), which fires no input event; re-sync on those paths so the
+       phone's ＋/发送 toggle never sticks. */
+    $('btn-send')?.addEventListener('click', () => setTimeout(syncComposerState, 0))
+    composerInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
+        setTimeout(syncComposerState, 0)
+      }
     })
   }
+  tcpchat()?.on?.('room-changed', () => setTimeout(syncComposerState, 0))
 
-  /* Close floating menus on an outside click or Escape. Sheets close through
-     their own mask/close button (or Escape) — closing them from this handler
-     would also close the sheet on the very click that opened it. */
   document.addEventListener('click', (event) => {
-    if (chatMenu && !chatMenu.contains(event.target)) closeChatMenu()
     const panel = $('wx-plus-panel')
     const plusButton = $('btn-plus')
     if (
@@ -751,11 +444,8 @@ export function installShell() {
   })
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return
-    closeChatMenu()
     closePlusPanel()
-    closeMembersDrawer()
-    hideContactSheet()
-    const page = $('wx-chatpage')
+    const page = $('room-sidebar')
     if (page && page.classList.contains('wx-searching')) {
       page.classList.remove('wx-searching')
       if (chatSearchInput) chatSearchInput.value = ''
@@ -767,61 +457,43 @@ export function installShell() {
   const tcp = tcpchat()
   if (tcp && typeof tcp.on === 'function') {
     tcp.on('account-ready', () => {
-      paintMePage()
       paintChatHeader()
-      paintComposerPlaceholder()
-      go(isMobile() ? 'chats' : 'chats')
-      if (tcp.settings && tcp.settings.get) {
-        tcp.settings.get().then((settings) => {
-          wxSettings = settings
-          if (view === 'me') paintMePage()
-        }).catch(() => {})
-      }
+      go('chats')
     })
     tcp.on('room-changed', (info) => {
-      closeMembersDrawer()
       closePlusPanel()
-      closeChatMenu()
       paintChatHeader()
-      paintComposerPlaceholder()
-      if (tcp.rooms && tcp.rooms.isBot && tcp.rooms.isBot()) paintHistoryHint(null)
       if (info && info.room) {
-        backView = 'chats'
-        go(isMobile() ? 'chat' : view === 'contacts' || view === 'profile' ? 'chats' : 'chats')
+        go(isMobile() ? 'chat' : 'chats')
       } else {
         go('chats')
         paintHistoryHint(null)
       }
     })
     tcp.on('permissions-changed', () => paintChatHeader())
-    tcp.on('presence', (members) => {
-      presenceCount = Array.isArray(members) ? members.length : 0
-      paintChatHeader()
-      paintDiscoverPage()
-    })
     tcp.on('history-gated', (info) => paintHistoryHint(info))
     tcp.on('messages-reset', () => paintHistoryHint(null))
     tcp.on('error', (text) => {
       if (typeof text === 'string' && text) wxToast(text, true)
     })
-    tcp.on('settings-changed', (settings) => {
-      wxSettings = settings
-      if (view === 'me') paintMePage()
-    })
   }
-  onAvatarsChange(() => {
-    paintChatHeader()
-    if (view === 'chats' || view === 'contacts') refreshContactsPage()
-  })
+  /* Mobile placeholder: the desktop keeps the renderer's full hint (the e2e
+     suite checks it there), a phone shows a one-line placeholder. */
+  const paintComposerPlaceholder = () => {
+    const input = $('composer-input')
+    if (!input || !isMobile()) return
+    const bot = Boolean(tcp && tcp.rooms && tcp.rooms.isBot && tcp.rooms.isBot())
+    if (input.disabled) {
+      if (!bot) input.placeholder = '先新建或加入一个房间'
+      return
+    }
+    input.placeholder = '输入消息'
+  }
+  tcp?.on?.('room-changed', () => paintComposerPlaceholder())
 
-  /* The slim viewport changes the page graph: entering the phone layout while
-     on a conversation keeps the conversation full screen. */
   const media = window.matchMedia('(max-width: 720px)')
   const onBreakpoint = () => {
-    if (!media.matches && (view === 'chat' || view === 'profile')) {
-      go(view === 'profile' ? 'profile' : 'chats')
-    }
-    if (media.matches && view === 'profile') go('profile')
+    if (!media.matches && view === 'chat') go('chats')
     paintChatHeader()
     paintComposerPlaceholder()
   }
@@ -831,8 +503,7 @@ export function installShell() {
     go,
     toast: wxToast,
     repaintHeader: paintChatHeader,
-    openMembers: openMembersDrawer,
-    /* Test/diagnostic hook: the same resize+upload path the profile card uses,
+    /* Test/diagnostic hook: the same resize+upload path the avatar button uses,
        without a native file-picker dialog. */
     uploadAvatar: async (file) => {
       const dataUrl = await avatarDataUrlFromFile(file)
@@ -841,9 +512,7 @@ export function installShell() {
       return dataUrl
     },
   }
-  go('chats')
+  go(isMobile() ? 'chats' : 'chats')
   paintChatHeader()
   paintComposerPlaceholder()
-  paintMePage()
-  paintDiscoverPage()
 }
