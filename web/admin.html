@@ -1,0 +1,724 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TCP Chat · 管理</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f6f7f9;
+        --card: #ffffff;
+        --line: #e3e6ec;
+        --text: #16181d;
+        --muted: #6b7280;
+        --accent: #4d6bfe;
+        --danger: #c93b3b;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f1115;
+          --card: #171a21;
+          --line: #262b34;
+          --text: #e8eaee;
+          --muted: #9aa2b1;
+          --accent: #6d84ff;
+          --danger: #ff6b6b;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font: 14px/1.6 -apple-system, 'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif;
+      }
+      main { max-width: 980px; margin: 0 auto; padding: 40px 20px 80px; }
+      header h1 { margin: 0 0 4px; font-size: 22px; letter-spacing: 0.01em; }
+      header p { margin: 0 0 28px; color: var(--muted); }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        padding: 20px;
+        margin-bottom: 18px;
+      }
+      h2 { margin: 0 0 14px; font-size: 15px; font-weight: 600; }
+      label { display: block; margin-bottom: 12px; color: var(--muted); font-size: 12px; }
+      input {
+        display: block;
+        width: 100%;
+        margin-top: 6px;
+        padding: 9px 11px;
+        font: inherit;
+        color: var(--text);
+        background: var(--bg);
+        border: 1px solid var(--line);
+        border-radius: 9px;
+      }
+      input:focus { outline: 2px solid color-mix(in srgb, var(--accent) 35%, transparent); }
+      button {
+        font: inherit;
+        padding: 8px 14px;
+        border: 0;
+        border-radius: 9px;
+        background: var(--accent);
+        color: #fff;
+        cursor: pointer;
+      }
+      button:disabled { opacity: 0.5; cursor: default; }
+      button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--line); }
+      button.danger { background: transparent; color: var(--danger); border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent); }
+      button.small { padding: 5px 10px; font-size: 13px; }
+      .row { display: flex; gap: 10px; align-items: center; }
+      .spread { justify-content: space-between; }
+      table { width: 100%; border-collapse: collapse; margin-top: 16px; }
+      th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+      th { color: var(--muted); font-weight: 500; font-size: 12px; }
+      td.room .room-name { display: block; font-size: 13px; font-weight: 500; }
+      td.room .room-code { display: block; font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--muted); }
+      td.actions { display: flex; gap: 6px; flex-wrap: wrap; }
+      .hint { color: var(--muted); font-size: 13px; margin: 12px 0 0; min-height: 20px; }
+      .hint.error { color: var(--danger); }
+      .empty { color: var(--muted); text-align: center; padding: 26px 0; }
+      #detail { margin-top: 18px; }
+      #detail h3 { margin: 0 0 8px; font-size: 14px; }
+      .message { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; }
+      .message .meta { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+      .message .text { white-space: pre-wrap; word-break: break-word; }
+      .member { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; margin-bottom: 8px; }
+      .member .who { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .member .meta { color: var(--muted); font-size: 12px; }
+      .member .badge { padding: 0 6px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); font-size: 11px; }
+      .member .badge.owner { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+      .member .badge.admin { color: #b26a00; border-color: #b26a0066; }
+      .rename-row { display: flex; gap: 8px; margin-bottom: 10px; }
+      .rename-row input { flex: 1 1 auto; margin-top: 0; }
+      .rename-row button { flex: none; }
+      /* Reserved space for the Turnstile widget so the login card does not jump
+         when the challenge script finishes. Hidden until a key is configured. */
+      .turnstile-box { display: flex; justify-content: center; margin: 2px 0 10px; min-height: 65px; }
+      .turnstile-box[hidden] { display: none; }
+      .meter { height: 8px; border-radius: 999px; background: var(--bg); border: 1px solid var(--line); overflow: hidden; margin: 10px 0 6px; }
+      .meter > i { display: block; height: 100%; background: var(--accent); }
+      .meter.warn > i { background: #d08a1a; }
+      .meter.bad > i { background: var(--danger); }
+      .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-top: 12px; }
+      .stat { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+      .stat .k { color: var(--muted); font-size: 12px; }
+      .stat .v { font-size: 15px; font-variant-numeric: tabular-nums; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>TCP Chat 管理</h1>
+        <p>房间列表、成员、改名、消息数与清空。只有管理员账号能看这一页。</p>
+      </header>
+
+      <section id="login-card" class="card">
+        <h2>用管理员账号登录</h2>
+        <label>昵称<input id="name" autocomplete="username" placeholder="Cyanclay" /></label>
+        <label>密码<input id="password" type="password" autocomplete="current-password" /></label>
+        <div id="admin-turnstile" class="turnstile-box" hidden></div>
+        <div class="row">
+          <button id="signin">登录</button>
+          <span id="login-hint" class="hint"></span>
+        </div>
+      </section>
+
+      <section id="board" class="card" hidden>
+        <div class="row spread">
+          <h2 id="who" style="margin: 0">房间</h2>
+          <div class="row">
+            <button id="refresh" class="small ghost">刷新</button>
+            <button id="signout" class="small ghost">退出</button>
+          </div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>房间</th><th>创建</th><th>最后活跃</th><th>消息</th><th></th></tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <p id="hint" class="hint"></p>
+        <div id="detail" hidden></div>
+      </section>
+
+      <section id="files-card" class="card" hidden>
+        <div class="row spread">
+          <h2 style="margin: 0">文件存储 · R2</h2>
+          <span id="files-state" class="hint" style="margin: 0"></span>
+        </div>
+        <div id="files-body"></div>
+      </section>
+    </main>
+
+    <script>
+      'use strict'
+
+      let token = null
+      let rooms = []
+
+      const $ = (id) => document.getElementById(id)
+
+      const when = (value) => {
+        if (!value) return '—'
+        const date = new Date(value)
+        if (Number.isNaN(date.getTime())) return value
+        return date.toLocaleString('zh-CN', { hour12: false })
+      }
+
+      const say = (text, isError) => {
+        const hint = $('hint')
+        hint.textContent = text || ''
+        hint.className = isError ? 'hint error' : 'hint'
+      }
+
+      const sayLogin = (text, isError) => {
+        const hint = $('login-hint')
+        hint.textContent = text || ''
+        hint.className = isError ? 'hint error' : 'hint'
+      }
+
+      const humanBytes = (bytes) => {
+        const value = Number(bytes) || 0
+        if (value < 1024) return value + ' B'
+        const units = ['KB', 'MB', 'GB', 'TB']
+        let size = value / 1024
+        let unit = 0
+        while (size >= 1024 && unit < units.length - 1) {
+          size /= 1024
+          unit += 1
+        }
+        return (size >= 10 ? size.toFixed(1) : size.toFixed(2)) + ' ' + units[unit]
+      }
+
+      const percentText = (value) => (Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0) + '%'
+
+      /** A usage bar; over 90% of the free tier it turns amber, at 100% red. */
+      function meter(percent) {
+        const wrap = document.createElement('div')
+        wrap.className = 'meter' + (percent >= 100 ? ' bad' : percent >= 90 ? ' warn' : '')
+        const fill = document.createElement('i')
+        fill.style.width = Math.min(100, Math.max(0, percent)) + '%'
+        wrap.append(fill)
+        return wrap
+      }
+
+      function stat(label, value) {
+        const box = document.createElement('div')
+        box.className = 'stat'
+        const key = document.createElement('div')
+        key.className = 'k'
+        key.textContent = label
+        const text = document.createElement('div')
+        text.className = 'v'
+        text.textContent = value
+        box.append(key, text)
+        return box
+      }
+
+      /**
+       * The R2 free-tier card.
+       *
+       * The Worker keeps the ledger; this only reports it, so the operator can
+       * see how close the account is before the automatic pause kicks in. A
+       * deployment without the route hides the card instead of showing zeros.
+       */
+      async function loadFiles() {
+        const card = $('files-card')
+        try {
+          const body = await api('/api/admin/files')
+          if (!body || body.ok !== true) {
+            card.hidden = true
+            return
+          }
+          card.hidden = false
+          const reasons = Array.isArray(body.reasons) ? body.reasons.filter(Boolean) : []
+          const paused = body.uploadsEnabled === false || body.downloadsEnabled === false
+          const state = $('files-state')
+          state.textContent = paused ? '已暂停：' + (reasons[0] || 'R2 免费额度接近上限') : '正常'
+          state.className = paused ? 'hint error' : 'hint'
+
+          const target = $('files-body')
+          target.textContent = ''
+          const storagePercent = Number(body.storagePercent) || 0
+          target.append(meter(storagePercent))
+          const line = document.createElement('p')
+          line.className = 'hint'
+          line.style.margin = '0'
+          line.textContent =
+            '存储 ' +
+            humanBytes(body.storageBytes) +
+            ' / ' +
+            humanBytes(body.storageLimit) +
+            '（' +
+            percentText(storagePercent) +
+            '，安全线 ' +
+            humanBytes(body.storageCap) +
+            '）'
+          target.append(line)
+
+          const grid = document.createElement('div')
+          grid.className = 'stats'
+          grid.append(
+            stat('有效文件数', String((body.files && body.files.live) || 0)),
+            stat('Class A 写入 · 本月', (body.classA ? body.classA.used : 0) + ' / ' + (body.classA ? body.classA.limit : 0)),
+            stat('Class B 读取 · 本月', (body.classB ? body.classB.used : 0) + ' / ' + (body.classB ? body.classB.limit : 0)),
+            stat('账期', body.month || '—'),
+            stat('文件上传', body.uploadsEnabled === false ? '已暂停' : '可用'),
+            stat('文件下载', body.downloadsEnabled === false ? '已暂停' : '可用'),
+          )
+          target.append(grid)
+        } catch {
+          /* Route missing or request failed: keep the dashboard usable. */
+          card.hidden = true
+        }
+      }
+
+      async function api(path, options) {
+        const request = Object.assign({ headers: {} }, options)
+        request.headers = Object.assign({ 'Content-Type': 'application/json' }, request.headers)
+        if (token) request.headers.Authorization = 'Bearer ' + token
+        const response = await fetch(path, request)
+        let body = null
+        try {
+          body = await response.json()
+        } catch {
+          body = null
+        }
+        if (!response.ok || !body || body.ok !== true) {
+          throw new Error((body && body.error) || 'HTTP ' + response.status)
+        }
+        return body
+      }
+
+      /* The room's own name, with the hash-address under it: the id is what the
+         route takes, but it is not what an operator recognises a room by. A room
+         opened before titles existed (or by the old client) has none. */
+      function roomLabel(room) {
+        return typeof room.title === 'string' && room.title !== '' ? room.title : '未命名房间'
+      }
+
+      function row(room) {
+        const tr = document.createElement('tr')
+        const id = document.createElement('td')
+        id.className = 'room'
+        const name = document.createElement('span')
+        name.className = 'room-name'
+        name.textContent = roomLabel(room)
+        const code = document.createElement('span')
+        code.className = 'room-code'
+        code.textContent = room.room.slice(0, 8) + '…'
+        code.title = room.room + (room.creator ? '\n创建者：' + room.creator : '')
+        id.append(name, code)
+        const created = document.createElement('td')
+        created.textContent = when(room.createdAt)
+        const seen = document.createElement('td')
+        seen.textContent = when(room.lastSeen)
+        const count = document.createElement('td')
+        count.textContent = String(room.messages)
+        const actions = document.createElement('td')
+        actions.className = 'actions'
+        const view = document.createElement('button')
+        view.className = 'small ghost'
+        view.textContent = '最近消息'
+        view.addEventListener('click', () => showRecent(room))
+        const members = document.createElement('button')
+        members.className = 'small ghost'
+        members.textContent = '成员'
+        members.addEventListener('click', () => showMembers(room))
+        const rename = document.createElement('button')
+        rename.className = 'small ghost'
+        rename.textContent = '改名'
+        rename.addEventListener('click', () => showRename(room))
+        const clear = document.createElement('button')
+        clear.className = 'small danger'
+        clear.textContent = '清空'
+        clear.addEventListener('click', () => clearRoom(room))
+        const drop = document.createElement('button')
+        drop.className = 'small danger'
+        drop.textContent = '删除'
+        drop.addEventListener('click', () => deleteRoom(room))
+        actions.append(members, rename, view, clear, drop)
+        tr.append(id, created, seen, count, actions)
+        return tr
+      }
+
+      function paint() {
+        const body = $('rows')
+        body.textContent = ''
+        if (!rooms.length) {
+          const tr = document.createElement('tr')
+          const td = document.createElement('td')
+          td.colSpan = 5
+          td.className = 'empty'
+          td.textContent = '还没有任何房间被打开过'
+          tr.append(td)
+          body.append(tr)
+          return
+        }
+        for (const room of rooms) body.append(row(room))
+      }
+
+      async function load() {
+        try {
+          const body = await api('/api/admin/rooms')
+          rooms = body.rooms || []
+          paint()
+          say('共 ' + rooms.length + ' 个房间')
+        } catch (err) {
+          say(err.message, true)
+        }
+        await loadFiles()
+      }
+
+      async function showRecent(room) {
+        const detail = $('detail')
+        detail.hidden = false
+        detail.textContent = ''
+        const heading = document.createElement('h3')
+        heading.textContent = '最近消息 · ' + roomLabel(room) + ' · ' + room.room.slice(0, 8) + '…'
+        detail.append(heading)
+        try {
+          const body = await api('/api/admin/rooms/messages?room=' + room.room + '&limit=20')
+          const list = body.messages || []
+          if (!list.length) {
+            const empty = document.createElement('p')
+            empty.className = 'hint'
+            empty.textContent = '这个房间没有消息'
+            detail.append(empty)
+            return
+          }
+          for (const message of list) {
+            const item = document.createElement('div')
+            item.className = 'message'
+            const meta = document.createElement('div')
+            meta.className = 'meta'
+            meta.textContent = (message.from || '(无名字)') + ' · ' + when(message.time)
+            const text = document.createElement('div')
+            text.className = 'text'
+            text.textContent = message.text || ''
+            item.append(meta, text)
+            detail.append(item)
+          }
+        } catch (err) {
+          const failed = document.createElement('p')
+          failed.className = 'hint error'
+          failed.textContent = err.message
+          detail.append(failed)
+        }
+      }
+
+      /** A fresh detail panel under the table with one heading. */
+      function detailPanel(title) {
+        const detail = $('detail')
+        detail.hidden = false
+        detail.textContent = ''
+        const heading = document.createElement('h3')
+        heading.textContent = title
+        detail.append(heading)
+        return detail
+      }
+
+      /** The member list of one room, with a remove button on every row. */
+      async function showMembers(room) {
+        const detail = detailPanel('成员 · ' + roomLabel(room) + ' · ' + room.room.slice(0, 8) + '…')
+        try {
+          const body = await api('/api/admin/rooms/members?room=' + room.room)
+          const members = body.members || []
+          if (!members.length) {
+            const empty = document.createElement('p')
+            empty.className = 'hint'
+            empty.textContent = '这个房间还没有成员'
+            detail.append(empty)
+            return
+          }
+          for (const member of members) {
+            const row = document.createElement('div')
+            row.className = 'member'
+            const who = document.createElement('span')
+            who.className = 'who'
+            who.textContent = member.name
+            row.append(who)
+            if (member.owner) {
+              const badge = document.createElement('span')
+              badge.className = 'badge owner'
+              badge.textContent = '群主'
+              row.append(badge)
+            }
+            if (member.admin) {
+              const badge = document.createElement('span')
+              badge.className = 'badge admin'
+              badge.textContent = '管理员'
+              row.append(badge)
+            }
+            const meta = document.createElement('span')
+            meta.className = 'meta'
+            meta.textContent = '加入于 ' + when(member.joinedAt)
+            row.append(meta)
+            const remove = document.createElement('button')
+            remove.className = 'small danger'
+            remove.textContent = '移除'
+            remove.addEventListener('click', () => void removeMember(room, member))
+            row.append(remove)
+            detail.append(row)
+          }
+        } catch (err) {
+          const failed = document.createElement('p')
+          failed.className = 'hint error'
+          failed.textContent = err.message
+          detail.append(failed)
+        }
+      }
+
+      /** Kick one member out of a room: removes membership and revokes sessions. */
+      async function removeMember(room, member) {
+        if (!confirm('把「' + member.name + '」移出房间「' + roomLabel(room) + '」？TA 会被断开，房间从 TA 的列表消失。')) return
+        try {
+          await api('/api/admin/rooms/members/remove', {
+            method: 'POST',
+            body: JSON.stringify({ room: room.room, name: member.name }),
+          })
+          say('已移除成员「' + member.name + '」')
+          await showMembers(room)
+          await load()
+        } catch (err) {
+          say(err.message, true)
+        }
+      }
+
+      /** Inline rename form for one room. */
+      function showRename(room) {
+        const detail = detailPanel('改名 · ' + roomLabel(room) + ' · ' + room.room.slice(0, 8) + '…')
+        const row = document.createElement('div')
+        row.className = 'rename-row'
+        const input = document.createElement('input')
+        input.type = 'text'
+        input.maxLength = 40
+        input.autocomplete = 'off'
+        input.placeholder = '群名称'
+        input.value = typeof room.title === 'string' ? room.title : ''
+        const save = document.createElement('button')
+        save.textContent = '保存'
+        const cancel = document.createElement('button')
+        cancel.className = 'ghost'
+        cancel.textContent = '取消'
+        row.append(input, save, cancel)
+        detail.append(row)
+
+        cancel.addEventListener('click', () => {
+          detail.hidden = true
+        })
+        save.addEventListener('click', async () => {
+          const title = input.value.trim()
+          if (!title) {
+            say('群名称不能为空', true)
+            input.focus()
+            return
+          }
+          try {
+            await api('/api/admin/rooms/rename', {
+              method: 'POST',
+              body: JSON.stringify({ room: room.room, title }),
+            })
+            say('已改名')
+            detail.hidden = true
+            await load()
+          } catch (err) {
+            say(err.message, true)
+          }
+        })
+        input.focus()
+      }
+
+      async function clearRoom(room) {
+        if (!confirm('清空房间「' + roomLabel(room) + '」的全部消息？这个操作不可撤销。')) return
+        try {
+          const body = await api('/api/admin/rooms/clear', {
+            method: 'POST',
+            body: JSON.stringify({ room: room.room }),
+          })
+          say('已清空 ' + body.removed + ' 条')
+          await load()
+          $('detail').hidden = true
+        } catch (err) {
+          say(err.message, true)
+        }
+      }
+
+      async function deleteRoom(room) {
+        if (!confirm('删除房间「' + roomLabel(room) + '」？消息会一起清掉，房间也不再出现在列表里。')) return
+        try {
+          await api('/api/admin/rooms/delete', {
+            method: 'POST',
+            body: JSON.stringify({ room: room.room }),
+          })
+          say('已删除')
+          await load()
+          $('detail').hidden = true
+        } catch (err) {
+          say(err.message, true)
+        }
+      }
+
+      /* ---- Turnstile ----------------------------------------------------
+         The dashboard login is the same account login as the chat gate, so a
+         deployment with human verification configured needs a token here too.
+         The server verifies it; this only collects it. With no site key (local
+         development) no widget is rendered and the form is exactly as before. */
+      let turnstileToken = ''
+      let turnstileWidget = null
+      let turnstileReady = true
+      let turnstileExpected = false
+
+      function resetTurnstile() {
+        turnstileToken = ''
+        if (turnstileWidget === null || !window.turnstile) return
+        try {
+          window.turnstile.reset(turnstileWidget)
+        } catch {
+          /* The widget is gone; the next attempt will surface the failure. */
+        }
+      }
+
+      async function loadTurnstile() {
+        try {
+          const response = await fetch('/api/config', { headers: { Accept: 'application/json' } })
+          const config = response.ok ? await response.json() : null
+          const siteKey = config && typeof config.turnstileSiteKey === 'string' ? config.turnstileSiteKey : ''
+          if (!siteKey) return
+          turnstileExpected = true
+          turnstileReady = await new Promise((resolve) => {
+            if (window.turnstile) return resolve(true)
+            const script = document.createElement('script')
+            script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
+            script.async = true
+            script.onload = () => resolve(Boolean(window.turnstile))
+            script.onerror = () => resolve(false)
+            document.head.append(script)
+          })
+          if (!turnstileReady) return
+          const box = $('admin-turnstile')
+          box.hidden = false
+          turnstileWidget = window.turnstile.render(box, {
+            sitekey: siteKey,
+            action: 'login',
+            size: 'flexible',
+            theme: 'auto',
+            callback: (value) => {
+              turnstileToken = String(value || '')
+            },
+            'expired-callback': () => {
+              turnstileToken = ''
+            },
+            'error-callback': () => {
+              turnstileToken = ''
+            },
+          })
+        } catch {
+          /* Leave the form usable; the server's error explains enforcement. */
+        }
+      }
+      void loadTurnstile()
+
+      $('signin').addEventListener('click', async () => {
+        const name = $('name').value.trim()
+        const password = $('password').value
+        if (!name || !password) {
+          sayLogin('昵称和密码都要填', true)
+          return
+        }
+        if (turnstileExpected) {
+          if (!turnstileReady || turnstileWidget === null) {
+            sayLogin('人机验证加载失败，请刷新页面重试', true)
+            return
+          }
+          if (turnstileToken === '') {
+            sayLogin('请先完成人机验证', true)
+            return
+          }
+        }
+        $('signin').disabled = true
+        sayLogin('正在登录…')
+        try {
+          const payload = { name, password }
+          if (turnstileToken !== '') payload.turnstileToken = turnstileToken
+          const account = await api('/api/auth/login', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+            headers: {},
+          })
+          if (!account.admin) {
+            resetTurnstile()
+            sayLogin('这个账号不是管理员', true)
+            return
+          }
+          token = account.token
+          $('login-card').hidden = true
+          $('board').hidden = false
+          $('who').textContent = '房间 · ' + account.name
+          sayLogin('')
+          await load()
+        } catch (err) {
+          resetTurnstile()
+          sayLogin(err.message, true)
+        } finally {
+          $('signin').disabled = false
+        }
+      })
+
+      $('refresh').addEventListener('click', load)
+
+      $('signout').addEventListener('click', async () => {
+        try {
+          if (token) await api('/api/auth/logout', { method: 'POST', body: '{}' })
+        } catch {
+          // A dead session is the same as no session for this page.
+        }
+        token = null
+        rooms = []
+        /* Logging out clears the admin cookie too, so this page is no longer
+           served after a reload: go back to the client, like any other visitor. */
+        window.location.replace('/')
+      })
+
+      $('password').addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') $('signin').click()
+      })
+
+      /*
+       * The page itself is only served when a valid admin cookie exists (the
+       * browser logged in as an admin account through the chat client), so ask
+       * the Worker for a fresh account token instead of asking for the password
+       * again. If the cookie expired between the document and this call, the
+       * login form below stays as the fallback.
+       */
+      async function autoSignIn() {
+        try {
+          const response = await fetch('/api/admin/me', {
+            headers: { Accept: 'application/json' },
+            credentials: 'same-origin',
+          })
+          if (!response.ok) return
+          const body = await response.json()
+          if (!body || body.ok !== true || !body.token) return
+          token = body.token
+          $('login-card').hidden = true
+          $('board').hidden = false
+          $('who').textContent = '房间 · ' + (body.name || '管理员')
+          sayLogin('')
+          await load()
+        } catch {
+          /* The login form is still there. */
+        }
+      }
+
+      void autoSignIn()
+    </script>
+  </body>
+</html>

@@ -1,0 +1,2229 @@
+/*
+ * What a browser window needs that an Electron window did not.
+ *
+ * Everything above this file is the desktop renderer's own CSS, copied verbatim
+ * by the build. The differences are all consequences of the window being a page:
+ *
+ *   the window buttons  minimise/maximise/close belong to the OS. The renderer
+ *                       still wires them (the shim answers with a no-op), so they
+ *                       are hidden rather than removed.
+ *   the resize handles  a browser resizes itself.
+ *   the screenshot button  it copied into the clipboard through a native call.
+ *   the gate            the first-run account and room dialog, which the desktop
+ *                       build had no equivalent of.
+ *   the status bar      it reports a local folder, a poll interval and a pending
+ *                       state that only the desktop sync loop has; hidden rather
+ *                       than filled with values that would be wrong.
+ *   viewport height     #app is height:100% of a window that the OS sized; in a
+ *                       page that has to come from the viewport, and dvh is the
+ *                       one that does not jump when mobile browser chrome moves.
+ */
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  overflow: hidden;
+}
+
+/*
+ * The shell's size is divided by the interface zoom.
+ *
+ * Zoom is a CSS `zoom` on #app (see shim applyZoom), and CSS zoom does not scale
+ * viewport units: a plain 100dvh shell would paint taller than the window at
+ * >100% and leave blank bands below it at <100%. Dividing the shell's layout
+ * size by the same factor makes it fill the window exactly at every level, and
+ * because dialogs/menus/toasts are body children outside #app they stay at
+ * normal size and always fit.
+ */
+#app {
+  width: calc(100vw / var(--web-zoom, 1));
+  height: calc(100dvh / var(--web-zoom, 1));
+  border-radius: 0;
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+}
+
+/* A page has nothing to drag. */
+.titlebar {
+  -webkit-app-region: no-drag;
+}
+
+#btn-min,
+#btn-max,
+#btn-close,
+#btn-shot,
+.rz {
+  display: none !important;
+}
+
+/* These three only exist in the phone layout. Keeping them in the markup on a
+   wide window (hidden here) means the desktop sidebar is still the same fixed
+   column the shim has always filled. */
+.titlebar-menu,
+.room-sidebar-close,
+.room-sidebar-backdrop {
+  display: none;
+}
+
+/* The composer textarea grows with its text; in a page it must also never push
+   the status bar off the bottom. */
+.composer-input {
+  max-height: min(300px, 40dvh);
+}
+
+/* ------------------------------------------------------------------ */
+/* First run: the room key                                             */
+/* ------------------------------------------------------------------ */
+
+.web-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--dsw-alias-bg-mask-2, rgba(0, 0, 0, 0.4));
+  backdrop-filter: blur(6px);
+}
+
+.web-gate-card {
+  width: min(380px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 24px;
+  border-radius: var(--dsw-radius-lg, 16px);
+  background: var(--dsw-alias-bg-layer-2, #fff);
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  box-shadow: var(--dsw-elevation-prominent, 0 18px 48px rgba(0, 0, 0, 0.24));
+  color: var(--dsw-alias-label-primary, #111);
+}
+
+.web-gate-card h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.web-gate-note,
+.web-gate-hint {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--dsw-alias-label-secondary, #444);
+}
+
+.web-gate-hint:empty {
+  display: none;
+}
+
+/* The Turnstile widget, between the password field and the submit button.
+   min-height reserves the widget's space so the card does not jump when the
+   script finishes rendering; :empty hides that space on servers with no key. */
+.web-turnstile {
+  display: flex;
+  justify-content: center;
+  margin: -2px 0 4px;
+  min-height: 65px;
+  overflow: hidden;
+}
+
+.web-turnstile:empty {
+  display: none;
+}
+
+/* What the typed room password resolves to, between the fields and the hint.
+   Own line so the add dialog can say "this password already opens 房间名"
+   before anything is joined. */
+.web-gate-preview {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-caption);
+  overflow-wrap: anywhere;
+}
+
+.web-gate-preview:empty {
+  display: none;
+}
+
+/* A name field the dialog filled from the room's canonical name is read-only:
+   joining an existing room never renames it. */
+.web-gate-card input:disabled {
+  opacity: 0.75;
+  cursor: not-allowed;
+}
+
+.web-gate-card label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary, #444);
+}
+
+.web-gate-card input {
+  height: 36px;
+  padding: 0 10px;
+  font: inherit;
+  font-size: 14px;
+  color: inherit;
+  border-radius: var(--dsw-radius-sm, 8px);
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  background: var(--dsw-alias-bg-module-platform, #fff);
+}
+
+/* 登录 / 注册: two plain tabs; only the active one is raised. */
+.web-gate-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.05);
+}
+
+.web-gate-tabs button {
+  flex: 1;
+  height: 30px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--dsw-alias-label-secondary, #444);
+  background: transparent;
+  border: 0;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.web-gate-tabs button.is-active {
+  color: var(--dsw-alias-label-primary, #111);
+  background: var(--dsw-alias-bg-layer-2, #fff);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.web-gate-card button[type='submit'] {
+  height: 38px;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary-inverted, #fff);
+  background: var(--dsw-alias-state-business-primary, #4d6bfe);
+  border: 0;
+  border-radius: var(--dsw-radius-sm, 8px);
+  cursor: pointer;
+}
+
+/* No local sync loop on the web: the folder, the interval and the pending state
+   are all desktop facts. The markup stays (main.js writes into it), it is just
+   not shown. */
+.statusbar {
+  display: none !important;
+}
+
+/* ------------------------------------------------------------------ */
+/* Two panes: rooms on the left, the chat on the right                  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * #app is still the desktop window's flex column — title bar, body, status bar
+ * — but the middle is now a row: the room sidebar the web client adds, and the
+ * chat (message list over composer) beside it. The renderer's own elements are
+ * unchanged; only where they live moved.
+ */
+.app-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+
+.chat-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+/* The open room's name, beside the wordmark. Hidden until a room is open. */
+.titlebar-room {
+  flex: 0 1 auto;
+  max-width: 34%;
+  margin-left: 2px;
+  padding-left: 10px;
+  border-left: 1px solid var(--hairline);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* ------------------------------------------------------------------ */
+/* Room sidebar                                                        */
+/* ------------------------------------------------------------------ */
+
+/* DSH has sidebar tokens of its own; the room list is exactly that kind of
+   surface, so it follows them rather than re-deriving the colours. */
+.room-sidebar {
+  flex: none;
+  width: 236px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--hairline);
+  background: var(--dsw-specific-sidebar-fill, var(--surface-chrome));
+  color: var(--dsw-alias-label-primary);
+}
+
+.room-sidebar-head {
+  flex: none;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px 0 14px;
+}
+
+.room-sidebar-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.room-add {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out);
+}
+
+.room-add:hover {
+  background: var(--dsw-specific-sidebar-nav-item-hover, var(--dsw-alias-interactive-bg-hover));
+  color: var(--dsw-alias-label-primary);
+}
+
+.room-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 2px 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/*
+ * 小T — the built-in local friend above the room list.
+ *
+ * It is not a room: no remove button, no owner badge, always present. The row
+ * only selects the local friend chat; the highlight is the same shape as a
+ * selected room so the sidebar still reads as one list.
+ */
+.friend-list {
+  flex: none;
+  padding: 0 8px 8px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.friend-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.friend-item:hover {
+  background: var(--dsw-alias-bg-layer-2, rgba(0, 0, 0, 0.04));
+}
+
+.friend-item:focus-visible {
+  outline: 2px solid var(--dsw-alias-accent, #4d6bfe);
+  outline-offset: -2px;
+}
+
+.friend-item.is-active {
+  background: var(--dsw-specific-sidebar-item-selected, rgba(77, 107, 254, 0.12));
+}
+
+.friend-avatar {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #4d8ae6, #2f6bcc);
+  color: #fff;
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.friend-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.friend-name {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.friend-meta {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--dsw-alias-label-caption, #888);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.room-empty {
+  margin: 8px 6px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--dsw-alias-label-caption);
+}
+
+.room-item {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 7px 6px 7px 10px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  cursor: pointer;
+  user-select: none;
+  transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out);
+}
+
+.room-item:hover {
+  background: var(--dsw-specific-sidebar-nav-item-hover, var(--dsw-alias-interactive-bg-hover));
+}
+
+.room-item.is-active {
+  background: var(--dsw-specific-sidebar-nav-item-active, var(--dsw-alias-interactive-bg-hover));
+}
+
+/* The accent rail DSH puts on the active item of its own sidebars. */
+.room-item.is-active::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 9px;
+  bottom: 9px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--dsw-specific-sidebar-nav-item-active-accent, var(--dsw-alias-state-business-primary));
+}
+
+.room-item:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: -2px;
+}
+
+.room-item-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.room-item-title,
+.room-item-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.room-item-title {
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.room-item-meta {
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--dsw-alias-label-caption);
+}
+
+/* Only the hovered or focused row offers its delete button; a list of crosses
+   beside every room reads as decoration until one of them deletes something. */
+.room-item-del {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-caption);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--ds-transition-duration-fast) var(--ds-ease-in-out);
+}
+
+.room-item:hover .room-item-del,
+.room-item:focus-within .room-item-del,
+.room-item-del:focus-visible {
+  opacity: 1;
+}
+
+.room-item-del:hover {
+  background: var(--dsw-alias-interactive-bg-hover-danger);
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.room-sidebar-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--hairline);
+  font-size: 11px;
+  color: var(--dsw-alias-label-caption);
+}
+
+.room-account-label {
+  flex: none;
+}
+
+.room-account-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* 退出登录: a quiet text button, right-aligned in the account foot. */
+.room-signout {
+  flex: none;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 11px;
+  color: var(--dsw-alias-label-caption);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.room-signout:hover {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.room-signout:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* ------------------------------------------------------------------ */
+/* No room open: an overlay in the chat pane                           */
+/* ------------------------------------------------------------------ */
+
+.web-no-room {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  text-align: center;
+  background: var(--surface-canvas);
+}
+
+.web-no-room-big {
+  font-size: 40px;
+  line-height: 1;
+  opacity: 0.8;
+}
+
+.web-no-room-text {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+}
+
+.web-no-room-sub {
+  margin-bottom: 6px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* A composer that cannot send says so rather than accepting a message. */
+.composer-input:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* ------------------------------------------------------------------ */
+/* Room dialogs — the gate's card and inputs, two more shapes          */
+/* ------------------------------------------------------------------ */
+
+.web-gate-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.web-gate-card .web-gate-actions .btn {
+  height: 36px;
+  padding: 0 16px;
+  font-size: 13px;
+}
+
+/* The gate's submit rule paints a primary button; the confirmation's danger
+   button is deliberately not one, so it only needs the height above. */
+.web-gate-card .web-gate-actions .btn-danger {
+  color: var(--dsw-alias-state-error-primary);
+  border-color: transparent;
+  background: transparent;
+}
+
+.web-gate-card .web-gate-actions .btn-danger:hover {
+  background: var(--dsw-alias-interactive-bg-hover-danger);
+}
+
+/* A long room name must not widen the card. */
+.web-gate-card .web-gate-note {
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------------ */
+/* Room ownership: the manage entry, owner chip and manage dialog      */
+/* ------------------------------------------------------------------ */
+
+/* The title bar's 群管理 entry, beside the open room's name. */
+.room-manage {
+  flex: none;
+  height: 28px;
+  margin-left: 4px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+/* `.btn` sets display, which would beat the UA rule for [hidden]; keep the
+   attribute meaningful for the manage entry. */
+.room-manage[hidden] {
+  display: none !important;
+}
+
+/* "群主" chip in a sidebar row: you created this room, so you can manage it. */
+.room-item-owner {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  font-size: 10px;
+  line-height: 15px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* The management dialog: same card as the gate, but its own width/height so a
+   member list can scroll inside it. */
+.web-manage-card {
+  width: min(560px, 100%);
+  max-height: min(700px, calc(100dvh - 48px));
+  overflow: hidden;
+  gap: 10px;
+}
+
+.web-manage-card h1 {
+  margin-bottom: 0;
+}
+
+.web-manage-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+
+.web-manage-label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.web-manage-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.web-manage-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* The one-line explanation under a management action (e.g. 新增成员). */
+.web-manage-note {
+  margin: -2px 0 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--dsw-alias-label-caption);
+}
+
+.web-manage-members {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 240px;
+  overflow-y: auto;
+  margin: 0 -4px;
+  padding: 0 4px;
+}
+
+.room-manage-empty {
+  margin: 6px 2px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-caption);
+}
+
+.room-member {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  font-size: 13px;
+}
+
+.room-member:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.room-member-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.room-member-badge {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  font-size: 10px;
+  line-height: 15px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.room-member-badge.is-owner {
+  color: var(--dsw-alias-state-business-primary);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 45%, transparent);
+}
+
+.room-member-badge.is-admin {
+  color: var(--dsw-alias-state-warn-label);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-label) 45%, transparent);
+}
+
+.room-member-meta {
+  flex: none;
+  font-size: 11px;
+  color: var(--dsw-alias-label-caption);
+}
+
+.room-member .btn {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.web-manage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.web-manage-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 10px;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+
+/* Inline error next to a management hint. */
+.web-gate-hint.is-error {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+/* The notification-permission prompt: the gate's card, a touch wider so the
+   two-line explanation does not wrap awkwardly. */
+.web-notify-card {
+  width: min(430px, 100%);
+}
+
+/* ------------------------------------------------------------------ */
+/* Online members and the room voice call (web/call.js)               */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The online list is a sibling of the room list, not part of it: rooms are the
+ * account's saved places, this is who happens to be connected to the open one.
+ * It takes the remaining sidebar space under the rooms (capped, so a big room
+ * cannot squeeze the room list away) and scrolls on its own.
+ */
+.presence-panel {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 190px;
+  padding: 7px 8px 8px;
+  border-top: 1px solid var(--hairline);
+}
+
+.presence-panel[hidden] {
+  display: none;
+}
+
+.presence-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 5px 6px;
+}
+
+.presence-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.presence-count {
+  font-weight: 400;
+  color: var(--dsw-alias-label-caption);
+}
+
+.presence-call {
+  flex: none;
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11px;
+  border-radius: 999px;
+}
+
+.presence-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.presence-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 4px 6px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.presence-item:hover {
+  background: var(--dsw-specific-sidebar-nav-item-hover, var(--dsw-alias-interactive-bg-hover));
+}
+
+.presence-avatar {
+  flex: none;
+  width: 21px;
+  height: 21px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #6fa3e8, #3f74c9);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.presence-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.presence-badge {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 1.5;
+  background: var(--dsw-alias-bg-layer-3, rgba(0, 0, 0, 0.06));
+  color: var(--dsw-alias-label-secondary);
+}
+
+.presence-badge.owner {
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.presence-callmark {
+  flex: none;
+  font-size: 10px;
+  color: var(--dsw-alias-state-business-primary);
+}
+
+/*
+ * The voice-call bar between the message list and the composer. It is part of
+ * the chat column's flow (not a floating overlay) so it can never cover the
+ * composer or the newest message.
+ */
+.web-call {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 0 12px 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-2, #fff);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 8%);
+}
+
+.web-call.hidden {
+  display: none;
+}
+
+.web-call-main {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.web-call-icon {
+  flex: none;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.web-call-copy {
+  flex: none;
+  max-width: 46%;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.web-call-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+}
+
+.web-call-note {
+  font-size: 11px;
+  color: var(--dsw-alias-label-caption);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.web-call-people {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.web-call-person {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-3, rgba(0, 0, 0, 0.06));
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.web-call-person.is-muted {
+  opacity: 0.68;
+}
+
+.web-call-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.web-call-audio {
+  display: none;
+}
+
+/* A call in progress tints the composer's phone button without moving it. */
+body.in-call #btn-call {
+  color: var(--dsw-alias-state-business-primary);
+}
+
+/* ------------------------------------------------------------------ */
+/* Emoji picker (web/emoji.js)                                        */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The panel follows the Windows 11 emoji panel: a category rail with a back
+ * arrow, a search field, then sectioned grids of emoji. It is anchored above the
+ * composer and sits in the composer's own stacking context, so it covers the
+ * message list but never the input row it inserts into.
+ */
+.emoji-panel {
+  position: absolute;
+  right: 10px;
+  bottom: calc(100% + 8px);
+  z-index: 20;
+  width: 440px;
+  max-width: calc(100vw - 24px);
+  height: 520px;
+  max-height: calc(100dvh - 150px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  box-shadow: var(--dsw-elevation-prominent, 0 18px 48px rgba(0, 0, 0, 0.24));
+}
+
+.emoji-panel.hidden {
+  display: none;
+}
+
+.emoji-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 8px 0;
+}
+
+.emoji-back {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.emoji-back:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.emoji-tabs {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px 0 10px;
+}
+
+.emoji-tab {
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 32px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+}
+
+.emoji-tab:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.emoji-tab.is-active {
+  color: var(--dsw-alias-state-business-primary);
+}
+
+/* The small accent bar under the active category, as in the system panel. */
+.emoji-tab.is-active::after {
+  content: '';
+  position: absolute;
+  left: 9px;
+  right: 9px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+.emoji-search {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  margin: 8px 10px 6px;
+  padding: 0 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 4px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-caption);
+}
+
+.emoji-search svg {
+  flex: none;
+}
+
+.emoji-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 13px;
+}
+
+.emoji-search input::placeholder {
+  color: var(--dsw-alias-label-caption);
+}
+
+.emoji-search input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.emoji-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 10px 12px;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.25)) transparent;
+}
+
+.emoji-body::-webkit-scrollbar {
+  width: 8px;
+}
+
+.emoji-body::-webkit-scrollbar-thumb {
+  border-radius: 8px;
+  background: var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.25));
+}
+
+.emoji-section {
+  margin-top: 6px;
+}
+
+.emoji-section-title {
+  margin: 10px 2px 4px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+}
+
+.emoji-section:first-child .emoji-section-title {
+  margin-top: 4px;
+}
+
+.emoji-grid {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 2px;
+}
+
+.emoji-item {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 1;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+  font-family: 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', 'Segoe UI Symbol', sans-serif;
+  font-size: 29px;
+  line-height: 1;
+}
+
+.emoji-item:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.emoji-item:active {
+  background: var(--dsw-alias-interactive-bg-pressed, var(--dsw-alias-interactive-bg-hover));
+}
+
+.emoji-item:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: -2px;
+}
+
+.emoji-empty {
+  padding: 28px 12px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--dsw-alias-label-caption);
+}
+
+/* The composer's emoji button keeps a pressed look while the panel is open. */
+.composer-tools .btn.is-active {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+/*
+ * `.composer-tools .btn` sets its own display, which beats the UA stylesheet's
+ * [hidden] rule — so a tool button flagged hidden (the friend chat hides all
+ * four) would otherwise stay on screen. Keep the attribute decisive.
+ */
+.composer-tools .btn[hidden] {
+  display: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* Video call stage (web/call.js)                                     */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The video tiles sit above the message list, in the chat column's flow, so a
+ * call never covers what people are typing or the newest message. The stage
+ * only exists while somebody's camera is on; when it is, it takes at most a
+ * little under half the pane and the message list keeps the rest.
+ *
+ * The same stage has two expanded forms. Full screen makes it a fixed layer
+ * over the page (including an optional native full-screen request); minimized
+ * turns it into a small floating window above the composer, so the call keeps
+ * running while the conversation underneath stays usable.
+ */
+.web-video-stage {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: min(46vh, 400px);
+  padding: 6px 12px 0;
+}
+
+.web-video-stage.hidden {
+  display: none;
+}
+
+.web-video-stage:focus {
+  outline: none;
+}
+
+.web-video-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 0 6px;
+}
+
+.web-video-bar-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.web-video-title {
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+  white-space: nowrap;
+}
+
+.web-video-note {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--dsw-alias-label-caption);
+}
+
+.web-video-bar-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.web-video-bar .btn {
+  height: 28px;
+  min-width: 0;
+  padding: 0 9px;
+  border-radius: 8px;
+  border-color: var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+}
+
+.web-video-bar .btn:hover {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.web-video-bar .btn.btn-danger {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+/* The bar's own [hidden] must win over `.btn`'s display, as in the composer. */
+.web-video-bar .btn[hidden] {
+  display: none !important;
+}
+
+/* Mute, camera and hang up already exist on the call bar in inline mode;
+   full screen covers that bar, so it grows its own copies. */
+.web-video-stage:not(.is-fullscreen) .web-video-full-only {
+  display: none;
+}
+
+.web-video-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  align-content: start;
+  gap: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.web-video-tile {
+  position: relative;
+  min-height: 110px;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  background: linear-gradient(160deg, #232b36, #12171e);
+}
+
+.web-video-tile.is-camera-off {
+  background: var(--dsw-alias-bg-layer-3, rgba(0, 0, 0, 0.06));
+  border-color: transparent;
+}
+
+.web-video-media {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.web-video-feed {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: #000;
+}
+
+/* The person looking at their own camera expects a mirror. */
+.web-video-tile.is-self .web-video-feed {
+  transform: scaleX(-1);
+}
+
+.web-video-avatar {
+  width: 56px;
+  height: 56px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #6fa3e8, #3f74c9);
+  color: #fff;
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.web-video-label {
+  position: absolute;
+  left: 8px;
+  bottom: 6px;
+  max-width: calc(100% - 16px);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Full screen: the stage covers the page, above the shell but below dialogs. */
+.web-video-stage.is-fullscreen {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 160;
+  width: calc(100vw / var(--web-zoom, 1));
+  height: calc(100dvh / var(--web-zoom, 1));
+  max-height: none;
+  padding: max(8px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+    max(10px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  background: #0b0e12;
+  color: #f7f9fc;
+}
+
+.web-video-stage.is-fullscreen .web-video-bar {
+  padding: 2px 0 10px;
+}
+
+.web-video-stage.is-fullscreen .web-video-title {
+  font-size: 14px;
+  color: #f7f9fc;
+}
+
+.web-video-stage.is-fullscreen .web-video-note {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.web-video-stage.is-fullscreen .web-video-bar .btn {
+  height: 34px;
+  padding: 0 12px;
+  border-color: rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.1);
+  color: #f7f9fc;
+  font-size: 12px;
+}
+
+.web-video-stage.is-fullscreen .web-video-bar .btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+}
+
+.web-video-stage.is-fullscreen .web-video-bar .btn.is-active {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 70%, transparent);
+  border-color: transparent;
+  color: #fff;
+}
+
+.web-video-stage.is-fullscreen .web-video-bar .btn.btn-danger {
+  background: var(--dsw-alias-state-error-primary);
+  border-color: transparent;
+  color: #fff;
+}
+
+.web-video-stage.is-fullscreen .web-video-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  grid-auto-rows: minmax(0, 1fr);
+  align-content: stretch;
+  gap: 10px;
+}
+
+.web-video-stage.is-fullscreen .web-video-tile {
+  height: 100%;
+  min-height: 0;
+  aspect-ratio: auto;
+  border: 0;
+  border-radius: 14px;
+  background: #000;
+}
+
+.web-video-stage.is-fullscreen .web-video-tile.is-camera-off {
+  background: #161b22;
+  border: 1px solid #2b323c;
+}
+
+.web-video-stage.is-fullscreen .web-video-avatar {
+  width: 88px;
+  height: 88px;
+  font-size: 32px;
+}
+
+.web-video-stage.is-fullscreen .web-video-label {
+  left: 10px;
+  bottom: 8px;
+  font-size: 12px;
+}
+
+/* Minimized: a floating preview that leaves the chat and composer usable. */
+.web-video-stage.is-minimized {
+  position: fixed;
+  right: max(8px, env(safe-area-inset-right));
+  bottom: var(--web-video-mini-bottom, calc(92px + env(safe-area-inset-bottom)));
+  z-index: 150;
+  width: min(46vw, 200px);
+  max-height: none;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 14px;
+  background: #0b0e12;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.36);
+  cursor: pointer;
+}
+
+.web-video-stage.is-minimized .web-video-grid {
+  display: block;
+  height: auto;
+  overflow: hidden;
+}
+
+.web-video-stage.is-minimized .web-video-tile {
+  display: none;
+}
+
+.web-video-stage.is-minimized .web-video-tile.is-mini {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  aspect-ratio: 4 / 3;
+  border: 0;
+  border-radius: 0;
+}
+
+.web-video-stage.is-minimized .web-video-bar {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 2;
+  min-height: 0;
+  padding: 4px;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.68), transparent);
+  pointer-events: none;
+}
+
+.web-video-stage.is-minimized .web-video-bar-copy {
+  display: none;
+}
+
+.web-video-stage.is-minimized .web-video-bar-actions {
+  width: 100%;
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  gap: 3px;
+  pointer-events: auto;
+}
+
+.web-video-stage.is-minimized .web-video-bar .btn {
+  height: 24px;
+  padding: 0 6px;
+  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(8, 12, 18, 0.72);
+  color: #fff;
+  font-size: 10px;
+  backdrop-filter: blur(6px);
+}
+
+.web-video-stage.is-minimized .web-video-full-only {
+  display: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* Phones and other narrow windows                                     */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Below 720px the two-pane window cannot fit. The room list becomes an
+ * off-canvas drawer opened by the title bar's ☰ (web/mobile.js), the title bar
+ * keeps only its useful controls, and the composer gets touch-sized targets
+ * and the phone's safe-area padding. The desktop layout is untouched above the
+ * breakpoint.
+ */
+@media (max-width: 720px) {
+  .titlebar {
+    height: calc(48px + env(safe-area-inset-top));
+    padding: env(safe-area-inset-top) max(6px, env(safe-area-inset-right)) 0
+      max(6px, env(safe-area-inset-left));
+    gap: 4px;
+  }
+
+  .titlebar-menu {
+    display: inline-flex;
+    flex: none;
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    margin-left: -2px;
+    padding: 0;
+    align-items: center;
+    justify-content: center;
+    border-color: transparent;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--dsw-alias-label-secondary);
+    font-size: 20px;
+    line-height: 1;
+  }
+
+  .titlebar-menu:hover,
+  .titlebar-menu:active {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+
+  .titlebar .brand {
+    flex: none;
+    gap: 0;
+  }
+
+  .titlebar .brand span {
+    display: none;
+  }
+
+  .titlebar .brand img {
+    width: 20px;
+    height: 20px;
+  }
+
+  .titlebar-room {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
+    margin: 0;
+    padding: 0 4px;
+    border-left: 0;
+    font-size: 14px;
+    font-weight: 500;
+  }
+
+  .titlebar .spacer {
+    display: none;
+  }
+
+  .titlebar .status {
+    flex: none;
+    max-width: 18px;
+    gap: 0;
+  }
+
+  .titlebar .status #conn-text {
+    display: none;
+  }
+
+  .titlebar-actions {
+    gap: 0;
+  }
+
+  .titlebar-actions .btn {
+    height: 40px;
+    min-width: 40px;
+    padding: 0 8px;
+    border-radius: 10px;
+    font-size: 16px;
+  }
+
+  .room-manage {
+    flex: none;
+    height: 30px;
+    margin-left: 0;
+    padding: 0 8px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+
+  /* Search opens as a full-width bar under the title instead of squeezing the
+     room name, the connection dot and the action buttons into a phone width. */
+  .titlebar .searchbar {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: max(8px, env(safe-area-inset-left));
+    right: max(8px, env(safe-area-inset-right));
+    z-index: 8;
+    height: 44px;
+    flex: none;
+    min-width: 0;
+    padding: 0 10px;
+    background: var(--dsw-alias-bg-layer-2);
+    box-shadow: var(--dsw-elevation-prominent, 0 18px 48px rgba(0, 0, 0, 0.24));
+  }
+
+  .searchbar input {
+    font-size: 16px;
+  }
+
+  .searchbar .nav {
+    min-width: 32px;
+    height: 32px;
+  }
+
+  /* The sidebar turns into a drawer over the chat. */
+  .app-body {
+    position: relative;
+  }
+
+  .room-sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 191;
+    width: min(86vw, 320px);
+    padding-top: env(safe-area-inset-top);
+    transform: translateX(-100%);
+    visibility: hidden;
+    border-right: 1px solid var(--hairline);
+    box-shadow: 18px 0 40px rgb(0 0 0 / 18%);
+    transition:
+      transform var(--ds-transition-duration-slow, 0.3s) var(--ds-ease-in-out, ease),
+      visibility var(--ds-transition-duration-slow, 0.3s) var(--ds-ease-in-out, ease);
+  }
+
+  body.rooms-open .room-sidebar {
+    transform: translateX(0);
+    visibility: visible;
+  }
+
+  body.rooms-open .room-sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 190;
+    background: rgba(0, 0, 0, 0.42);
+    backdrop-filter: blur(2px);
+    touch-action: none;
+  }
+
+  .room-sidebar-head {
+    height: 52px;
+    padding: 0 10px 0 16px;
+    gap: 4px;
+  }
+
+  .room-sidebar-title {
+    flex: 1 1 auto;
+    font-size: 13px;
+  }
+
+  .room-add {
+    flex: none;
+    width: 36px;
+    height: 36px;
+    font-size: 20px;
+  }
+
+  .room-sidebar-close {
+    display: inline-flex;
+    flex: none;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--dsw-alias-label-secondary);
+    font: inherit;
+    font-size: 16px;
+    cursor: pointer;
+  }
+
+  .room-sidebar-close:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+
+  .room-list {
+    padding: 2px 10px 12px;
+  }
+
+  .room-item {
+    padding: 10px 6px 10px 12px;
+  }
+
+  .room-item-title {
+    font-size: 14px;
+  }
+
+  /* There is no hover on a phone, so the remove cross cannot hide until the
+     pointer arrives — it would be unreachable. */
+  .room-item-del {
+    width: 32px;
+    height: 32px;
+    opacity: 1;
+    font-size: 16px;
+  }
+
+  .friend-item {
+    padding: 10px;
+  }
+
+  .presence-panel {
+    max-height: 150px;
+  }
+
+  .presence-call {
+    height: 30px;
+    padding: 0 10px;
+  }
+
+  .room-sidebar-foot {
+    padding: 10px 16px calc(10px + env(safe-area-inset-bottom));
+  }
+
+  .chat-pane {
+    width: 100%;
+  }
+
+  .msg-list {
+    padding: 10px 10px 6px;
+    gap: 9px;
+    overscroll-behavior: contain;
+  }
+
+  /* The UI style packs (site.css / harness.css) raise these rules' specificity
+     with html[data-ui]; the phone's margin has to win over both. */
+  html[data-ui] .msg-list {
+    padding-inline: 10px;
+  }
+
+  .msg,
+  html[data-ui] .msg {
+    max-width: 88%;
+  }
+
+  .msg-head {
+    gap: 6px;
+    padding: 0 2px;
+  }
+
+  .bubble {
+    padding: 8px 10px;
+  }
+
+  .attach-image,
+  .attach-video {
+    max-width: 100%;
+    max-height: 260px;
+  }
+
+  .file-card {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
+  }
+
+  .attach-audio {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .attach-audio audio {
+    max-width: 100%;
+  }
+
+  .composer {
+    padding: 6px max(8px, env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom))
+      max(8px, env(safe-area-inset-left));
+    gap: 5px;
+  }
+
+  .composer-row {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .composer-input {
+    min-height: 40px;
+    max-height: min(32dvh, 180px);
+    padding: 8px 10px;
+    /* 16px keeps iOS Safari from zooming the entire page into the input. */
+    font-size: 16px;
+  }
+
+  .composer-tools {
+    gap: 2px;
+  }
+
+  .composer-tools .btn {
+    width: 38px;
+    height: 38px;
+    min-width: 38px;
+    padding: 0;
+    border-radius: 10px;
+    font-size: 17px;
+  }
+
+  #btn-send {
+    height: 38px;
+    min-width: 62px;
+    padding: 0 16px;
+    border-radius: 10px;
+  }
+
+  .composer-reply .btn {
+    height: 30px;
+    min-width: 30px;
+  }
+
+  .composer-preview {
+    max-height: 32dvh;
+  }
+
+  .composer-mention .mention-item {
+    padding: 10px;
+  }
+
+  .web-call {
+    margin: 0 8px 6px;
+    padding: 8px;
+    gap: 6px 8px;
+    border-radius: 12px;
+  }
+
+  .web-call-main {
+    flex: 1 1 100%;
+  }
+
+  .web-call-copy {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .web-call-people {
+    flex: 0 1 auto;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+
+  .web-call-people::-webkit-scrollbar {
+    display: none;
+  }
+
+  .web-call-person {
+    white-space: nowrap;
+  }
+
+  .web-call-actions {
+    width: 100%;
+    margin-left: 0;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .web-call-actions .btn {
+    height: 38px;
+    padding: 0 14px;
+  }
+
+  /* Video stage, compact and touch-sized before it is expanded. */
+  .web-video-stage {
+    max-height: 36vh;
+    padding: 4px 8px 0;
+  }
+
+  .web-video-bar {
+    gap: 4px;
+    padding-bottom: 5px;
+  }
+
+  .web-video-title {
+    font-size: 11px;
+  }
+
+  .web-video-note {
+    font-size: 10px;
+  }
+
+  .web-video-bar .btn {
+    height: 32px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+
+  .web-video-grid {
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 6px;
+  }
+
+  .web-video-tile {
+    min-height: 90px;
+    border-radius: 10px;
+  }
+
+  .web-video-avatar {
+    width: 44px;
+    height: 44px;
+    font-size: 17px;
+  }
+
+  .web-video-label {
+    left: 6px;
+    bottom: 4px;
+    font-size: 10px;
+  }
+
+  .web-video-stage.is-fullscreen {
+    padding: calc(env(safe-area-inset-top) + 6px) max(8px, env(safe-area-inset-right))
+      calc(env(safe-area-inset-bottom) + 8px) max(8px, env(safe-area-inset-left));
+  }
+
+  .web-video-stage.is-fullscreen .web-video-bar {
+    flex-wrap: wrap;
+    padding-bottom: 6px;
+  }
+
+  .web-video-stage.is-fullscreen .web-video-bar-copy {
+    flex: 1 1 100%;
+  }
+
+  .web-video-stage.is-fullscreen .web-video-bar-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+  }
+
+  .web-video-stage.is-fullscreen .web-video-bar .btn {
+    flex: 0 1 auto;
+    height: 38px;
+    padding: 0 12px;
+    font-size: 12px;
+  }
+
+  .web-video-stage.is-fullscreen .web-video-grid {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+    gap: 6px;
+  }
+
+  .web-video-stage.is-fullscreen .web-video-tile {
+    border-radius: 10px;
+  }
+
+  .web-video-stage.is-minimized {
+    width: min(48vw, 190px);
+  }
+
+  .emoji-panel {
+    left: 6px;
+    right: 6px;
+    width: auto;
+    max-width: none;
+    height: min(60dvh, 460px);
+  }
+
+  .emoji-grid {
+    grid-template-columns: repeat(7, 1fr);
+  }
+
+  .emoji-item {
+    font-size: 24px;
+  }
+
+  .web-gate {
+    padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+      max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  }
+
+  .web-gate-card {
+    width: 100%;
+    max-height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 24px);
+    overflow-y: auto;
+    padding: 20px;
+    border-radius: 16px;
+  }
+
+  .web-gate-card input {
+    height: 44px;
+    font-size: 16px;
+  }
+
+  .web-gate-card button[type='submit'] {
+    height: 44px;
+    font-size: 15px;
+  }
+
+  .web-gate-tabs button {
+    height: 36px;
+  }
+
+  .web-manage-card {
+    max-height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 24px);
+  }
+
+  .modal-mask {
+    padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right))
+      max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+  }
+
+  .modal {
+    width: calc(100vw - 20px);
+    max-height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 20px);
+    border-radius: 14px;
+  }
+
+  .modal-header {
+    padding: 12px 14px;
+  }
+
+  .modal-body {
+    padding: 14px;
+    gap: 12px;
+  }
+
+  .modal-footer {
+    flex-wrap: wrap;
+    padding: 10px 14px;
+  }
+
+  .modal-footer .btn {
+    min-height: 38px;
+  }
+
+  .web-no-room {
+    padding: 24px max(18px, env(safe-area-inset-right)) 24px max(18px, env(safe-area-inset-left));
+  }
+
+  .toasts {
+    left: 10px;
+    right: 10px;
+    bottom: calc(env(safe-area-inset-bottom) + 94px);
+  }
+
+  .toast {
+    max-width: 100%;
+  }
+
+  .lightbox {
+    padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+      max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  }
+
+  .lightbox .close {
+    top: calc(env(safe-area-inset-top) + 8px);
+    right: calc(env(safe-area-inset-right) + 8px);
+    width: 44px;
+    height: 44px;
+  }
+
+  button,
+  .room-item,
+  .friend-item {
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+}
+
+/* A narrow phone loses the wordmark first, then the connection dot: both are
+   useful but neither is worth a truncated room name. */
+@media (max-width: 390px) {
+  .titlebar .brand {
+    display: none;
+  }
+
+  .titlebar .status {
+    display: none;
+  }
+}
+
+/* On a short landscape phone the chat has room for the call or for messages,
+   so the inline stage stays small; full screen still gets the whole viewport. */
+@media (max-width: 720px) and (max-height: 520px) {
+  .web-video-stage:not(.is-fullscreen):not(.is-minimized) {
+    max-height: 30vh;
+  }
+
+  .web-video-stage.is-fullscreen .web-video-bar-copy {
+    flex: 0 1 auto;
+  }
+
+  .web-video-stage.is-fullscreen .web-video-bar-actions {
+    width: auto;
+    margin-left: auto;
+  }
+
+  .web-video-stage.is-fullscreen .web-video-bar .btn {
+    height: 32px;
+  }
+}
+
+/* Below 520px the composer's controls move under the input instead of leaving
+   a textarea barely wider than the send button. */
+@media (max-width: 520px) {
+  .composer-input {
+    order: -1;
+    flex: 1 1 100%;
+  }
+
+  .composer-tools {
+    flex: 1 1 auto;
+  }
+
+  #btn-send {
+    margin-left: auto;
+  }
+}

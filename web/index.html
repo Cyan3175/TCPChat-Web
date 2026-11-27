@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <!-- viewport-fit=cover lets the page paint under a phone's notch and home
+         indicator; web.css puts the content back inside the safe area. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <!--
+      Tighter than the desktop build's policy in one place and looser in another:
+      connect-src has to allow the WebSocket, img/media have to allow the blob
+      URLs the attachment pipeline hands to the renderer, frame-src needs 'self'
+      for the hidden frame that receives a 另存为 download, worker-src needs
+      'self' for the notification service worker, manifest-src needs 'self' for
+      the web app manifest, and the account gate's Cloudflare Turnstile
+      challenge needs its script, its iframe and its own network calls.
+      Everything else stays closed; the page loads only its own files plus the
+      challenge.
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://challenges.cloudflare.com; media-src 'self' blob:; font-src 'self'; frame-src 'self' https://challenges.cloudflare.com; worker-src 'self'; manifest-src 'self'; connect-src 'self' ws: wss: https://challenges.cloudflare.com; form-action 'none'; base-uri 'none'; object-src 'none'"
+    />
+    <title>TCP Chat</title>
+    <meta name="theme-color" content="#f9f8f8" />
+    <!-- Tab icon. The SVG is crisp at any size; the PNG/ICO are fallbacks for
+         browsers and platforms that do not take SVG favicons. -->
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <!-- The web app manifest: what lets a browser install the site as an app.
+         On iOS it is the Home Screen install (apple-mobile-web-app-capable) that
+         launches the page standalone, and standalone is a prerequisite for the
+         notification permission there. -->
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="TCP Chat" />
+
+    <!-- The desktop renderer's stylesheets, copied in by scripts/build-web.mjs. -->
+    <link rel="stylesheet" href="./styles/tokens.css" />
+    <link rel="stylesheet" href="./styles/base.css" />
+    <link rel="stylesheet" href="./katex/katex.min.css" />
+    <link rel="stylesheet" href="./styles/markdown.css" />
+    <link rel="stylesheet" href="./styles/app.css" />
+    <link rel="stylesheet" href="./styles/glass.css" />
+    <link rel="stylesheet" href="./styles/deepseek.css" />
+    <link rel="stylesheet" href="./styles/site.css" />
+    <link rel="stylesheet" href="./styles/harness.css" />
+    <!-- Last: what a browser window needs that an Electron window did not. -->
+    <link rel="stylesheet" href="./web.css" />
+  </head>
+  <body data-glass="off" data-web="on">
+    <!--
+      The markup is the desktop window's, element for element, including the ones
+      a browser cannot use: the renderer wires every control by id at boot and
+      does not test for its absence, so the window buttons and the resize handles
+      are kept and hidden by web.css rather than dropped. Removing them made boot
+      die on a null addEventListener.
+
+      One structural difference from the desktop window: the title bar spans the
+      page, and everything below it is a row of two panes — the room sidebar the
+      web client adds (a desktop window has no accounts, so it has no room list)
+      and the chat itself. The renderer's own ids are unchanged and it finds them
+      by id wherever they sit in the tree, so the chat pane is pure layout.
+    -->
+    <div id="plain-bg" hidden><img id="plain-bg-img" alt="" /></div>
+
+    <div id="app">
+      <header class="titlebar">
+        <!-- Phone-only entry to the room drawer. On a wide window the room
+             list is always visible, and web.css hides this button. -->
+        <button
+          class="btn titlebar-menu"
+          id="btn-rooms"
+          type="button"
+          title="房间列表"
+          aria-label="打开房间列表"
+          aria-controls="room-sidebar"
+          aria-expanded="false"
+        >
+          ☰
+        </button>
+
+        <div class="brand">
+          <img src="./assets/icon.png" alt="" />
+          <span>TCP Chat</span>
+        </div>
+
+        <span class="titlebar-room" id="titlebar-room" hidden></span>
+
+        <!-- Only rendered for a room's owner or a global admin: the entry to
+             member management, renaming and dissolving the open room. -->
+        <button
+          class="btn btn-ghost room-manage"
+          id="btn-room-manage"
+          type="button"
+          title="群管理"
+          hidden
+        >
+          群管理
+        </button>
+
+        <div class="searchbar hidden" id="searchbar">
+          <span aria-hidden="true">🔍</span>
+          <input
+            type="search"
+            id="search-input"
+            placeholder="搜索消息…"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <span class="count" id="search-count"></span>
+          <button class="nav" id="search-prev" type="button" title="上一个 (Shift+Enter)">▲</button>
+          <button class="nav" id="search-next" type="button" title="下一个 (Enter)">▼</button>
+          <button class="nav" id="search-close" type="button" title="关闭 (Esc)">✕</button>
+        </div>
+
+        <div class="spacer"></div>
+
+        <div class="status" id="conn-status" title="连接状态">
+          <span class="dot" id="conn-dot"></span>
+          <span id="conn-text">正在连接…</span>
+        </div>
+
+        <div class="titlebar-actions">
+          <button class="btn" id="btn-search" type="button" title="搜索 (Ctrl+F)">🔍</button>
+          <button class="btn" id="btn-shot" type="button" title="截图整个窗口并复制到剪贴板">📷</button>
+          <button class="btn" id="btn-settings" type="button" title="设置">⚙</button>
+          <button class="btn" id="btn-min" type="button" title="最小化">─</button>
+          <button class="btn" id="btn-max" type="button" title="最大化">▢</button>
+          <button class="btn close" id="btn-close" type="button" title="关闭">✕</button>
+        </div>
+      </header>
+
+      <div class="app-body">
+        <!-- Phone-only scrim behind the room drawer. It is a plain element so
+             the sidebar itself can keep its desktop position and styling. -->
+        <div class="room-sidebar-backdrop" id="room-sidebar-backdrop" aria-hidden="true"></div>
+
+        <aside class="room-sidebar" id="room-sidebar" aria-label="房间">
+          <div class="room-sidebar-head">
+            <span class="room-sidebar-title">房间</span>
+            <button
+              class="room-add"
+              id="room-add"
+              type="button"
+              title="新建或加入房间"
+              aria-label="新建或加入房间"
+            >
+              ＋
+            </button>
+            <button
+              class="room-sidebar-close"
+              id="room-sidebar-close"
+              type="button"
+              title="关闭房间列表"
+              aria-label="关闭房间列表"
+            >
+              ✕
+            </button>
+          </div>
+          <!-- Filled by web/rooms.js from GET /api/rooms; the shell is static so
+               the two panes exist before any request finishes. -->
+          <div class="room-list" id="room-list"></div>
+          <!-- Who is connected right now, pushed by the room socket. Hidden
+               until the socket's hello names at least one member. -->
+          <div class="presence-panel" id="presence-panel" hidden>
+            <div class="presence-head">
+              <span class="presence-title">在线 <span class="presence-count" id="presence-count">0</span></span>
+              <button
+                class="btn btn-ghost presence-call"
+                id="presence-call"
+                type="button"
+                title="发起或加入语音/视频通话"
+              >
+                📞 通话
+              </button>
+            </div>
+            <div class="presence-list" id="presence-list"></div>
+          </div>
+          <div class="room-sidebar-foot">
+            <span class="room-account-label">当前账号</span>
+            <span class="room-account-name" id="room-account"></span>
+            <button class="room-signout" id="room-signout" type="button" title="退出登录">退出登录</button>
+          </div>
+        </aside>
+
+        <div class="chat-pane">
+          <!-- Shown when the account has no room open: the chat below has
+               nothing to draw and the composer is disabled until one is. -->
+          <div class="web-no-room hidden" id="web-no-room">
+            <div class="web-no-room-big" aria-hidden="true">💬</div>
+            <div class="web-no-room-text">还没有房间</div>
+            <div class="web-no-room-sub">新建一个房间，或输入房间密码加入已有的房间。</div>
+            <button class="btn btn-primary" id="web-no-room-add" type="button">新建 / 加入房间</button>
+          </div>
+
+          <!-- The call's video tiles. Hidden while nobody has a camera on;
+               when a participant turns theirs on the stage takes the top of the
+               chat pane and the message list shrinks under it. Its own bar can
+               expand the stage to the whole page, collapse it into the floating
+               mini window, and (in full screen) mute, switch camera or hang up
+               without going back to the call bar. -->
+          <section
+            class="web-video-stage hidden"
+            id="web-video-stage"
+            aria-label="视频通话"
+            tabindex="-1"
+          >
+            <div class="web-video-bar" id="web-video-bar">
+              <div class="web-video-bar-copy">
+                <span class="web-video-title" id="web-video-title">视频通话</span>
+                <span class="web-video-note" id="web-video-note"></span>
+              </div>
+              <div class="web-video-bar-actions">
+                <button
+                  class="btn btn-ghost web-video-full-only"
+                  id="web-video-mute"
+                  type="button"
+                >
+                  静音
+                </button>
+                <button
+                  class="btn btn-ghost web-video-full-only"
+                  id="web-video-camera"
+                  type="button"
+                >
+                  关摄像头
+                </button>
+                <button class="btn" id="web-video-minimize" type="button" title="最小化视频通话">
+                  最小化
+                </button>
+                <button class="btn" id="web-video-fullscreen" type="button" title="全屏视频通话">
+                  全屏
+                </button>
+                <button
+                  class="btn btn-danger web-video-full-only"
+                  id="web-video-leave"
+                  type="button"
+                >
+                  挂断
+                </button>
+              </div>
+            </div>
+            <div class="web-video-grid" id="web-video-grid"></div>
+          </section>
+
+          <main class="msg-list" id="msg-list" tabindex="-1">
+            <div class="empty-state" id="empty-state">
+              <div class="big">💬</div>
+              <div id="empty-text">正在连接…</div>
+            </div>
+          </main>
+
+          <!-- The room's voice-call bar. Hidden when nobody is calling; shows a
+               join invitation, or the participants and mute/hang-up controls
+               while this page is in the call. Filled by web/call.js. -->
+          <div class="web-call hidden" id="web-call">
+            <div class="web-call-main">
+              <span class="web-call-icon" aria-hidden="true">📞</span>
+              <div class="web-call-copy">
+                <span class="web-call-title" id="web-call-title">语音通话</span>
+                <span class="web-call-note" id="web-call-note"></span>
+              </div>
+              <div class="web-call-people" id="web-call-people"></div>
+            </div>
+            <div class="web-call-actions">
+              <button class="btn btn-primary" id="web-call-join" type="button" hidden>加入</button>
+              <button class="btn btn-ghost" id="web-call-dismiss" type="button" hidden>忽略</button>
+              <button class="btn" id="web-call-mute" type="button" hidden>静音</button>
+              <button class="btn" id="web-call-camera" type="button" hidden>开摄像头</button>
+              <button class="btn btn-danger" id="web-call-leave" type="button" hidden>挂断</button>
+            </div>
+            <div class="web-call-audio" id="web-call-audio" hidden></div>
+          </div>
+
+          <footer class="composer" id="composer">
+            <div class="composer-reply hidden" id="composer-reply">
+              <div class="txt" id="reply-text"></div>
+              <button class="btn btn-ghost" id="reply-cancel" type="button" title="取消引用">✕</button>
+            </div>
+            <div class="composer-preview hidden" id="composer-preview">
+              <div class="md" id="composer-preview-md"></div>
+            </div>
+            <div class="composer-mention hidden" id="composer-mention"></div>
+            <!-- The Windows-style emoji panel, filled by web/emoji.js. It is
+                 absolutely positioned above the composer. -->
+            <div
+              class="emoji-panel hidden"
+              id="emoji-panel"
+              role="dialog"
+              aria-label="表情符号"
+            ></div>
+            <div class="composer-row">
+              <div class="composer-tools">
+                <button
+                  class="btn btn-ghost"
+                  id="btn-emoji"
+                  type="button"
+                  title="表情符号"
+                >
+                  😊
+                </button>
+                <button class="btn btn-ghost" id="btn-attach" type="button" title="发送文件">📎</button>
+                <button class="btn btn-ghost" id="btn-voice" type="button" title="语音消息">🎤</button>
+                <button class="btn btn-ghost" id="btn-call" type="button" title="发起或加入语音/视频通话">📞</button>
+              </div>
+              <textarea
+                class="composer-input"
+                id="composer-input"
+                rows="1"
+                placeholder="输入消息，Enter 发送，Shift+Enter 换行 · Ctrl+V或右键粘贴文件 · 群主/管理员可以@成员或@所有人"
+                spellcheck="false"
+              ></textarea>
+              <button class="btn btn-primary" id="btn-send" type="button" title="发送 (Enter)">发送</button>
+            </div>
+          </footer>
+        </div>
+      </div>
+
+      <footer class="statusbar">
+        <span id="status-text" class="grow"></span>
+        <span class="sep">|</span>
+        <span id="status-count">0 条</span>
+        <span class="sep">|</span>
+        <span id="status-poll">3 秒</span>
+        <span class="sep">|</span>
+        <span id="status-sync">尚未同步</span>
+        <span class="sep">|</span>
+        <span id="status-zoom" title="Ctrl +/- 缩放">100%</span>
+        <span class="sep">|</span>
+        <span id="status-folder" class="path" title=""></span>
+      </footer>
+    </div>
+
+    <!-- Frameless resize affordances; hidden in a page by web.css. -->
+    <div class="rz rz-n" data-dir="n"></div>
+    <div class="rz rz-s" data-dir="s"></div>
+    <div class="rz rz-w" data-dir="w"></div>
+    <div class="rz rz-e" data-dir="e"></div>
+    <div class="rz rz-nw" data-dir="nw"></div>
+    <div class="rz rz-ne" data-dir="ne"></div>
+    <div class="rz rz-sw" data-dir="sw"></div>
+    <div class="rz rz-se" data-dir="se"></div>
+
+    <div class="toasts" id="toasts"></div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

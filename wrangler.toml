@@ -1,0 +1,141 @@
+# TCP Chat web backend.
+#
+# One Worker, one Durable Object (the room), one R2 bucket (encrypted
+# attachments). The client encrypts before anything reaches this code, so none
+# of it needs the chat password.
+#
+# Secrets: npx wrangler secret put ROOM_TOKEN is required before the API will
+# answer at all; without it every /api route and the WebSocket upgrade fail
+# closed with a 500. Nothing secret belongs in this file.
+
+# ---------------------------------------------------------------------------
+# Worker
+# ---------------------------------------------------------------------------
+name = "tcp"
+main = "worker/src/index.js"
+
+# Pinned to the API behaviour this Worker was written against. No compatibility
+# flags: the code uses only standard Web APIs (fetch, crypto.subtle,
+# WebSocketPair) plus the Durable Object and R2 bindings, so nodejs_compat is
+# not needed and stays off.
+compatibility_date = "2026-01-01"
+
+# No workers.dev address: it was the first thing that worked and the wrong one to
+# keep, because *.workers.dev is DNS-poisoned on some networks. The site answers
+# on tcpchat.dpdns.org only.
+workers_dev = false
+
+# ---------------------------------------------------------------------------
+# Static client
+# ---------------------------------------------------------------------------
+# npm run build in this directory writes the client bundle to dist/; the Worker
+# serves it from the ASSETS binding. run_worker_first sends every request
+# through the Worker, so /api/* and /ws can never be shadowed by a file in
+# dist/ and the fallback to index.html for a deep link lives in one place
+# (handleAsset in worker/src/index.js).
+[assets]
+directory = "dist"
+binding = "ASSETS"
+run_worker_first = true
+
+# ---------------------------------------------------------------------------
+# Durable Object: the room
+# ---------------------------------------------------------------------------
+# One object, addressed as ROOM.idFromName("main"), holding the message log,
+# the withdrawn names and every open socket.
+[[durable_objects.bindings]]
+name = "ROOM"
+class_name = "Room"
+
+# SQLite-backed classes must say so at creation: a Durable Object created as a
+# key-value class cannot be converted afterwards, which is why the first
+# migration already uses new_sqlite_classes.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]
+
+# ---------------------------------------------------------------------------
+# R2: encrypted attachment bytes
+# ---------------------------------------------------------------------------
+# R2 holds only ciphertext: the browser encrypts before uploading. The bucket is
+# created once with `npx wrangler r2 bucket create tcpchat-files`; without the
+# binding the file API answers 500 but text chat keeps working. The quota guard
+# below keeps this account's combined R2 usage under the free tier.
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "tcpchat-files"
+
+# ---------------------------------------------------------------------------
+# Hostname
+# ---------------------------------------------------------------------------
+# tcpchat.dpdns.org is a free DigitalPlat domain whose nameservers are delegated
+# to this Cloudflare account, so the zone is ours and a route is enough. The DNS
+# record is a proxied placeholder (AAAA 100::): a routed Worker answers at the
+# edge, so the origin address is never contacted, and the route is what hands the
+# hostname to the script.
+#
+# The workers.dev address is deliberately off. It was the first thing that worked
+# and it is reachable-proof: *.workers.dev is DNS-poisoned on some networks, so a
+# hostname on a zone with real delegation is the only address worth keeping.
+[[routes]]
+pattern = "tcpchat.dpdns.org/*"
+zone_name = "tcpchat.dpdns.org"
+
+# ---------------------------------------------------------------------------
+# Variables
+# ---------------------------------------------------------------------------
+# Accounts allowed to open the /admin dashboard and call /api/admin/*, by
+# account name, comma-separated, trimmed and case-insensitive.
+#
+# This is narrower than the account's global-admin flag: every global admin has
+# in-chat moderation (kick / rename / dissolve / clear any room it can see), but
+# only the names listed here get the dashboard page and its APIs. Names not on
+# the list keep their moderation powers and are answered like ordinary members
+# on /api/admin/*. Unset or blank falls back to the seeded admin's name
+# (Cyanclay), so the dashboard always has one operator; do not deploy a list
+# that removes the last administrator you can log in as.
+[vars]
+DASHBOARD_ADMINS = "Cyanclay"
+
+# Cloudflare Turnstile human verification. The site key is public (the browser
+# widget needs it and GET /api/config relays it); the matching secret is a
+# Worker SECRET, set once with `npx wrangler secret put TURNSTILE_SECRET_KEY`,
+# never placed in this file. Register and login are refused without a valid
+# token when the secret is present; with neither key set (local development)
+# the check is skipped and the old token-free flow is kept for the tests.
+TURNSTILE_SITE_KEY = "0x4AAAAAAGKNVB4OcnTC6ZtL"
+
+# Turnstile hostnames allowed to have minted a token. When this is set (and the
+# secret is a real key, not Cloudflare's 1x/2x test pair) the Worker checks the
+# siteverify answer itself: the token's hostname must be here, its action must
+# be the one the page used, and its challenge must be fresh. That makes the
+# server independent of the widget dashboard's domain allow-list, so a
+# misconfigured or temporarily widened allow-list cannot become a bypass.
+# Comma-separated, lowercase. Leave empty in local development if the deployment
+# renders a widget for localhost.
+TURNSTILE_HOSTNAMES = "tcpchat.dpdns.org"
+
+# Comma-separated list of client IPs (or IPv4 CIDRs) that skip every Turnstile
+# human-verification check. Left empty, every visitor — including the owner's own
+# machine — is challenged on every site open and on login/register. An IPv4 entry
+# may be a plain address (203.0.113.7) or a CIDR (198.51.100.0/24); IPv6 entries
+# match exactly.
+TURNSTILE_SKIP_IPS = ""
+
+# R2 free-tier limits, enforced by the quota guard in the index Durable Object.
+# The free tier is per ACCOUNT, not per bucket: if any other bucket or Worker on
+# this account also uses R2, lower these numbers so the combined usage keeps the
+# real allowance (the guard is deliberately conservative: 90% of each cap, and
+# reserved bytes are never freed unless the upload definitely failed).
+# R2_QUOTA_PERCENT is that safety margin: file uploads stop at this percent of
+# the storage or Class A (write) cap, and downloads stop at the Class B (read)
+# cap. Every value is overridable locally with `wrangler dev --var` for tests.
+R2_FREE_STORAGE_BYTES = "10737418240"
+R2_FREE_CLASS_A_MONTH = "1000000"
+R2_FREE_CLASS_B_MONTH = "10000000"
+R2_QUOTA_PERCENT = "90"
+
+# Comma-separated list of browser origins allowed to call the API. Leave it
+# unset (any origin) while developing locally; set it to the deployed client's
+# origin before the room is shared with anyone else.
+# ALLOWED_ORIGINS = "https://tcpchat.example.com"

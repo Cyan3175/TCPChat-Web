@@ -1,0 +1,16 @@
+{
+  "name": "tcpchat-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "TCP Chat's web client: the chat renderer over a WebSocket bridge, with a Cloudflare Worker that stores the room",
+  "scripts": {
+    "build": "node scripts/build-web.mjs",
+    "dev": "npm run build && wrangler dev",
+    "deploy": "npm run build && wrangler deploy",
+    "tail": "wrangler tail"
+  },
+  "devDependencies": {
+    "wrangler": "^4.152.0"
+  }
+}
