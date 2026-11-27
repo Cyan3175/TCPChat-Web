@@ -133,6 +133,15 @@ function buildHead(msg, nickname) {
 
 /**
  * Build one message element.
+ *
+ * Layout differs from the desktop window on purpose: the web shell styles this
+ * as a WeChat row — the sender's avatar beside the bubble, own messages
+ * right-aligned with the avatar on the right. The avatar element carries
+ * `data-avatar-name`, which web/avatars.js paints (a picture when the account
+ * has one, a deterministic coloured initial otherwise); the desktop host, which
+ * has no such module, simply shows no picture. Everything the list logic relies
+ * on (`.msg`, `data-name`, `data-day`, `.bubble` as a descendant) is unchanged.
+ *
  * @param {object} msg
  * @param {string} nickname current user's nickname
  */
@@ -142,7 +151,14 @@ export function renderMessage(msg, nickname) {
     class: `msg${self ? ' self' : ''}`,
     dataset: { name: msg.remoteName },
   })
-  el.append(buildHead(msg, nickname))
+
+  const avatar = h('div', { class: 'msg-avatar' })
+  avatar.dataset.avatarName = msg.from || ''
+  avatar.setAttribute('aria-hidden', 'true')
+  avatar.title = msg.from || ''
+
+  const body = h('div', { class: 'msg-body' })
+  body.append(buildHead(msg, nickname))
 
   const openMenuHere = (event) => {
     event.preventDefault()
@@ -156,16 +172,17 @@ export function renderMessage(msg, nickname) {
     bubble.append(h('div', { class: 'quote', text: msg.quote, title: msg.quote }))
   }
 
-  const body = h('div', { class: 'md' })
+  const md = h('div', { class: 'md' })
   const hasText = typeof msg.text === 'string' && msg.text.length > 0
-  if (hasText) body.innerHTML = renderMarkdown(msg.text).html
-  if (hasText || !msg.attach) bubble.append(body)
+  if (hasText) md.innerHTML = renderMarkdown(msg.text).html
+  if (hasText || !msg.attach) bubble.append(md)
 
   if (msg.attach) {
     bubble.append(renderAttachment(msg.attach, msg.remoteName, (items, event) => openMenu(items, event)))
   }
 
-  el.append(bubble)
+  body.append(bubble)
+  el.append(avatar, body)
   return el
 }
 

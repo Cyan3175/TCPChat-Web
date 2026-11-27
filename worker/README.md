@@ -476,10 +476,15 @@ room (delete that member's sessions, close their sockets with 4003, answer
 `{ ok, sessions, sockets }`) and `/internal/dissolve` on the room (empty the log
 and tombstones, drop every session, broadcast `messages-reset`, close every
 socket with 4004, answer `{ ok, removed }`); `/internal/clear` stays messages-only
-for the dashboard's clear. The account object gained `/auth/room/members`,
-`/auth/room/add-member`, `/auth/room/remove-member` and `/auth/room/purge`, and the index gained
-`/index/rename`. None of them are public routes: the router forwards nothing
-under `/auth/*`, `/internal/*` or `/index/*`.
+for the dashboard's clear. The room also accepts `/internal/join { name,
+joinedAt }`, which the Worker calls after a brand-new membership row has been
+written (see [New-member history gating](#new-member-history-gating)); it stores
+that account's history watermark and answers `{ ok, joinSeq }`. The account
+object gained `/auth/room/members`, `/auth/room/add-member`,
+`/auth/room/remove-member`, `/auth/room/purge`, `/auth/account/profile` and
+`/auth/account/contacts`, and the index gained `/index/rename`. None of them are
+public routes: the router forwards nothing under `/auth/*`, `/internal/*` or
+`/index/*`.
 
 ## HTTP API
 
@@ -493,11 +498,16 @@ GET    /api/auth/me       (Bearer account token)                -> { ok, name, a
 GET    /api/auth/prefs    (Bearer account token)                -> { ok, name, admin, keepSignedIn: true }
 POST   /api/auth/prefs    (Bearer account token) { "keepSignedIn": boolean }
                                                                 -> { ok, keepSignedIn: true }
+GET    /api/auth/profile  (Bearer account token)
+                                                                -> { ok, name, admin, avatar, avatarUpdatedAt }
+POST   /api/auth/profile  (Bearer account token) { "avatar": "data:image/png;base64,..." }
+                                                                -> { ok, avatar }
 GET    /api/auth/restore  (Cookie: tcpchat_keep)                -> { ok, name, admin, keepSignedIn: true, token }
 GET    /api/config        (no token, public)                    -> { ok, turnstileSiteKey }
 POST   /api/room/open     (Bearer account token) { "password": "..." }
                                                                 -> { ok, token, name, admin, room }
 GET    /api/rooms         (Bearer account token)                -> { ok, rooms }
+GET    /api/contacts      (Bearer account token)                -> { ok, contacts, roomMembers }
 POST   /api/rooms/add     (Bearer account token) { "password": "...", "title": "..." }
                                                                 -> { ok, room, token, name, admin, title, created }
 POST   /api/rooms/open    (Bearer account token) { "room": "..." }
@@ -613,6 +623,101 @@ for the room (see [R2 files and the free-tier quota guard](#r2-files-and-the-fre
 Only a moderator may delete a message — a global admin, or the room's owner —
 and any message in the room may be deleted by a moderator. A member's request
 gets 403. A deleted name stays withdrawn until the room is cleared.
+
+### Profiles and avatars
+
+`GET /api/auth/profile` answers
+`{ ok, name, admin, avatar, avatarUpdatedAt }` for a live account token. `avatar`
+is either `null` (no avatar) or a base64 data URL. `POST /api/auth/profile`
+takes `{ avatar }` and answers `{ ok, avatar }`; the same value may be sent as
+`null` or `""` to clear the avatar. A room token is refused with 401 on both
+methods — the profile is an account surface, and it is deliberately *not* part of
+`/api/auth/me`, `/api/auth/verify`, register or login: those are on the hot path
+of every page load and an avatar is up to 40 KB.
+
+An avatar is stored on the account row (`accounts.avatar`,
+`accounts.avatar_updated_at`). The only accepted shape is a base64 data URL of a
+PNG, JPEG or WebP image — `^data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$` —
+at most 40000 characters. A remote URL is refused (the server never fetches an
+avatar), and so is every other media type, including SVG. Because a legal
+avatar body is much larger than the 16 KB auth-body ceiling, the profile write is
+read under an explicit 48 KB cap (`readBodyCapped`, not `readJsonBody`) on both
+the public route and the object route; anything larger is a 400, never a 413 and
+never an internal error. Avatars are never logged.
+
+`GET /api/room/members` (and the dashboard's `GET /api/admin/rooms/members`) now
+carries an `avatar` key on each member object, `null` when unset — additive, so
+an older client that ignores it is unaffected. `GET /api/contacts` is the other
+side of that: it answers the people this account shares a live room with, plus a
+per-room member list for group-avatar collages:
+
+```
+{ ok: true,
+  contacts: [ { name, avatar, admin, sharedRooms: [roomId, ...],
+                firstJoined, lastJoined } ],
+  roomMembers: { "<roomId>": [ { name, avatar } ] } }
+```
+
+`contacts` is one row per account the caller shares at least one room with,
+ordered by the most recent join and capped at 500; `sharedRooms` lists the live
+shared room ids. `roomMembers` lists the co-members per shared room (the caller
+excluded), capped at 100 per room. Only live rooms count: each membership row is
+joined against `/index/rooms` before it is answered, so a dissolved room's stale
+rows leak neither the room nor a contact, and an account the caller shares no
+live room with never appears. An account with no rooms gets
+`{ ok: true, contacts: [], roomMembers: {} }`. The account object's
+`/auth/account/contacts` does the two aggregation reads; the Worker drops the
+rooms the index no longer knows and assembles the answer.
+
+### New-member history gating
+
+A member who joins a room after this release existed does not see messages that
+were already in the room when they joined. The rule is per membership, not per
+account or per password:
+
+- **Existing members keep full history.** Nothing is backfilled: a membership row
+  written before this release has no watermark, and a name without a watermark
+  row reads the whole log exactly as before. (Everyone using the app before the
+  upgrade is therefore unaffected.)
+- **A new membership is watermarked.** When the account object reports that
+  `/api/rooms/add` or `/api/room/members/add` actually INSERTed a membership row,
+  the Worker calls the room's private `/internal/join { name, joinedAt }` before
+  creating the session or seeding the first page. The room stores
+  `member_joins(name COLLATE NOCASE, joined_at, join_seq)` where `join_seq` is
+  `COALESCE(MAX(seq), 0)` in one `INSERT OR REPLACE ... SELECT` statement, so the
+  stamp and the log cannot disagree. Reuse of an existing row (`added:false`,
+  e.g. re-opening a room you are already in) is never stamped.
+- **Reads are filtered by the caller's watermark.** `/api/state` (and its
+  `before` paging), the `/ws` hello seed (and its `?after=` variant), the page
+  that rides back with `/api/rooms/open` and `/api/rooms/add`, and the
+  `/api/health` count all start after the caller's `join_seq` when — and only
+  when — the caller is neither the room's owner, nor a global admin, and their
+  token is not a legacy password-only session. The cutoff is derived server-side
+  from the verified identity; there is no client parameter for it, and the
+  watermark can only ever grow.
+- **Owners and global admins are exempt**; they keep full history.
+- **Leaving and rejoining is a new membership.** `POST /api/rooms/remove` deletes
+  the membership row but does not revoke room tokens. A rejoin inserts a fresh
+  row and therefore a fresh watermark, so even a token issued before the rejoin
+  is filtered for that name after it.
+- **Additive hints only.** When a cut-off actually hides at least one message the
+  answer also carries `historyGated: true` and `hiddenCount: <n>` (`/api/state`,
+  `/ws` hello) or `messagesHistoryGated: true` and `messagesHidden: <n>` (the
+  seeded page in the `/api/rooms/open` and `/api/rooms/add` answers). Every
+  existing key and its meaning is unchanged; a client that ignores the hints just
+  sees a shorter page. No hint is sent when nothing was hidden.
+- **Dashboard views are not filtered.** `/internal/recent` and `/internal/stats`
+  are admin-only routes and keep counting the whole log.
+
+**Legacy bypass:** `POST /api/room/open` is unchanged. It has no membership check
+and writes no membership row — a room password alone still buys a room session —
+so it is never history-gated: the session it issues is recorded with a
+`bypass_gate` flag and reads the whole log, exactly as it always did (this is what
+keeps an old client working and what probe L9 asserts). The caveat is inherent:
+anyone who holds a room password can still read that room's full history through
+the legacy route, even if they joined the room list later. Rooms that need the
+gating to be meaningful are rooms whose password is *not* shared; the room-list
+paths are the gated ones.
 
 ### Human verification (Turnstile)
 
@@ -1135,7 +1240,8 @@ Frames the server sends:
 ```
 { "type": "hello", "serverTime": "...", "messages": [ ... ], "hasMore": true,
   "presence": [ { "name": "...", "admin": false, "owner": true } ],
-  "call": [ { "name": "...", "muted": false, "camera": false } ] }
+  "call": [ { "name": "...", "muted": false, "camera": false } ],
+  "historyGated": true, "hiddenCount": 3 }
 { "type": "message-added", "message": { ... } }
 { "type": "message-removed", "remoteName": "msg_...json" }
 { "type": "messages-reset" }
@@ -1165,9 +1271,11 @@ anything still has a room to draw. It also carries the current `presence` list
 (who is connected, one row per account no matter how many tabs) and `call` list
 (the room's voice-call participants), both derived from the platform's socket
 list and the `call_members` table rather than from memory, so they survive an
-eviction the same way the log does. A presence frame is broadcast whenever a
-socket opens or closes; a call-state frame whenever somebody joins, leaves or
-mutes. A send is confirmed by the message-added
+eviction the same way the log does. A gated member's hello starts after their
+join watermark and adds `historyGated: true` plus `hiddenCount` (only when
+something was hidden); every other frame and key is unchanged. A presence frame
+is broadcast whenever a socket opens or closes; a call-state frame whenever
+somebody joins, leaves or mutes. A send is confirmed by the message-added
 broadcast that follows it, which includes the sender; there is no separate
 acknowledgement, and a duplicate send produces no second broadcast. The socket's
 send and delete frames are attributed to the session that opened the socket:
@@ -1249,6 +1357,29 @@ wake-up and is idempotent:
   column to `1` opportunistically. No migration or backfill is needed, and no
   browser loses a session it had: a missing cookie just means "not signed in
   here", and the next login re-establishes it.
+- `ALTER TABLE accounts ADD COLUMN avatar TEXT` / `ADD COLUMN
+  avatar_updated_at TEXT` use the same swallowed duplicate-column pattern, so an
+  `auth` database from before avatars gains both columns on its first wake-up.
+  Existing accounts keep `NULL`, which is the documented "no avatar" answer and
+  is exactly what they had. No backfill is possible or needed: an avatar can only
+  arrive through `POST /api/auth/profile`.
+- `ALTER TABLE sessions ADD COLUMN bypass_gate INTEGER NOT NULL DEFAULT 0`
+  marks a legacy password-only `/api/room/open` session. Existing sessions keep
+  `0`, so every token issued before this release behaves as it did (its name
+  either has no history watermark — existing members keep full history — or is
+  the owner/admin, who are exempt anyway). No token is invalidated.
+- `CREATE TABLE IF NOT EXISTS member_joins (...)` is new, in every room object's
+  own database. An existing room starts with an empty table, so every membership
+  that predates this release has no watermark and keeps full history: the first
+  message a member can no longer see is one sent after a membership added from
+  this release onwards. Nothing is backfilled — backfilling would hide history
+  from people who already read it. `idx_account_rooms_room` (account object) is
+  added the same idempotent way for the contacts join and the per-room purge.
+- Memberships created from this release on are watermarked through the room's
+  private `/internal/join`, so a room that is opened by password (not through the
+  room list) has no watermark for anybody and reads the whole log; the legacy
+  `POST /api/room/open` path is documented as a bypass in
+  [New-member history gating](#new-member-history-gating).
 - `POST /api/admin/rooms/delete` now dissolves the room (revokes sessions, closes
   sockets with 4004, purges memberships) instead of only clearing the log and
   forgetting the index row. Its request and `{ ok }` answer are unchanged, but an

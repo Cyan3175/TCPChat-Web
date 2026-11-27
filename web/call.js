@@ -108,7 +108,9 @@ function renderPresence() {
   if (!panel || !list) return
   const members = state.presence
   if (count) count.textContent = String(members.length)
-  panel.hidden = members.length === 0
+  /* The online panel is the chat-info drawer in the WeChat shell: it stays
+     closed until the conversation header asks for it. Filling the list while it
+     is closed keeps the first open instant. */
   list.replaceChildren()
   if (members.length === 0) return
   for (const member of members) {
@@ -119,6 +121,9 @@ function renderPresence() {
 
     const avatar = document.createElement('span')
     avatar.className = 'presence-avatar'
+    /* web/avatars.js paints every [data-avatar-name] node; the initial below is
+       the fallback for the first frame before the contacts cache answers. */
+    avatar.dataset.avatarName = member.name
     avatar.textContent = initialsOf(member.name)
     row.append(avatar)
 
@@ -583,7 +588,7 @@ function renderStage() {
       const entry = state.peers.get(key)
       if (entry && entry.videoEl) feed = entry.videoEl
     }
-    applyTileFeed(tile, feed, initialsOf(member.name))
+    applyTileFeed(tile, feed, member.name)
   }
 
   for (const [key, tile] of Array.from(state.stageTiles)) {
@@ -607,7 +612,7 @@ function renderStage() {
 }
 
 /** Show one feed in a tile, or the person's initials when there is none. */
-function applyTileFeed(tile, feed, initials) {
+function applyTileFeed(tile, feed, personName) {
   if (tile.feed === feed) {
     if (feed && feed.paused) playMedia(feed)
     return
@@ -621,7 +626,8 @@ function applyTileFeed(tile, feed, initials) {
   }
   const avatar = document.createElement('div')
   avatar.className = 'web-video-avatar'
-  avatar.textContent = initials
+  if (personName) avatar.dataset.avatarName = String(personName)
+  avatar.textContent = initialsOf(personName)
   tile.media.replaceChildren(avatar)
 }
 /* ------------------------------------------------------------------ */
