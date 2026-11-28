@@ -11,7 +11,14 @@
 
 import { $, h, clear, formatTime, formatDay, dayKey, copyText } from './dom.js'
 import { renderMarkdown, toPlainText } from './markdown.js'
-import { renderAttachment, saveAttachmentWithToast, openAttachmentWithToast, isWebHost } from './attachments.js'
+import {
+  renderAttachment,
+  saveAttachmentWithToast,
+  openAttachmentWithToast,
+  downloadAcceleratedWithToast,
+  canAccelerateDownload,
+  isWebHost,
+} from './attachments.js'
 import { openMenu, showToast, confirmDialog } from './overlays.js'
 
 let onReply = () => {}
@@ -68,8 +75,13 @@ function buildMenuItems(msg, nickname) {
     { label: '复制文本', action: () => copyText(copyPayload(msg)) },
   ]
   if (msg.attach) {
+    items.push({ separator: true })
+    /* The accelerator is web-only and appears for large files; the normal
+       download entries stay in the same menu below it. */
+    if (canAccelerateDownload(msg.attach)) {
+      items.push({ label: '加速下载（多段）', action: () => downloadAcceleratedWithToast(msg.remoteName) })
+    }
     items.push(
-      { separator: true },
       { label: isWebHost() ? '下载附件' : '打开附件', action: () => openAttachmentWithToast(msg.remoteName) },
       { label: '另存为…', action: () => saveAttachmentWithToast(msg.remoteName) },
     )

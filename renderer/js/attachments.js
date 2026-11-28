@@ -106,13 +106,53 @@ export function isWebHost() {
 }
 
 function attachMenuItems(remoteName, attach, extra = []) {
-  return [
+  const items = []
+  /* Large files on the web: one browser download stream can crawl on a long or
+     rate-shaped route, so offer the parallel byte-range downloader next to the
+     normal entries. Small files do not need it, and browsers without the File
+     System Access API hide it (the normal download is still there). */
+  if (canAccelerateDownload(attach)) {
+    items.push({ label: '加速下载（多段）', action: () => downloadAcceleratedWithToast(remoteName) })
+  }
+  items.push(
     { label: isWebHost() ? '下载附件' : '打开附件', action: () => openAttachmentWithToast(remoteName) },
     { label: '另存为…', action: () => saveAttachmentWithToast(remoteName) },
     ...extra,
     { separator: true },
     { label: `大小 ${humanSize(attach.size)}`, disabled: true },
-  ]
+  )
+  return items
+}
+
+/** Whether the parallel downloader is offered for this attachment here. */
+export function canAccelerateDownload(attach) {
+  if (!isWebHost()) return false
+  if (!attach || Number(attach.size) < 2 * 1024 * 1024) return false
+  const chat = window.tcpchat && window.tcpchat.chat
+  return Boolean(chat && typeof chat.downloadAccelerated === 'function' && typeof chat.canAccelerate === 'function' && chat.canAccelerate())
+}
+
+/**
+ * Parallel multi-range download for a large attachment, with toast feedback.
+ *
+ * The host opens the save picker, fetches the object as several byte ranges and
+ * writes each range into the chosen file; the bytes are the same attachment the
+ * normal download would have saved. `canceled` means the user dismissed the
+ * picker or pressed 取消 — no error toast for that.
+ */
+export async function downloadAcceleratedWithToast(remoteName) {
+  const chat = window.tcpchat && window.tcpchat.chat
+  if (!chat || typeof chat.downloadAccelerated !== 'function') {
+    showToast('当前环境不支持多段加速下载', true)
+    return
+  }
+  const result = await chat.downloadAccelerated(remoteName)
+  if (result?.ok) {
+    showToast(`已保存「${result.path || '附件'}」（${result.chunks || '?'} 段并行下载）`)
+    return
+  }
+  if (result?.canceled) return
+  showToast(result?.error || '加速下载失败', true)
 }
 
 /**
@@ -276,7 +316,12 @@ export function renderAttachment(attach, remoteName, openMenu) {
     {
       class: 'file-card',
       title: name,
-      onclick: () => openAttachmentWithToast(remoteName),
+      /* Large files on a browser with the File System Access API use the
+         parallel downloader (one stream can crawl on long routes); everything
+         else keeps the browser-native download. The context menu always offers
+         both explicitly. */
+      onclick: () =>
+        canAccelerateDownload(attach) ? downloadAcceleratedWithToast(remoteName) : openAttachmentWithToast(remoteName),
       oncontextmenu: (event) => {
         event.preventDefault()
           // The bubble underneath listens for contextmenu too: without this the
