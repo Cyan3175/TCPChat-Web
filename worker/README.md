@@ -805,13 +805,32 @@ with the content type of their extension, with
 Cache-Control: private, max-age=31536000, immutable —
 private because they are the room's ciphertext, immutable because a key names
 one upload and is never rewritten. The disposition is what makes a plain GET a
-browser-native download rather than a page render (the in-page viewers fetch the
-same URL over XHR and draw a blob, which ignores it); the name comes from
+browser-native download rather than a page render, while Chromium ignores it for
+subresources — which is exactly why the in-page `<img>`/`<video>`/`<audio>`
+viewers can stream straight from the same URL (and share its browser cache)
+instead of buffering the whole file into JS. The name comes from
 `?name=`, which the client fills with the message's display name because the
 object key is `att_<epochMs>_<hex>_<name>`. A `?name=` that is not itself a
 valid key falls back to the key's tail, so the header can never carry a quote,
 a newline or a path from the client. All three file methods sit behind the room
 session check like the rest of the API.
+
+#### Byte ranges, HEAD and conditional GET
+
+`GET /api/files/NAME` advertises `Accept-Ranges: bytes` and honours a single
+`Range: bytes=...` request with a `206 Partial Content` reply carrying exact
+`Content-Range`/`Content-Length` headers; it uses R2's ranged read so a video
+seek or a resumed download only transfers the bytes asked for. A malformed or
+multi-range header is ignored and gets the full `200` body; a syntactically
+valid range beyond the end (`bytes=999999999-`) gets `416` with
+`Content-Range: bytes */SIZE`. `HEAD` returns the same metadata with no body,
+`If-None-Match` against the object's ETag gets a `304`, and `If-Range` mismatch
+falls back to the full `200` body. This is what makes large attachments feel
+fast on a slow or flaky link: images paint as they arrive, a video starts after
+a few KB and can seek, and the browser's own downloader can resume an
+interrupted save instead of starting over. A ranged request reads R2 metadata
+and then the range, so it counts **two** Class B operations in the ledger
+(below); a plain GET still counts one.
 
 #### The index is the ledger
 
@@ -968,8 +987,10 @@ carry the counter past its cap but still inside the free-tier headroom.
 - A dedupe hit counts nothing: no bytes are copied and no R2 operation happens,
   which is why it is allowed even while uploads are latched paused.
 - Every GET that passes the Class B gate counts +1 Class B, including a GET of a
-  name the bucket does not hold; a GET refused at the cap is not counted and
-  never touches R2.
+  name the bucket does not hold; a ranged or revalidating GET counts +2, because
+  it reads the object metadata and then the bytes (the ledger therefore never
+  undercounts R2 reads). A GET refused at the cap is not counted and never
+  touches R2.
 - Every DELETE and every ledger cleanup counts +1 Class A and frees the row's
   bytes.
 - The stale sweep and the orphan state never free bytes; only deleting the row
@@ -1384,6 +1405,14 @@ wake-up and is idempotent:
   configuration changes. This is what lets the web client's 另存为 use the
   browser's own downloader instead of fetching the whole file into page memory
   and handing a blob to a synthetic anchor.
+- `GET /api/files/NAME` now supports single byte ranges (`206`), `HEAD`,
+  `If-None-Match` → `304`, `If-Range` and advertises `Accept-Ranges: bytes`
+  (`416` for a range beyond EOF). All header-only and additive: a client that
+  sends no `Range` gets the same whole-object `200` as before. The web client's
+  image/video/audio viewers point at this same URL, so media streams instead of
+  being buffered, seeks are cheap, and an interrupted native download can resume.
+  A ranged request counts two Class B reads in the quota ledger (metadata +
+  range), so the guard still overcounts rather than exceeding the free tier.
 
 Nothing is dropped or rewritten, so a database from the previous release keeps
 its accounts, sessions, messages, tombstones and room index. The legacy

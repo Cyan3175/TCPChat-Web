@@ -85,7 +85,9 @@
  *   POST   /api/admin/accounts/revoke  -> Auth, dashboard admin only
  *   GET    /api/admin/me            -> Auth, dashboard admin cookie only (no Authorization)
  *   PUT    /api/files/<name>        -> R2 and Index, quota-guarded, content-deduped up to 25 MB
- *   GET    /api/files/<name>        -> R2 and Index, Content-Disposition: attachment
+ *   GET    /api/files/<name>        -> R2 and Index, Content-Disposition: attachment,
+ *                                      byte ranges + HEAD + ETag caching (browser
+ *                                      previews stream, downloads resume)
  *   DELETE /api/files/<name>        -> R2 and Index, always allowed
  *   GET    /api/files-status        -> Index, the account's R2 quota stats
  *   GET    /api/admin/files         -> Index, the same stats, dashboard admin only
@@ -529,6 +531,70 @@ function downloadNameFor(url, key) {
   const tail = /^att_[0-9]+_[0-9a-f]+_(.+)$/.exec(key);
   const derived = tail ? tail[1] : key;
   return isSafeKey(derived) ? derived : 'attachment';
+}
+
+/**
+ * Parse one single `Range: bytes=...` header against an object size.
+ *
+ * Range support is what makes a large attachment feel fast in the browser: an
+ * image can paint as it arrives, a video can start after a few KB and seek
+ * without re-downloading the whole file, and an interrupted native download can
+ * resume. Only a single range is honoured — the multi-range multipart form is
+ * never requested by browsers for media or downloads, so ignoring it (and
+ * serving the whole object with 200) is simpler and still correct.
+ *
+ * @param {string|null} header the raw Range header
+ * @param {number} size object length in bytes
+ * @returns {{ start: number, end: number }|'unsatisfiable'|null}
+ *   a satisfiable inclusive range, 'unsatisfiable' for a valid header outside
+ *   the object, or null when the header is absent/unsupported and must be
+ *   ignored (the caller then serves the full 200 response).
+ */
+function parseByteRange(header, size) {
+  if (typeof header !== 'string') return null;
+  const match = /^\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$/i.exec(header);
+  if (!match) return null;
+  const startText = match[1];
+  const endText = match[2];
+  if (startText === '' && endText === '') return null;
+  if (!Number.isSafeInteger(size) || size < 0) return null;
+  if (startText === '') {
+    const suffix = Number(endText);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return 'unsatisfiable';
+    if (size === 0) return 'unsatisfiable';
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(startText);
+  if (!Number.isSafeInteger(start)) return null;
+  if (start >= size) return 'unsatisfiable';
+  if (endText === '') return { start, end: size - 1 };
+  const end = Number(endText);
+  if (!Number.isSafeInteger(end)) return null;
+  if (end < start) return 'unsatisfiable';
+  return { start, end: Math.min(end, size - 1) };
+}
+
+/**
+ * Whether an If-None-Match / If-Range header names this object's ETag.
+ *
+ * Weak validators (`W/"..."`) compare equal to the strong ETag for a cache
+ * validation, which is all that is asked here; a date-form If-Range never
+ * matches because this route sends no Last-Modified, and a mismatch correctly
+ * falls back to the full 200 body.
+ *
+ * @param {string|null} headerValue
+ * @param {string} etag
+ * @returns {boolean}
+ */
+function etagMatches(headerValue, etag) {
+  if (typeof headerValue !== 'string' || typeof etag !== 'string' || etag === '') return false;
+  const normalize = (value) => String(value || '').trim().replace(/^W\//i, '');
+  const target = normalize(etag);
+  if (target === '') return false;
+  return headerValue
+    .split(',')
+    .map((part) => normalize(part))
+    .some((part) => part === target || part === '*');
 }
 
 /**
@@ -1071,9 +1137,10 @@ function bearerToken(request) {
  * browser's own downloader perform a plain GET, and a download navigation cannot
  * set an Authorization header. So GET /api/files/<name> also accepts
  * `?token=<room token>`, the same form and for the same reason as the /ws
- * upgrade (see the auth notes in the header comment). The query form is
- * deliberately accepted on that one read route and nowhere else; every other
- * route keeps requiring the header.
+ * upgrade (see the auth notes in the header comment). HEAD is allowed on that
+ * route as well, because an in-page media element or download manager may probe
+ * an object without a body. The query form is deliberately accepted on that one
+ * read route and nowhere else; every other route keeps requiring the header.
  *
  * @param {Request} request
  * @param {URL} url
@@ -1082,7 +1149,7 @@ function bearerToken(request) {
 function roomTokenFor(request, url) {
   const bearer = bearerToken(request);
   if (bearer) return bearer;
-  if (request.method === 'GET' && url.pathname.startsWith('/api/files/')) {
+  if ((request.method === 'GET' || request.method === 'HEAD') && url.pathname.startsWith('/api/files/')) {
     return url.searchParams.get('token');
   }
   return null;
@@ -4148,7 +4215,9 @@ async function rollbackFileReservation(env, room, name) {
  * check-and-reserve before each PUT. The flow is always:
  *
  *   PUT     reserve -> R2 put -> commit (rollback only when the put definitely failed)
- *   GET     download decision -> R2 get
+ *   GET     download decision -> R2 get (ranged: R2 head + ranged get; the
+ *           decision charges both reads so the Class B ledger stays a safe
+ *           overcount of the real free-tier usage)
  *   DELETE  R2 delete -> ledger delete (no quota gate: deletes always run)
  *
  * The object key is '<room>/<name>'. The name in the URL is the client-facing
@@ -4313,10 +4382,19 @@ async function handleFile(request, env, url, identity) {
     return json({ ok: true, deduped: false, name, size: storedSize, stats: committed.stats ?? reserved.stats });
   }
 
-  if (request.method === 'GET') {
-    // The download decision counts the Class B operation (and refuses before
-    // counting when that cap is reached), so a refused GET never touches R2.
-    const decision = await readInternalJson(await callIndex(env, '/index/files/download', { room, name }));
+  if (request.method === 'GET' || request.method === 'HEAD') {
+    /*
+     * Count the R2 reads this request is about to cause. A plain GET is one R2
+     * read, but a ranged or revalidating GET first reads the object metadata:
+     * a range costs head + the ranged get (two Class B operations). Charging two
+     * up front keeps the "never exceed the free tier" ledger conservative even
+     * for the rare 304 path that only ends up reading one. The download decision
+     * also refuses before counting when that cap is reached, so a refused GET
+     * never touches R2.
+     */
+    const r2Reads =
+      request.headers.get('Range') !== null || request.headers.get('If-None-Match') !== null ? 2 : 1;
+    const decision = await readInternalJson(await callIndex(env, '/index/files/download', { room, name, reads: r2Reads }));
     if (!decision) return fail('服务器开小差了，请重试', 500);
     if (decision.ok !== true) {
       if (decision.code === 'files_disabled') {
@@ -4329,26 +4407,91 @@ async function handleFile(request, env, url, identity) {
       }
       return fail('服务器开小差了，请重试', 500);
     }
+
+    /*
+     * The headers every successful answer shares.
+     *
+     * attachment: a direct GET is a browser's own download (另存为 opens this
+     * URL in a hidden frame), so it must save rather than render, and must
+     * save under the message's name rather than the internal object key.
+     * Chromium ignores Content-Disposition for subresources, which is what lets
+     * the in-page <img>/<video> viewers stream straight from this same URL (and
+     * share its browser cache) instead of buffering the whole file in JS.
+     *
+     * private: this is the room's bytes, so no shared cache may keep it.
+     * immutable: a key names one upload and is never rewritten, so a cached
+     * copy can never be stale — repeat previews/downloads come from disk.
+     *
+     * Accept-Ranges: bytes makes the browser ask for what it needs (first video
+     * bytes, seeks, resumable downloads) instead of pulling the whole object.
+     */
+    const downloadHeaders = (size, etag) => ({
+      'Content-Type': contentType,
+      'Content-Disposition': 'attachment; filename="' + downloadNameFor(url, name) + '"',
+      'Cache-Control': 'private, max-age=31536000, immutable',
+      'Accept-Ranges': 'bytes',
+      'Content-Length': String(size),
+      ETag: etag,
+    });
+
+    const ifNoneMatch = request.headers.get('If-None-Match');
+    const rangeHeader = request.method === 'GET' ? request.headers.get('Range') : null;
+    const ifRange = request.headers.get('If-Range');
+    /* A ranged GET needs the object's length to compute Content-Range (and a
+       revalidating GET only needs metadata), so those read R2's head first.
+       A plain GET still costs exactly one Class B read, as before. */
+    let metadata = null;
+    if (rangeHeader !== null || ifNoneMatch !== null) {
+      metadata = await env.FILES.head(objectKey);
+      if (!metadata) return fail('file not found', 404);
+      if (ifNoneMatch !== null && etagMatches(ifNoneMatch, metadata.httpEtag)) {
+        return new Response(null, {
+          status: 304,
+          headers: {
+            'Cache-Control': 'private, max-age=31536000, immutable',
+            'Accept-Ranges': 'bytes',
+            ETag: metadata.httpEtag,
+          },
+        });
+      }
+    }
+
+    /* A range is honoured only when If-Range (if any) still names this object;
+       otherwise the entity changed and the full representation is correct. */
+    if (rangeHeader !== null && metadata && (ifRange === null || etagMatches(ifRange, metadata.httpEtag))) {
+      const range = parseByteRange(rangeHeader, metadata.size);
+      if (range === 'unsatisfiable') {
+        return new Response(null, {
+          status: 416,
+          headers: {
+            'Content-Range': 'bytes */' + metadata.size,
+            'Accept-Ranges': 'bytes',
+            'Cache-Control': 'private, max-age=31536000, immutable',
+            'Content-Length': '0',
+            ETag: metadata.httpEtag,
+          },
+        });
+      }
+      if (range) {
+        const ranged = await env.FILES.get(objectKey, {
+          range: { offset: range.start, length: range.end - range.start + 1 },
+        });
+        if (!ranged) return fail('file not found', 404);
+        const length = range.end - range.start + 1;
+        return new Response(request.method === 'HEAD' ? null : ranged.body, {
+          status: 206,
+          headers: {
+            ...downloadHeaders(length, metadata.httpEtag),
+            'Content-Range': 'bytes ' + range.start + '-' + range.end + '/' + metadata.size,
+          },
+        });
+      }
+    }
+
     const object = await env.FILES.get(objectKey);
     if (!object) return fail('file not found', 404);
-    return new Response(object.body, {
-      headers: {
-        'Content-Type': contentType,
-        /*
-         * attachment: a direct GET is a browser's own download (另存为 opens this
-         * URL in a hidden frame), so it must save rather than render, and must
-         * save under the message's name rather than the internal object key.
-         * The in-page viewers never see this header: they fetch the bytes with
-         * XHR and draw a blob, which ignores Content-Disposition.
-         */
-        'Content-Disposition': 'attachment; filename="' + downloadNameFor(url, name) + '"',
-        // private: this is the room's ciphertext, so no shared cache may keep
-        // it. immutable: a key names one upload and is never rewritten, so a
-        // cached copy can never be stale.
-        'Cache-Control': 'private, max-age=31536000, immutable',
-        'Content-Length': String(object.size),
-        ETag: object.httpEtag,
-      },
+    return new Response(request.method === 'HEAD' ? null : object.body, {
+      headers: downloadHeaders(object.size, object.httpEtag),
     });
   }
 
@@ -6795,9 +6938,12 @@ export class Room {
     if (!body) return fail('body must be a JSON object', 400);
     this._fileRollover();
     if (!isRoomId(body.room) || !isSafeKey(body.name)) return json({ ok: false, code: 'invalid' });
+    /* A range/revalidation request reads the object's metadata first and the
+       bytes second, i.e. two R2 Class B operations; the Worker says so. */
+    const reads = Number(body.reads) === 2 ? 2 : 1;
     const limits = r2Limits(this.env);
     const usage = this._fileUsage();
-    if (usage.classB + 1 > limits.classBCap) {
+    if (usage.classB + reads > limits.classBCap) {
       return json({
         ok: false,
         code: 'files_disabled',
@@ -6805,7 +6951,7 @@ export class Room {
         stats: this._fileStats(limits),
       });
     }
-    this.sql.exec('UPDATE file_usage SET class_b = class_b + 1 WHERE id = 1');
+    this.sql.exec('UPDATE file_usage SET class_b = class_b + ? WHERE id = 1', reads);
     this.sql.exec(
       'UPDATE files SET last_access_at = ? WHERE key = ?',
       new Date().toISOString(),

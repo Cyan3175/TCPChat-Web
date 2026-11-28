@@ -253,6 +253,8 @@ function sessionToken() {
 
 function setSession(next) {
   roomEpoch += 1
+  /* A new room token invalidates every attachment URL the viewers hold. */
+  clearAttachmentUrls()
   session = next && next.token
     ? { token: next.token, name: next.name || '', admin: Boolean(next.admin) }
     : null
@@ -1309,26 +1311,53 @@ function attachmentPath(remoteName) {
   return remoteName
 }
 
-const blobUrls = new Map()
+const attachmentUrls = new Map()
 
 /**
- * A blob URL of the attachment's bytes, for the in-page viewers (image, video,
- * audio, voice and the lightbox). The bytes are fetched once and reused.
+ * Clear the per-session viewer URL cache. A new room session means a new room
+ * token, so URLs that carry the old one would answer 401 from the Worker.
+ */
+function clearAttachmentUrls() {
+  for (const url of attachmentUrls.values()) {
+    if (url && url.startsWith('blob:')) URL.revokeObjectURL(url)
+  }
+  attachmentUrls.clear()
+}
+
+/**
+ * The URL the in-page viewers (image, video, audio, voice and the lightbox)
+ * should draw. It is the same Worker URL the browser's downloader uses —
+ * room token and display name in the query string — so:
  *
- * Saving to disk does NOT go through this: prefetching a whole file into page
- * memory just to hand it to an <a download> only makes a second copy of it in
- * the browser and the user still gets a page-generated file rather than a real
- * download. saveAttachment() below lets the browser's own downloader fetch the
- * object straight from the Worker instead.
+ *   - the browser streams the object instead of the page buffering the whole
+ *     file in memory first: images paint as bytes arrive and a video can start
+ *     playing (and seeking) after only a few KB;
+ *   - byte ranges work, so seeking and resuming do not re-download the file;
+ *   - the browser's HTTP cache (private, immutable) serves repeat views and the
+ *     subsequent native download without another round trip.
+ *
+ * Chromium ignores Content-Disposition on subresources, so the attachment
+ * response displays fine in <img>/<video>. Only when there is no room session
+ * (a bare page or a test harness outside a room) does this fall back to fetching
+ * the bytes and handing back a blob: URL.
+ *
+ * @param {string} remoteName message remote name, or an attachment key
+ * @returns {Promise<string>}
  */
 async function attachmentUrl(remoteName) {
-  const cached = blobUrls.get(remoteName)
+  const cached = attachmentUrls.get(remoteName)
   if (cached) return cached
+  const token = sessionToken()
+  if (token) {
+    const url = attachmentDownloadUrl(attachmentPath(remoteName), attachmentName(remoteName))
+    attachmentUrls.set(remoteName, url)
+    return url
+  }
   const bytes = await fetchAttachmentBytes(attachmentPath(remoteName))
   const name = attachmentName(remoteName)
   const type = CONTENT_TYPES[extensionOf(name)] || 'application/octet-stream'
   const url = URL.createObjectURL(new Blob([bytes], { type }))
-  blobUrls.set(remoteName, url)
+  attachmentUrls.set(remoteName, url)
   return url
 }
 
@@ -3426,6 +3455,10 @@ const api = {
         const url = await attachmentUrl(remoteName)
         return { ok: true, url }
       } catch (err) {
+        /* Drop the remembered URL: the next attempt (a retry after a refusal or
+           an expired token) must resolve it again instead of replaying a dead
+           URL from the cache. */
+        attachmentUrls.delete(remoteName)
         return { ok: false, error: err && err.message ? err.message : String(err) }
       }
     },
