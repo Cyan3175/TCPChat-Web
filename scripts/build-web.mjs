@@ -72,9 +72,6 @@ for (const file of fs.readdirSync(path.join(renderer, 'styles'))) {
   if (file.endsWith('.css')) copy(path.join(renderer, 'styles', file), path.join(out, 'styles', file))
 }
 copy(path.join(root, 'web', 'web.css'), path.join(out, 'web.css'))
-/* The WeChat shell: loaded after web.css, it turns the desktop-renderer page
-   into the rail + chat-list + conversation layout. */
-copy(path.join(root, 'web', 'wechat.css'), path.join(out, 'wechat.css'))
 copy(path.join(root, 'web', 'index.html'), path.join(out, 'index.html'))
 /* The admin dashboard is one self-contained page; it is copied rather than bundled
    because it shares nothing with the chat client and would only make the bundle

@@ -427,17 +427,6 @@ const OWNER_HEADER = 'X-TcpChat-Owner';
 const ROOM_ID_HEADER = 'X-TcpChat-Room';
 
 /**
- * The private "this session is a legacy /api/room/open token" flag.
- *
- * The legacy open route trades a room password for a token without consulting
- * the room list, so it has no membership row and never gets a history watermark;
- * its sessions keep full history exactly as they always did. The flag travels
- * on the same private headers as the identity and is overwritten by the Worker
- * on every forwarded request, so a client cannot ask for it.
- */
-const BYPASS_HEADER = 'X-TcpChat-Bypass';
-
-/**
  * Private close codes for a socket the server removes.
  *
  * The WebSocket protocol reserves 4000-4999 for the application, so these are
@@ -1540,11 +1529,9 @@ async function readInternalJson(response) {
  * UTF-8. The room header is how the object knows which R2 key prefix belongs to
  * it; it, too, is always overwritten here, never read from the client. The owner
  * flag is what lets the object allow moderation without a second index lookup.
- * The bypass flag marks a session the legacy /api/room/open issued: such a
- * session has no history watermark and keeps reading the whole log.
  *
  * @param {Request} request
- * @param {{ name: string, admin: boolean, owner: boolean, room: string, bypassGate?: boolean }} identity
+ * @param {{ name: string, admin: boolean, owner: boolean, room: string }} identity
  * @returns {Request}
  */
 function withIdentity(request, identity) {
@@ -1553,7 +1540,6 @@ function withIdentity(request, identity) {
   headers.set(ADMIN_HEADER, identity.admin ? '1' : '0');
   headers.set(OWNER_HEADER, identity.owner ? '1' : '0');
   headers.set(ROOM_ID_HEADER, identity.room);
-  headers.set(BYPASS_HEADER, identity.bypassGate === true ? '1' : '0');
   return new Request(request, { headers });
 }
 
@@ -1561,7 +1547,7 @@ function withIdentity(request, identity) {
  * Read the identity the Worker attached, or null when it did not.
  *
  * @param {Request} request
- * @returns {{ name: string, admin: boolean, owner: boolean, room: string, bypassGate: boolean }|null}
+ * @returns {{ name: string, admin: boolean, owner: boolean, room: string }|null}
  */
 function identityOf(request) {
   const encoded = request.headers.get(USER_HEADER);
@@ -1578,7 +1564,6 @@ function identityOf(request) {
     admin: request.headers.get(ADMIN_HEADER) === '1',
     owner: request.headers.get(OWNER_HEADER) === '1',
     room: request.headers.get(ROOM_ID_HEADER) || '',
-    bypassGate: request.headers.get(BYPASS_HEADER) === '1',
   };
 }
 
@@ -1593,7 +1578,7 @@ function identityOf(request) {
  * frame is checked against the same permission the HTTP route applies.
  *
  * @param {WebSocket} ws
- * @returns {{ name: string, admin: boolean, owner: boolean, room: string, bypassGate: boolean }|null}
+ * @returns {{ name: string, admin: boolean, owner: boolean, room: string }|null}
  */
 function socketIdentity(ws) {
   let value = null;
@@ -1608,7 +1593,6 @@ function socketIdentity(ws) {
     admin: value.admin === true,
     owner: value.owner === true,
     room: typeof value.room === 'string' ? value.room : '',
-    bypassGate: value.bypassGate === true,
   };
 }
 
@@ -1643,7 +1627,6 @@ async function verifySession(env, token) {
     admin: body.admin === true,
     owner: body.owner === true,
     room: parsed.room,
-    bypassGate: body.bypassGate === true,
   };
 }
 
@@ -1703,10 +1686,6 @@ async function createSession(env, room, name, admin, owner) {
     name,
     admin,
     owner,
-    // The legacy /api/room/open issued this session from a password alone: it
-    // has no membership row and is not gated, exactly as before the watermark
-    // feature. The object records the flag on the session row.
-    bypassGate: true,
     createdAt: now.toISOString(),
     expiresAt: new Date(now.getTime() + SESSION_TTL_MS).toISOString(),
   });
@@ -1733,7 +1712,7 @@ async function createSession(env, room, name, admin, owner) {
  * @param {boolean} admin
  * @param {boolean} owner
  * @param {number} limit
- * @returns {Promise<{ token: string, messages: object[], hasMore: boolean, serverTime: string, seeded: boolean, historyGated: boolean, hiddenCount: number }>}
+ * @returns {Promise<{ token: string, messages: object[], hasMore: boolean, serverTime: string, seeded: boolean }>}
  */
 async function createSessionWithState(env, room, name, admin, owner, limit) {
   const token = room + '.' + randomToken();
@@ -1743,11 +1722,6 @@ async function createSessionWithState(env, room, name, admin, owner, limit) {
     name,
     admin,
     owner,
-    // A session with a state seed is opened from the room list, so it is a
-    // membership session and gets the history watermark treatment: the object
-    // filters the seed for a new member and reports what was hidden. The
-    // session row itself carries bypass_gate = 0.
-    bypassGate: false,
     createdAt: now.toISOString(),
     expiresAt: new Date(now.getTime() + SESSION_TTL_MS).toISOString(),
     includeState: true,
@@ -1756,15 +1730,7 @@ async function createSessionWithState(env, room, name, admin, owner, limit) {
   if (!response.ok) throw new Error('could not create a session');
   const state = await readInternalJson(response);
   if (!state || !Array.isArray(state.messages)) {
-    return {
-      token,
-      messages: [],
-      hasMore: false,
-      serverTime: now.toISOString(),
-      seeded: false,
-      historyGated: false,
-      hiddenCount: 0,
-    };
+    return { token, messages: [], hasMore: false, serverTime: now.toISOString(), seeded: false };
   }
   return {
     token,
@@ -1772,8 +1738,6 @@ async function createSessionWithState(env, room, name, admin, owner, limit) {
     hasMore: state.hasMore === true,
     serverTime: typeof state.serverTime === 'string' ? state.serverTime : now.toISOString(),
     seeded: true,
-    historyGated: state.historyGated === true,
-    hiddenCount: Number.isSafeInteger(state.hiddenCount) && state.hiddenCount > 0 ? state.hiddenCount : 0,
   };
 }
 
@@ -3016,36 +2980,6 @@ async function handleRoomAdd(request, env, token, account) {
   // it was already there (creator unchanged, possibly null for a legacy room).
   const ownerName = entry === null ? account.name : ownerNameOf(entry);
   const isOwner = sameName(ownerName, account.name);
-
-  /* A membership row this call actually INSERTed is a membership created after
-     the history-gating feature existed, so it is watermarked before the session
-     (and its seeded page) exists: everything already in the log is older than
-     the join and stays hidden from this member. added:false is a reopen / a
-     repeat join of a row that was already there — those keep the history they
-     have always had and are never stamped again. */
-  if (added.added === true) {
-    const joinedAt = typeof added.joinedAt === 'string' && added.joinedAt !== ''
-      ? added.joinedAt
-      : new Date().toISOString();
-    const stamped = await readInternalJson(await callRoom(env, room, '/internal/join', {
-      name: account.name,
-      joinedAt,
-    }));
-    if (!stamped || stamped.ok !== true) {
-      // No watermark means no safe way to show this member a filtered history.
-      // Take the fresh membership back (the index row too, when this call created
-      // it) and answer 500, so a retry can join cleanly instead of reading a log
-      // the feature was supposed to hide.
-      try {
-        await callAuth(env, '/auth/account/rooms/remove', { token, room });
-        if (entry === null) await callIndex(env, '/index/remove', { room });
-      } catch {
-        // Best effort: the refusal below is already the answer.
-      }
-      return fail('服务器开小差了，请重试', 500);
-    }
-  }
-
   /* The add dialog opens the room as soon as this answers, so the first page
      rides back with the session exactly as it does on open-by-id. */
   const opened = await createSessionWithState(
@@ -3072,13 +3006,6 @@ async function handleRoomAdd(request, env, token, account) {
     answer.messages = opened.messages;
     answer.messagesHasMore = opened.hasMore;
     answer.serverTime = opened.serverTime;
-    /* Additive only: a new member's seeded page can be silently short because
-       earlier messages are hidden, and the client hints the gap instead of
-       claiming it has the whole history. */
-    if (opened.historyGated && opened.hiddenCount > 0) {
-      answer.messagesHistoryGated = true;
-      answer.messagesHidden = opened.hiddenCount;
-    }
   }
   return json(answer);
 }
@@ -3165,12 +3092,6 @@ async function handleRoomOpenById(request, env, token, ctx) {
     answer.messages = opened.messages;
     answer.messagesHasMore = opened.hasMore;
     answer.serverTime = opened.serverTime;
-    /* Additive: a gated member's seed can be silently short; the hint says so
-       without changing any existing key. */
-    if (opened.historyGated && opened.hiddenCount > 0) {
-      answer.messagesHistoryGated = true;
-      answer.messagesHidden = opened.hiddenCount;
-    }
   }
   return json(answer);
 }
@@ -3386,36 +3307,9 @@ async function handleRoomMemberAdd(request, env, identity) {
     if (typeof added.error === 'string' && added.error !== '') return fail(added.error, 400);
     return fail('服务器开小差了，请重试', 500);
   }
-  const target = typeof added.name === 'string' && added.name !== '' ? added.name : name;
-
-  /* A membership row this route just INSERTed is a membership created after the
-     history-gating feature existed: stamp the room's watermark before answering
-     so the new member's first open is filtered. added:false is somebody who was
-     already a member — that row predates this feature (or was already stamped)
-     and re-stamping would silently cut off history a member is entitled to. */
-  if (added.added === true) {
-    const joinedAt = typeof added.joinedAt === 'string' && added.joinedAt !== ''
-      ? added.joinedAt
-      : new Date().toISOString();
-    const stamped = await readInternalJson(await callRoom(env, identity.room, '/internal/join', {
-      name: target,
-      joinedAt,
-    }));
-    if (!stamped || stamped.ok !== true) {
-      // Undo the fresh membership rather than leave an unstamped row that would
-      // read the whole log: a retry then repeats the whole add cleanly.
-      try {
-        await callAuth(env, '/auth/room/remove-member', { room: identity.room, name: target });
-      } catch {
-        // Best effort: the 500 below is already the answer.
-      }
-      return fail('服务器开小差了，请重试', 500);
-    }
-  }
-
   return json({
     ok: true,
-    name: target,
+    name: typeof added.name === 'string' && added.name !== '' ? added.name : name,
     added: added.added === true,
   });
 }
@@ -4968,21 +4862,8 @@ export class Room {
         token_hash TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         admin INTEGER NOT NULL DEFAULT 0,
-        bypass_gate INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         expires_at TEXT NOT NULL
-      )`);
-    // The history watermark of one room: the seq in the log at the moment this
-    // account's membership was created. A member whose name is here and who is
-    // not the room's owner or a global admin reads only rows newer than
-    // join_seq. A name with no row here is a membership that existed before this
-    // feature — or a legacy password-only session — and keeps the whole log.
-    // INSERT OR REPLACE through /internal/join is what a rejoin writes, so a
-    // fresh watermark replaces the old one without a delete step.
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS member_joins (
-        name TEXT PRIMARY KEY COLLATE NOCASE,
-        joined_at TEXT NOT NULL,
-        join_seq INTEGER NOT NULL
       )`);
     // The room's ephemeral voice call: one row per account currently in it.
     // This object is evicted between frames, so the membership cannot live in a
@@ -5180,15 +5061,6 @@ export class Room {
     } catch {
       // Already present, which is the normal case after the first wake-up.
     }
-    // bypass_gate marks a session the legacy password-only /api/room/open
-    // issued. It defaults to 0, so every session from before the history-gating
-    // release behaves as it always did: its name either has no watermark row
-    // (existing members keep full history) or is owner/admin (exempt anyway).
-    try {
-      this.sql.exec('ALTER TABLE sessions ADD COLUMN bypass_gate INTEGER NOT NULL DEFAULT 0');
-    } catch {
-      // Already present, which is the normal case after the first wake-up.
-    }
     // The same migration for sender. It records which session name wrote a row;
     // it is no longer the delete rule (only a moderator may delete), but the row
     // still says who wrote it.
@@ -5239,20 +5111,11 @@ export class Room {
       if (url.pathname.startsWith('/auth/')) return await this._auth(request, url);
       if (url.pathname === '/api/health') {
         if (request.method !== 'GET') return fail('method not allowed', 405);
-        /* Additive gating: the count is the log this caller may read, so a
-           watermarked member who is neither owner nor admin is not told about
-           history they cannot fetch. /internal/stats stays unfiltered because
-           the dashboard is an admin surface. */
-        const cutoff = this._historyCutoff(identityOf(request));
-        return json({
-          ok: true,
-          messages: this._visibleCount(cutoff),
-          serverTime: new Date().toISOString(),
-        });
+        return json({ ok: true, messages: this._count(), serverTime: new Date().toISOString() });
       }
       if (url.pathname === '/api/state') {
         if (request.method !== 'GET') return fail('method not allowed', 405);
-        return this._state(url, identityOf(request));
+        return this._state(url);
       }
       if (url.pathname === '/api/messages') {
         if (request.method !== 'POST') return fail('method not allowed', 405);
@@ -5340,42 +5203,26 @@ export class Room {
       return fail('createdAt and expiresAt are required', 400);
     }
     this.sql.exec(
-      'INSERT OR REPLACE INTO sessions (token_hash, name, admin, owner, bypass_gate, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      'INSERT OR REPLACE INTO sessions (token_hash, name, admin, owner, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
       body.tokenHash,
       body.name,
       body.admin === true ? 1 : 0,
       body.owner === true ? 1 : 0,
-      body.bypassGate === true ? 1 : 0,
       body.createdAt,
       body.expiresAt,
     );
     /* Room open asks for its first page here instead of making a second trip to
        this same object. The read is synchronous with the insert, so the page
-       and the session describe the same instant. The page is filtered with the
-       watermark the just-inserted membership wrote through /internal/join, so a
-       new member's very first answer already excludes history older than the
-       join; the metadata that says how much was hidden rides along additively. */
+       and the session describe the same instant. */
     if (body.includeState === true) {
       const limit = pageSize(body.stateLimit);
-      const cutoff = this._historyCutoff({
-        name: body.name,
-        admin: body.admin === true,
-        owner: body.owner === true,
-        bypassGate: body.bypassGate === true,
-      });
-      const page = this._page(limit, null, cutoff);
-      const answer = {
+      const page = this._page(limit, null);
+      return json({
         ok: true,
         messages: page.messages,
         hasMore: page.hasMore,
         serverTime: new Date().toISOString(),
-      };
-      const hidden = this._hiddenCount(cutoff);
-      if (hidden > 0) {
-        answer.historyGated = true;
-        answer.hiddenCount = hidden;
-      }
-      return json(answer);
+      });
     }
     return json({ ok: true });
   }
@@ -5397,7 +5244,7 @@ export class Room {
     if (typeof token !== 'string' || token === '') return null;
     const tokenHash = await sha256Hex(token);
     const rows = [...this.sql.exec(
-      'SELECT name, admin, owner, bypass_gate, expires_at FROM sessions WHERE token_hash = ?',
+      'SELECT name, admin, owner, expires_at FROM sessions WHERE token_hash = ?',
       tokenHash,
     )];
     if (rows.length === 0) return null;
@@ -5410,16 +5257,11 @@ export class Room {
       name: String(rows[0].name),
       admin: Number(rows[0].admin) === 1,
       owner: Number(rows[0].owner) === 1,
-      bypassGate: Number(rows[0].bypass_gate) === 1,
     };
   }
 
   /**
    * /auth/verify: the Worker's one session check.
-   *
-   * bypassGate is the legacy-open flag carried on the row; the Worker forwards
-   * it back to this object on the private identity headers so the read paths
-   * know this token is not history-gated.
    *
    * @param {Request} request
    * @returns {Promise<Response>}
@@ -5429,13 +5271,7 @@ export class Room {
     if (!body) return fail('body must be a JSON object', 400);
     const identity = await this._sessionIdentity(body.token);
     if (!identity) return json({ ok: false });
-    return json({
-      ok: true,
-      name: identity.name,
-      admin: identity.admin,
-      owner: identity.owner,
-      bypassGate: identity.bypassGate,
-    });
+    return json({ ok: true, name: identity.name, admin: identity.admin, owner: identity.owner });
   }
 
   /**
@@ -5944,24 +5780,11 @@ export class Room {
     if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
 
     const existing = [...this.sql.exec(
-      'SELECT joined_at FROM account_rooms WHERE name = ? AND room = ?',
+      'SELECT 1 AS hit FROM account_rooms WHERE name = ? AND room = ?',
       account.name,
       body.room,
     )];
-    if (existing.length > 0) {
-      /* added:false is a reopen / a repeat join of a membership that already
-         existed. gated:false says so explicitly: the Worker must not stamp a
-         history watermark on it, because the row predates this feature (or was
-         already stamped) and the member keeps the history they have always
-         had. */
-      return json({
-        ok: true,
-        added: false,
-        gated: false,
-        name: account.name,
-        joinedAt: String(existing[0].joined_at),
-      });
-    }
+    if (existing.length > 0) return json({ ok: true, added: false });
 
     const counts = [...this.sql.exec('SELECT COUNT(*) AS n FROM account_rooms WHERE name = ?', account.name)];
     const count = counts.length > 0 ? Number(counts[0].n) : 0;
@@ -5971,18 +5794,13 @@ export class Room {
       // distinguishable as a non-JSON or non-ok response and becomes a 500.
       return json({ ok: false, error: '房间数量已达上限（' + MAX_ROOMS_PER_ACCOUNT + '）' });
     }
-    const joinedAt = new Date().toISOString();
     this.sql.exec(
       'INSERT OR IGNORE INTO account_rooms (name, room, joined_at) VALUES (?, ?, ?)',
       account.name,
       body.room,
-      joinedAt,
+      new Date().toISOString(),
     );
-    /* added:true/gated:true is a membership row created now: the Worker must
-       write the room's history watermark for this name before the member's
-       first session reads the log. joinedAt travels back so the stamp records
-       the same instant as the row. */
-    return json({ ok: true, added: true, gated: true, name: account.name, joinedAt });
+    return json({ ok: true, added: true });
   }
 
   /**
@@ -6189,21 +6007,11 @@ export class Room {
     const targetName = String(accounts[0].name);
 
     const existing = [...this.sql.exec(
-      'SELECT joined_at FROM account_rooms WHERE name = ? AND room = ?',
+      'SELECT 1 AS hit FROM account_rooms WHERE name = ? AND room = ?',
       targetName,
       body.room,
     )];
-    if (existing.length > 0) {
-      /* added:false/gated:false: the membership already existed, so the Worker
-         must not stamp a watermark (that row keeps whatever history it had). */
-      return json({
-        ok: true,
-        added: false,
-        gated: false,
-        name: targetName,
-        joinedAt: String(existing[0].joined_at),
-      });
-    }
+    if (existing.length > 0) return json({ ok: true, added: false, name: targetName });
 
     const counts = [...this.sql.exec('SELECT COUNT(*) AS n FROM account_rooms WHERE name = ?', targetName)];
     const count = counts.length > 0 ? Number(counts[0].n) : 0;
@@ -6213,16 +6021,13 @@ export class Room {
         error: '「' + targetName + '」的房间数量已达上限（' + MAX_ROOMS_PER_ACCOUNT + '），无法加入',
       });
     }
-    const joinedAt = new Date().toISOString();
     this.sql.exec(
       'INSERT OR IGNORE INTO account_rooms (name, room, joined_at) VALUES (?, ?, ?)',
       targetName,
       body.room,
-      joinedAt,
+      new Date().toISOString(),
     );
-    /* added:true/gated:true: the Worker must write the room's history watermark
-       for this name before the target's first session reads the log. */
-    return json({ ok: true, added: true, gated: true, name: targetName, joinedAt });
+    return json({ ok: true, added: true, name: targetName });
   }
 
   /**
@@ -6300,10 +6105,6 @@ export class Room {
     if (url.pathname === '/internal/revoke') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
       return await this._internalRevoke(request);
-    }
-    if (url.pathname === '/internal/join') {
-      if (request.method !== 'POST') return fail('method not allowed', 405);
-      return await this._internalJoin(request);
     }
     if (url.pathname === '/internal/dissolve') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
@@ -7482,47 +7283,6 @@ export class Room {
   }
 
   /**
-   * /internal/join: write the history watermark for one membership row.
-   *
-   * The Worker calls this only after the account object reported an INSERT of a
-   * brand-new membership (added:true/gated:true). The watermark is the seq at
-   * the moment of the join: everything at or below it is older than this member
-   * and stays hidden from them, everything newer is visible. The single
-   * INSERT ... SELECT computes MAX(seq) and writes the row in one statement, so
-   * it is atomic with respect to message appends inside the object.
-   *
-   * INSERT OR REPLACE is what makes a rejoin work: leaving only deletes the
-   * account-object membership row, so a rejoining name comes back through the
-   * same add path and gets a fresh, higher watermark, and even an old room token
-   * of theirs is filtered for that name. A name that never rejoins keeps the
-   * row it has; removing or dissolving the room does not need to touch it.
-   *
-   * This route is private in the same way every /internal route is: the public
-   * table never forwards /internal/*, and the object has no address of its own.
-   *
-   * @param {Request} request
-   * @returns {Promise<Response>}
-   */
-  async _internalJoin(request) {
-    const body = await readJsonBody(request);
-    if (!body) return fail('body must be a JSON object', 400);
-    const name = accountNameOf(body.name);
-    if (!name) return fail('name is required', 400);
-    const joinedAt = typeof body.joinedAt === 'string' && !Number.isNaN(Date.parse(body.joinedAt))
-      ? body.joinedAt
-      : new Date().toISOString();
-    this.sql.exec(
-      'INSERT OR REPLACE INTO member_joins (name, joined_at, join_seq) ' +
-        'SELECT ?, ?, COALESCE(MAX(seq), 0) FROM messages',
-      name,
-      joinedAt,
-    );
-    const rows = [...this.sql.exec('SELECT join_seq FROM member_joins WHERE name = ?', name)];
-    const joinSeq = rows.length > 0 ? Number(rows[0].join_seq) : 0;
-    return json({ ok: true, joinSeq: Number.isSafeInteger(joinSeq) && joinSeq > 0 ? joinSeq : 0 });
-  }
-
-  /**
    * /internal/dissolve: end the room.
    *
    * Everything the room owns goes in one step: the log, the tombstones, every
@@ -7540,9 +7300,6 @@ export class Room {
     this.sql.exec('DELETE FROM messages');
     this.sql.exec('DELETE FROM deleted');
     this.sql.exec('DELETE FROM sessions');
-    // The room's membership rows are purged by the Worker after this; its
-    // history watermarks are the room's own bookkeeping and go with the room.
-    this.sql.exec('DELETE FROM member_joins');
     this._broadcast({ type: 'messages-reset' });
     for (const ws of this.ctx.getWebSockets(ROOM_TAG)) {
       try {
@@ -7569,55 +7326,10 @@ export class Room {
     return json({ ok: true, messages: rows.map(messageOf) });
   }
 
-  /** How many messages the log holds. Private/dashboard use: never filtered. */
+  /** How many messages the log holds. */
   _count() {
     const rows = [...this.sql.exec('SELECT COUNT(*) AS n FROM messages')];
     return rows.length > 0 ? Number(rows[0].n) : 0;
-  }
-
-  /**
-   * The history cutoff for one caller, derived server-side only.
-   *
-   * Zero means "no filter": the room's owner, a global admin, a legacy
-   * password-only session (bypassGate) and every membership that existed before
-   * this feature (no member_joins row) read the whole log. Anybody else whose
-   * name has a watermark reads only messages with seq greater than the seq the
-   * log had when they joined. The name lookup is COLLATE NOCASE (the column's
-   * collation), so a session opened as 'Alice' and a row written as 'alice' are
-   * the same member. Nothing a client sends can influence this value: the name
-   * and flags come from the Worker's verified identity headers, never from a
-   * query parameter or body.
-   *
-   * @param {{ name: string, admin: boolean, owner: boolean, bypassGate?: boolean }|null} identity
-   * @returns {number} 0 for no filter, otherwise an exclusive lower seq bound
-   */
-  _historyCutoff(identity) {
-    if (!identity) return 0;
-    if (identity.admin === true || identity.owner === true || identity.bypassGate === true) return 0;
-    const rows = [...this.sql.exec('SELECT join_seq FROM member_joins WHERE name = ?', identity.name)];
-    if (rows.length === 0) return 0;
-    const seq = Number(rows[0].join_seq);
-    return Number.isSafeInteger(seq) && seq > 0 ? seq : 0;
-  }
-
-  /**
-   * How many messages a cutoff hides. Only called when a cutoff is in force:
-   * an unfiltered reader never pays for the COUNT.
-   *
-   * @param {number} cutoff
-   * @returns {number}
-   */
-  _hiddenCount(cutoff) {
-    if (!Number.isSafeInteger(cutoff) || cutoff <= 0) return 0;
-    const rows = [...this.sql.exec('SELECT COUNT(*) AS n FROM messages WHERE seq <= ?', cutoff)];
-    return rows.length > 0 ? Number(rows[0].n) : 0;
-  }
-
-  /** How many messages a caller with this cutoff may read. */
-  _visibleCount(cutoff) {
-    const total = this._count();
-    const hidden = this._hiddenCount(cutoff);
-    return total > hidden ? total - hidden : 0;
   }
 
   /**
@@ -7625,27 +7337,16 @@ export class Room {
    *
    * The page is read newest-first with one row over the page size — the
    * cheapest possible "is there more" test — and then reversed, so a client
-   * always appends what it receives. `cutoff` is the history watermark from
-   * _historyCutoff: rows at or below it belong to before the caller joined and
-   * are never read, so they also never count towards hasMore.
+   * always appends what it receives.
    *
    * @param {number} limit
    * @param {number|null} before exclusive upper seq, or null for the newest page
-   * @param {number} [cutoff] exclusive lower seq bound; 0 means none
    * @returns {{ messages: object[], hasMore: boolean }}
    */
-  _page(limit, before, cutoff = 0) {
-    const floor = Number.isSafeInteger(cutoff) && cutoff > 0 ? cutoff : 0;
-    /* seq is AUTOINCREMENT and starts at 1, so "seq > 0" is the unfiltered
-       predicate; one SQL shape keeps the planner honest for both cases. */
+  _page(limit, before) {
     const rows = before === null
-      ? [...this.sql.exec(SELECT_MESSAGES + ' WHERE seq > ? ORDER BY seq DESC LIMIT ?', floor, limit + 1)]
-      : [...this.sql.exec(
-        SELECT_MESSAGES + ' WHERE seq > ? AND seq < ? ORDER BY seq DESC LIMIT ?',
-        floor,
-        before,
-        limit + 1,
-      )];
+      ? [...this.sql.exec(SELECT_MESSAGES + ' ORDER BY seq DESC LIMIT ?', limit + 1)]
+      : [...this.sql.exec(SELECT_MESSAGES + ' WHERE seq < ? ORDER BY seq DESC LIMIT ?', before, limit + 1)];
     const hasMore = rows.length > limit;
     const page = (hasMore ? rows.slice(0, limit) : rows).reverse();
     return { messages: page.map(messageOf), hasMore };
@@ -7659,20 +7360,16 @@ export class Room {
    * behind than a page, the newest DEFAULT_PAGE rows are sent (the same set a
    * cursor-less hello has always sent) and hasMore says it is not contiguous.
    * Normally the gap is zero or a handful of frames, so the hello stays tiny.
-   * The history cutoff is folded into the lower bound — max(after, cutoff) — so
-   * a gated member can never use a cursor older than their join to read past it.
    *
    * @param {number} after exclusive lower seq
-   * @param {number} [cutoff] exclusive lower seq bound; 0 means none
    * @returns {{ messages: object[], hasMore: boolean }}
    */
-  _seedAfter(after, cutoff = 0) {
-    const floor = Number.isSafeInteger(cutoff) && cutoff > 0 ? Math.max(after, cutoff) : after;
+  _seedAfter(after) {
     /* Read newest-first so the cap keeps the newest rows, then reverse for the
        oldest-first order every other page uses. */
     const rows = [...this.sql.exec(
       SELECT_MESSAGES + ' WHERE seq > ? ORDER BY seq DESC LIMIT ?',
-      floor,
+      after,
       DEFAULT_PAGE + 1,
     )];
     const hasMore = rows.length > DEFAULT_PAGE;
@@ -7680,40 +7377,21 @@ export class Room {
     return { messages: page.reverse().map(messageOf), hasMore };
   }
 
-  /**
-   * GET /api/state
-   *
-   * The caller's identity is read from the private Worker headers; a gated
-   * member's page starts after their join watermark and the answer says how many
-   * older messages were withheld (additive fields only — every existing key is
-   * byte-for-byte unchanged).
-   */
-  _state(url, identity) {
-    const cutoff = this._historyCutoff(identity);
+  /** GET /api/state */
+  _state(url) {
     const limit = pageSize(url.searchParams.get('limit'));
     const raw = url.searchParams.get('before');
     let page;
     if (raw === null || raw === '') {
-      page = this._page(limit, null, cutoff);
+      page = this._page(limit, null);
     } else {
       const before = Number(raw);
       // A cursor that cannot be read is refused rather than ignored: silently
       // answering with the newest page would leave a client paging in circles.
       if (!Number.isSafeInteger(before) || before < 0) return fail('before must be a sequence number', 400);
-      page = this._page(limit, before, cutoff);
+      page = this._page(limit, before);
     }
-    const answer = {
-      ok: true,
-      messages: page.messages,
-      hasMore: page.hasMore,
-      serverTime: new Date().toISOString(),
-    };
-    const hidden = this._hiddenCount(cutoff);
-    if (hidden > 0) {
-      answer.historyGated = true;
-      answer.hiddenCount = hidden;
-    }
-    return json(answer);
+    return json({ ok: true, messages: page.messages, hasMore: page.hasMore, serverTime: new Date().toISOString() });
   }
 
   /** POST /api/messages */
@@ -7991,14 +7669,12 @@ export class Room {
     // hibernation, a field on this object would not, and every later send and
     // delete is attributed through it. owner rides along for the same reason the
     // HTTP identity header does: a delete frame has to check the same permission
-    // the HTTP route does, without going back to the index. bypassGate marks a
-    // legacy password-only session, which is never history-gated.
+    // the HTTP route does, without going back to the index.
     server.serializeAttachment({
       name: identity.name,
       admin: identity.admin,
       owner: identity.owner,
       room: identity.room,
-      bypassGate: identity.bypassGate === true,
     });
 
     // Seeded with the same newest page /api/state would return, so a client that
@@ -8007,25 +7683,19 @@ export class Room {
     // it is missing — normally nothing right after a room open, and just the
     // gap on a reconnect. The hello also carries who is online and who is
     // already in the room's voice call, so a fresh page can draw both without a
-    // second round trip. A watermarked member is seeded after their join
-    // watermark and told, additively, how much older history was withheld.
+    // second round trip.
     const after = seedCursor(new URL(request.url).searchParams.get('after'));
-    const cutoff = this._historyCutoff(identity);
-    const seed = after === null ? this._page(DEFAULT_PAGE, null, cutoff) : this._seedAfter(after, cutoff);
-    const hello = {
-      type: 'hello',
-      serverTime: new Date().toISOString(),
-      messages: seed.messages,
-      hasMore: seed.hasMore,
-      presence: this._presence(),
-      call: this._callState(),
-    };
-    const hidden = this._hiddenCount(cutoff);
-    if (hidden > 0) {
-      hello.historyGated = true;
-      hello.hiddenCount = hidden;
-    }
-    server.send(JSON.stringify(hello));
+    const seed = after === null ? this._page(DEFAULT_PAGE, null) : this._seedAfter(after);
+    server.send(
+      JSON.stringify({
+        type: 'hello',
+        serverTime: new Date().toISOString(),
+        messages: seed.messages,
+        hasMore: seed.hasMore,
+        presence: this._presence(),
+        call: this._callState(),
+      }),
+    );
     // Everyone else learns about the new socket now; the new socket is included,
     // so a client that ignored the hello's copy still ends up with a live list.
     this._broadcastPresence();

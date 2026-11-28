@@ -121,43 +121,13 @@ export function setManageVisible(visible) {
   if (button) button.hidden = !visible
 }
 
-/**
- * "18:12", "昨天", "星期三", "11月20日" — the WeChat chat-list timestamp.
- *
- * WeChat shows only the clock for today, then a relative label for the last
- * week, then the date; a room's last message time is a way to find the row, not
- * a timestamp anybody reads to the minute.
- */
-export function wxTimeText(iso) {
-  if (typeof iso !== 'string' || iso === '') return ''
-  const time = Date.parse(iso)
-  if (!Number.isFinite(time)) return ''
-  const when = new Date(time)
-  const now = new Date()
-  const startOfDay = (date) => new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
-  const days = Math.round((startOfDay(now) - startOfDay(when)) / 86400000)
-  const clock = String(when.getHours()).padStart(2, '0') + ':' + String(when.getMinutes()).padStart(2, '0')
-  if (days <= 0) return clock
-  if (days === 1) return '昨天'
-  if (days < 7) return '星期' + '日一二三四五六'[when.getDay()]
-  if (when.getFullYear() === now.getFullYear()) return when.getMonth() + 1 + '月' + when.getDate() + '日'
-  return when.getFullYear() + '/' + (when.getMonth() + 1) + '/' + when.getDate()
-}
-
-/**
- * Draw the whole list from the server's answer, as WeChat chat rows.
- *
- * `extras.previews` maps a roomId to its newest message
- * ({ text, time }), which the shim keeps as messages arrive; the fallback says
- * something true about the room instead of inventing a last message.
- */
-export function renderRoomList(rooms, activeRoom, extras) {
+/** Draw the whole list from the server's answer. */
+export function renderRoomList(rooms, activeRoom) {
   const list = listEl()
   if (!list) return
   list.replaceChildren()
 
   const entries = Array.isArray(rooms) ? rooms : []
-  const previews = extras && extras.previews instanceof Map ? extras.previews : new Map()
   if (entries.length === 0) {
     list.append(el('p', 'room-empty', '还没有房间'))
     return
@@ -165,48 +135,29 @@ export function renderRoomList(rooms, activeRoom, extras) {
 
   for (const room of entries) {
     if (!room || typeof room.room !== 'string' || room.room === '') continue
-    const title = displayTitleOf(room)
 
     const item = el('div', 'room-item')
     item.dataset.room = room.room
     item.tabIndex = 0
     item.setAttribute('role', 'button')
-    item.title = title
+    item.title = displayTitleOf(room)
     if (room.room === activeRoom) {
       item.classList.add('is-active')
       item.setAttribute('aria-current', 'true')
     }
 
-    /* Group picture: a collage of the members the contacts cache knows about;
-       avatars.js fills it from the data attributes. */
-    const avatar = el('span', 'wx-avatar')
-    avatar.dataset.avatarRoom = room.room
-    avatar.dataset.avatarTitle = title
-    avatar.setAttribute('aria-hidden', 'true')
-
     const main = el('div', 'room-item-main')
-    const top = el('div', 'room-item-top')
-    top.append(el('span', 'room-item-title', title))
-    const preview = previews.get(room.room)
-    const time = wxTimeText((preview && preview.time) || room.lastSeen)
-    if (time) top.append(el('span', 'room-item-time', time))
+    main.append(el('span', 'room-item-title', displayTitleOf(room)))
+    const meta = roomMeta(room.lastSeen)
+    if (meta) main.append(el('span', 'room-item-meta', meta))
+    item.append(main)
 
-    const bottom = el('div', 'room-item-bottom')
-    let previewText = ''
-    if (preview && typeof preview.text === 'string' && preview.text !== '') previewText = preview.text
-    else if (room.isOwner) previewText = '群主 · 我创建的群聊'
-    else if (typeof room.owner === 'string' && room.owner !== '') previewText = room.owner + ' 创建的群聊'
-    else previewText = '群聊'
-    bottom.append(el('span', 'room-item-preview', previewText))
-    if (room.isOwner) bottom.append(el('span', 'room-item-owner', '群主'))
-    main.append(top, bottom)
-
-    item.append(avatar, main)
+    if (room.isOwner) item.append(el('span', 'room-item-owner', '群主'))
 
     const remove = el('button', 'room-item-del', '×')
     remove.type = 'button'
     remove.title = '从我的列表删除'
-    remove.setAttribute('aria-label', '删除房间 ' + title)
+    remove.setAttribute('aria-label', '删除房间 ' + displayTitleOf(room))
     remove.addEventListener('click', (event) => {
       /* The row underneath selects the room; removing one is a different act. */
       event.stopPropagation()
@@ -235,43 +186,10 @@ export function setActiveRoom(roomId) {
     item.classList.toggle('is-active', active)
     if (active) {
       item.setAttribute('aria-current', 'true')
-      /* Only scroll when this row became active now; a redraw triggered by an
-         incoming message must not yank a list the user scrolled away. */
-      if (!item.dataset.wxWasActive) item.scrollIntoView({ block: 'nearest' })
-      item.dataset.wxWasActive = '1'
+      item.scrollIntoView({ block: 'nearest' })
     } else {
       item.removeAttribute('aria-current')
-      delete item.dataset.wxWasActive
     }
-  }
-}
-
-/**
- * Update one row's WeChat preview in place (no full list redraw).
- *
- * Every incoming message would otherwise rebuild the list, losing the mouse
- * hover, any active search filter and the user's scroll position. The list
- * structure only changes when rooms are added/removed/renamed.
- */
-export function updateRoomRowPreview(roomId, preview) {
-  const list = listEl()
-  if (!list || typeof roomId !== 'string' || roomId === '') return
-  const item = list.querySelector('.room-item[data-room="' + (window.CSS?.escape ? window.CSS.escape(roomId) : roomId) + '"]')
-  if (!item) return
-  const text = preview && typeof preview.text === 'string' && preview.text !== '' ? preview.text : '群聊'
-  const time = preview && preview.time ? wxTimeText(preview.time) : ''
-  const previewEl = item.querySelector('.room-item-preview')
-  if (previewEl) previewEl.textContent = text
-  let timeEl = item.querySelector('.room-item-time')
-  if (time !== '') {
-    if (!timeEl) {
-      timeEl = el('span', 'room-item-time', time)
-      item.querySelector('.room-item-top')?.append(timeEl)
-    } else {
-      timeEl.textContent = time
-    }
-  } else if (timeEl) {
-    timeEl.remove()
   }
 }
 
@@ -930,6 +848,12 @@ export function openRoomManageDialog(options) {
     }
     for (const member of members) {
       const row = el('div', 'room-member')
+      /* The avatar column is painted by web/avatars.js from data-avatar-name; a
+         member without a picture shows a coloured initial. */
+      const memberAvatar = el('span', 'room-member-avatar')
+      memberAvatar.dataset.avatarName = member.name || ''
+      memberAvatar.setAttribute('aria-hidden', 'true')
+      row.append(memberAvatar)
       row.append(el('span', 'room-member-name', member.name || '—'))
       if (member.owner) row.append(el('span', 'room-member-badge is-owner', '群主'))
       if (member.admin) row.append(el('span', 'room-member-badge is-admin', '管理员'))

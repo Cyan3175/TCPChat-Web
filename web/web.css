@@ -2227,3 +2227,158 @@ body.in-call #btn-call {
     margin-left: auto;
   }
 }
+
+/* ------------------------------------------------------------------ */
+/* Avatars                                                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The one new feature on top of the original UI. Message rows gain a small
+ * picture column (the avatar itself is painted by web/avatars.js through
+ * data-avatar-name); people without a picture keep a coloured initial, which is
+ * also the fallback if the avatar route is unavailable.
+ */
+
+body[data-web="on"] .msg {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: min(840px, 84%);
+}
+
+body[data-web="on"] .msg.self {
+  flex-direction: row-reverse;
+  align-self: flex-end;
+}
+
+body[data-web="on"] .msg-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+body[data-web="on"] .msg.self .msg-body {
+  align-items: flex-end;
+}
+
+body[data-web="on"] .msg-avatar {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 6px;
+  background-color: #c8c8c8;
+  background-size: cover;
+  background-position: center;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  user-select: none;
+}
+
+body[data-web="on"] .msg-avatar.has-avatar {
+  color: transparent;
+}
+
+/* Online list: the picture replaces the initials inside the existing circle. */
+body[data-web="on"] .presence-avatar {
+  background-size: cover;
+  background-position: center;
+}
+
+body[data-web="on"] .presence-avatar.has-avatar {
+  color: transparent;
+}
+
+/* Group management member rows: a small picture before the name. */
+body[data-web="on"] .room-member-avatar {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 50%;
+  background-color: #c8c8c8;
+  background-size: cover;
+  background-position: center;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+body[data-web="on"] .room-member-avatar.has-avatar {
+  color: transparent;
+}
+
+/* Video tiles: same, on the existing round placeholder. */
+body[data-web="on"] .web-video-avatar {
+  background-size: cover;
+  background-position: center;
+}
+
+body[data-web="on"] .web-video-avatar.has-avatar {
+  color: transparent;
+}
+
+/* The avatar row inside the existing settings dialog. */
+body[data-web="on"] .avatar-setting {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+body[data-web="on"] .avatar-setting-preview {
+  flex: none;
+  width: 52px;
+  height: 52px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 8px;
+  background-color: #c8c8c8;
+  background-size: cover;
+  background-position: center;
+  color: #fff;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+body[data-web="on"] .avatar-setting-preview.has-avatar {
+  color: transparent;
+}
+
+body[data-web="on"] .avatar-setting-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+body[data-web="on"] .avatar-setting-copy .caption {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-caption);
+}
+
+@media (max-width: 720px) {
+  body[data-web="on"] .msg {
+    max-width: 92%;
+    gap: 6px;
+  }
+
+  body[data-web="on"] .msg-avatar {
+    width: 28px;
+    height: 28px;
+    font-size: 12px;
+  }
+}

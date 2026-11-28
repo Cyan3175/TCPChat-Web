@@ -133,15 +133,6 @@ function buildHead(msg, nickname) {
 
 /**
  * Build one message element.
- *
- * Layout differs from the desktop window on purpose: the web shell styles this
- * as a WeChat row — the sender's avatar beside the bubble, own messages
- * right-aligned with the avatar on the right. The avatar element carries
- * `data-avatar-name`, which web/avatars.js paints (a picture when the account
- * has one, a deterministic coloured initial otherwise); the desktop host, which
- * has no such module, simply shows no picture. Everything the list logic relies
- * on (`.msg`, `data-name`, `data-day`, `.bubble` as a descendant) is unchanged.
- *
  * @param {object} msg
  * @param {string} nickname current user's nickname
  */
@@ -152,6 +143,10 @@ export function renderMessage(msg, nickname) {
     dataset: { name: msg.remoteName },
   })
 
+  /* The avatar element is decoration: web/avatars.js paints a picture (or a
+     coloured initial) into anything carrying data-avatar-name. The desktop host
+     has no such module, so the element simply stays an empty box there; the list
+     logic only relies on .msg / .bubble / data-name / data-day. */
   const avatar = h('div', { class: 'msg-avatar' })
   avatar.dataset.avatarName = msg.from || ''
   avatar.setAttribute('aria-hidden', 'true')

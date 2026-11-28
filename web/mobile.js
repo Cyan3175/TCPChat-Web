@@ -1,0 +1,218 @@
+/**
+ * The phone layout's shell: the off-canvas room list and its focus handling.
+ *
+ * On a wide window the room list is a permanently visible column (the desktop
+ * layout in web.css). Below 720px there is no room for two panes, so the same
+ * sidebar becomes a drawer: its entries, account foot and sign-out stay in one
+ * place, but it only slides in when the title bar's ☰ is pressed.
+ *
+ * The drawer is not a separate copy of the room list. The shim and rooms.js
+ * still render into #room-sidebar exactly as before; this module only decides
+ * whether that element is on screen, and keeps the rest of the page out of the
+ * tab order while it is. That means selecting a room, adding one, opening 小T
+ * or switching rooms from another tab all close the drawer without teaching
+ * those modules about mobile at all.
+ */
+
+const MOBILE_QUERY = '(max-width: 720px)'
+const FOCUSABLE =
+  'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), ' +
+  'textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
+let installed = false
+let open = false
+let media = null
+let trigger = null
+let sidebar = null
+let backdrop = null
+let closeButton = null
+let composerInput = null
+let basePlaceholder = ''
+
+function isMobile() {
+  return Boolean(media && media.matches)
+}
+
+function focusableInSidebar() {
+  if (!sidebar) return []
+  return Array.from(sidebar.querySelectorAll(FOCUSABLE)).filter(
+    (node) => node.getClientRects().length > 0,
+  )
+}
+
+/** Set the drawer's visual and accessibility state together. */
+function setOpen(next, options = {}) {
+  if (!sidebar) return
+  const shouldOpen = Boolean(next) && isMobile()
+  if (shouldOpen === open) {
+    /* A resize or the first call can change `inert` without changing the
+       logical state; keep the attribute in step with the breakpoint. */
+    sidebar.inert = isMobile() ? !open : false
+    if (isMobile()) sidebar.setAttribute('aria-hidden', open ? 'false' : 'true')
+    else sidebar.removeAttribute('aria-hidden')
+    return
+  }
+  open = shouldOpen
+
+  /* Move focus out before the drawer becomes aria-hidden/inert; a focused
+     descendant would otherwise keep the browser from applying the attribute. */
+  if (!open && isMobile()) {
+    if (options.restoreFocus && trigger) {
+      trigger.focus({ preventScroll: true })
+    } else if (sidebar.contains(document.activeElement) && document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur()
+    }
+  }
+
+  document.body.classList.toggle('rooms-open', open)
+  if (trigger) trigger.setAttribute('aria-expanded', open ? 'true' : 'false')
+
+  if (isMobile()) {
+    sidebar.inert = !open
+    sidebar.setAttribute('aria-hidden', open ? 'false' : 'true')
+  } else {
+    sidebar.inert = false
+    sidebar.removeAttribute('aria-hidden')
+  }
+
+  if (open) {
+    const target = closeButton || sidebar.querySelector('.room-item') || sidebar
+    target.focus({ preventScroll: true })
+  }
+}
+
+/** A resize past the breakpoint turns the drawer back into a fixed column. */
+function onBreakpointChange() {
+  setOpen(false, { restoreFocus: false })
+  if (!isMobile() && sidebar) {
+    sidebar.inert = false
+    sidebar.removeAttribute('aria-hidden')
+  }
+  syncComposerPlaceholder()
+}
+
+/**
+ * The desktop placeholder explains Ctrl+V, right-click paste and @mentions in
+ * one long line. A phone shows it in a one-line textarea that cannot fit it, so
+ * the room prompt keeps only "输入消息，Enter 发送"; every other state's text
+ * (no room, 小T loading) is already short enough and is left alone.
+ *
+ * The shim rewrites this attribute when a room opens or 小T takes over, so the
+ * swap is kept as a small observer rather than a one-time assignment.
+ */
+function shortPlaceholder(value) {
+  return value.startsWith('输入消息') ? '输入消息，Enter 发送' : value
+}
+
+function compactPlaceholder(value) {
+  return isMobile() ? shortPlaceholder(value) : value
+}
+
+function syncComposerPlaceholder() {
+  if (!composerInput) return
+  const current = composerInput.getAttribute('placeholder') || ''
+  /* Compare against the short form even on a wide window, so switching from a
+     phone back to desktop restores the full prompt instead of mistaking the
+     compact one for a new shim value. */
+  if (current !== shortPlaceholder(basePlaceholder)) basePlaceholder = current
+  const next = compactPlaceholder(basePlaceholder)
+  if (current !== next) composerInput.setAttribute('placeholder', next)
+}
+
+/** Wire the mobile shell. Safe to call more than once. */
+export function installMobileShell() {
+  if (installed) return
+  installed = true
+
+  trigger = document.getElementById('btn-rooms')
+  sidebar = document.getElementById('room-sidebar')
+  backdrop = document.getElementById('room-sidebar-backdrop')
+  closeButton = document.getElementById('room-sidebar-close')
+  composerInput = document.getElementById('composer-input')
+  basePlaceholder = composerInput?.getAttribute('placeholder') || ''
+
+  if (!trigger || !sidebar) return
+  media = window.matchMedia(MOBILE_QUERY)
+
+  trigger.addEventListener('click', () => {
+    setOpen(!open, { restoreFocus: false })
+  })
+  closeButton?.addEventListener('click', () => setOpen(false, { restoreFocus: true }))
+  backdrop?.addEventListener('click', () => setOpen(false, { restoreFocus: true }))
+
+  if (typeof media.addEventListener === 'function') {
+    media.addEventListener('change', onBreakpointChange)
+  } else if (typeof media.addListener === 'function') {
+    media.addListener(onBreakpointChange)
+  }
+
+  if (composerInput && typeof window.MutationObserver === 'function') {
+    new MutationObserver(syncComposerPlaceholder).observe(composerInput, {
+      attributes: true,
+      attributeFilter: ['placeholder'],
+    })
+  }
+  syncComposerPlaceholder()
+
+  /*
+   * Choosing anything in the drawer is the end of that visit to it. The delete
+   * cross is excluded: it acts on a row, and yanking the list away before the
+   * confirmation would make removing several rooms need several reopen taps.
+   */
+  document.addEventListener('click', (event) => {
+    if (!open) return
+    const target = event.target
+    if (!(target instanceof Element)) return
+    if (target.closest('.room-item-del')) return
+    if (!target.closest('.room-item, .friend-item, #room-add, #web-no-room-add')) return
+    setOpen(false, { restoreFocus: false })
+  })
+
+  document.addEventListener('keydown', (event) => {
+    if (!open) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      setOpen(false, { restoreFocus: true })
+      return
+    }
+    if (event.key !== 'Tab') return
+    const items = focusableInSidebar()
+    if (items.length === 0) return
+    const first = items[0]
+    const last = items[items.length - 1]
+    const active = document.activeElement
+    if (event.shiftKey && (active === first || !sidebar.contains(active))) {
+      event.preventDefault()
+      last.focus()
+    } else if (!event.shiftKey && active === last) {
+      event.preventDefault()
+      first.focus()
+    }
+  })
+
+  /* The video stage asks for the whole page in full-screen mode. The drawer
+     sits above the call in the stacking order, so it has to get out of the
+     way rather than paint a room list over the picture. */
+  window.addEventListener('tcpchat-video-stage', (event) => {
+    if (event.detail && event.detail.mode !== 'inline') {
+      setOpen(false, { restoreFocus: false })
+    }
+  })
+
+  /* Selecting a room in another tab changes the open room without a click on
+     this page; the drawer should not stay over the conversation it changed. */
+  try {
+    window.tcpchat?.on?.('room-changed', () => setOpen(false, { restoreFocus: false }))
+  } catch {
+    /* the shim is not ready; the click path still closes the drawer */
+  }
+
+  /* Start as a closed drawer on a phone and as an ordinary sidebar on a wide
+     window. This also sets `inert`, so a closed off-screen list is not a tab
+     stop before the first tap. */
+  setOpen(false, { restoreFocus: false })
+  if (!isMobile()) {
+    sidebar.inert = false
+    sidebar.removeAttribute('aria-hidden')
+  }
+}

@@ -3,17 +3,16 @@
   <head>
     <meta charset="utf-8" />
     <!-- viewport-fit=cover lets the page paint under a phone's notch and home
-         indicator; the WeChat-style shell puts the content back inside the safe
-         area. -->
+         indicator; web.css puts the content back inside the safe area. -->
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <!--
       Tighter than the desktop build's policy in one place and looser in another:
       connect-src has to allow the WebSocket, img/media have to allow the blob
-      URLs the attachment pipeline hands to the renderer (and the data: avatars),
-      frame-src needs 'self' for the hidden frame that receives a 另存为 download,
-      worker-src needs 'self' for the notification service worker, manifest-src
-      needs 'self' for the web app manifest, and the account gate's Cloudflare
-      Turnstile challenge needs its script, its iframe and its own network calls.
+      URLs the attachment pipeline hands to the renderer, frame-src needs 'self'
+      for the hidden frame that receives a 另存为 download, worker-src needs
+      'self' for the notification service worker, manifest-src needs 'self' for
+      the web app manifest, and the account gate's Cloudflare Turnstile
+      challenge needs its script, its iframe and its own network calls.
       Everything else stays closed; the page loads only its own files plus the
       challenge.
     -->
@@ -22,12 +21,16 @@
       content="default-src 'none'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://challenges.cloudflare.com; media-src 'self' blob:; font-src 'self'; frame-src 'self' https://challenges.cloudflare.com; worker-src 'self'; manifest-src 'self'; connect-src 'self' ws: wss: https://challenges.cloudflare.com; form-action 'none'; base-uri 'none'; object-src 'none'"
     />
     <title>TCP Chat</title>
-    <meta name="theme-color" content="#ededed" />
+    <meta name="theme-color" content="#f9f8f8" />
     <!-- Tab icon. The SVG is crisp at any size; the PNG/ICO are fallbacks for
          browsers and platforms that do not take SVG favicons. -->
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png" />
     <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <!-- The web app manifest: what lets a browser install the site as an app.
+         On iOS it is the Home Screen install (apple-mobile-web-app-capable) that
+         launches the page standalone, and standalone is a prerequisite for the
+         notification permission there. -->
     <link rel="manifest" href="./manifest.webmanifest" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
@@ -45,36 +48,84 @@
     <link rel="stylesheet" href="./styles/harness.css" />
     <!-- Last: what a browser window needs that an Electron window did not. -->
     <link rel="stylesheet" href="./web.css" />
-    <!-- Last of all: the WeChat-style layout and skin over the existing shell. -->
-    <link rel="stylesheet" href="./wechat.css" />
   </head>
-  <body data-glass="off" data-web="on" data-wx-view="chats">
+  <body data-glass="off" data-web="on">
     <!--
-      Two layers live in this file:
+      The markup is the desktop window's, element for element, including the ones
+      a browser cannot use: the renderer wires every control by id at boot and
+      does not test for its absence, so the window buttons and the resize handles
+      are kept and hidden by web.css rather than dropped. Removing them made boot
+      die on a null addEventListener.
 
-      1. the desktop renderer's required markup (message list, composer, search
-         bar, settings/dialog anchors, hidden window controls). The renderer
-         queries these by id at boot without testing for their absence, so every
-         id it wires has to exist even when the WeChat layout repaints the area.
-      2. the WeChat layout around the *existing* pages: an icon rail, the room
-         list as a WeChat chat list, and the conversation pane. No new page is
-         added here — the app still only has its room list and its chat view.
-
-      The renderer's ids are unchanged and it finds them wherever they sit in the
-      tree, so the shell is pure layout around them.
+      One structural difference from the desktop window: the title bar spans the
+      page, and everything below it is a row of two panes — the room sidebar the
+      web client adds (a desktop window has no accounts, so it has no room list)
+      and the chat itself. The renderer's own ids are unchanged and it finds them
+      by id wherever they sit in the tree, so the chat pane is pure layout.
     -->
     <div id="plain-bg" hidden><img id="plain-bg-img" alt="" /></div>
 
     <div id="app">
-      <!-- Renderer compatibility chrome: the renderer wires these window controls
-           at boot, and a page has no window to control. The WeChat layout hides
-           this strip, but the elements must stay (removing them made boot throw
-           on a null addEventListener). -->
-      <header class="titlebar" aria-hidden="true">
-        <div class="brand"><img src="./assets/icon.png" alt="" /><span>TCP Chat</span></div>
+      <header class="titlebar">
+        <!-- Phone-only entry to the room drawer. On a wide window the room
+             list is always visible, and web.css hides this button. -->
+        <button
+          class="btn titlebar-menu"
+          id="btn-rooms"
+          type="button"
+          title="房间列表"
+          aria-label="打开房间列表"
+          aria-controls="room-sidebar"
+          aria-expanded="false"
+        >
+          ☰
+        </button>
+
+        <div class="brand">
+          <img src="./assets/icon.png" alt="" />
+          <span>TCP Chat</span>
+        </div>
+
+        <span class="titlebar-room" id="titlebar-room" hidden></span>
+
+        <!-- Only rendered for a room's owner or a global admin: the entry to
+             member management, renaming and dissolving the open room. -->
+        <button
+          class="btn btn-ghost room-manage"
+          id="btn-room-manage"
+          type="button"
+          title="群管理"
+          hidden
+        >
+          群管理
+        </button>
+
+        <div class="searchbar hidden" id="searchbar">
+          <span aria-hidden="true">🔍</span>
+          <input
+            type="search"
+            id="search-input"
+            placeholder="搜索消息…"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <span class="count" id="search-count"></span>
+          <button class="nav" id="search-prev" type="button" title="上一个 (Shift+Enter)">▲</button>
+          <button class="nav" id="search-next" type="button" title="下一个 (Enter)">▼</button>
+          <button class="nav" id="search-close" type="button" title="关闭 (Esc)">✕</button>
+        </div>
+
         <div class="spacer"></div>
+
+        <div class="status" id="conn-status" title="连接状态">
+          <span class="dot" id="conn-dot"></span>
+          <span id="conn-text">正在连接…</span>
+        </div>
+
         <div class="titlebar-actions">
-          <button class="btn" id="btn-shot" type="button" title="截图">📷</button>
+          <button class="btn" id="btn-search" type="button" title="搜索 (Ctrl+F)">🔍</button>
+          <button class="btn" id="btn-shot" type="button" title="截图整个窗口并复制到剪贴板">📷</button>
+          <button class="btn" id="btn-settings" type="button" title="设置">⚙</button>
           <button class="btn" id="btn-min" type="button" title="最小化">─</button>
           <button class="btn" id="btn-max" type="button" title="最大化">▢</button>
           <button class="btn close" id="btn-close" type="button" title="关闭">✕</button>
@@ -82,65 +133,37 @@
       </header>
 
       <div class="app-body">
-        <!-- ── Icon rail (desktop): the same app, WeChat's narrow left strip ── -->
-        <aside class="wx-rail" id="wx-rail" aria-label="功能栏">
-          <button class="wx-rail-avatar" id="wx-rail-avatar" type="button" title="我的头像 / 设置" aria-label="我的头像 / 设置">
-            <span class="wx-avatar wx-avatar-xl" data-avatar-self="1"></span>
-          </button>
-          <nav class="wx-rail-nav" aria-label="主导航">
-            <button class="wx-rail-btn" id="wx-nav-chats" type="button" title="聊天">
-              <span class="wx-ico" data-icon="chat"></span>
-              <span class="wx-rail-tip">聊天</span>
+        <!-- Phone-only scrim behind the room drawer. It is a plain element so
+             the sidebar itself can keep its desktop position and styling. -->
+        <div class="room-sidebar-backdrop" id="room-sidebar-backdrop" aria-hidden="true"></div>
+
+        <aside class="room-sidebar" id="room-sidebar" aria-label="房间">
+          <div class="room-sidebar-head">
+            <span class="room-sidebar-title">房间</span>
+            <button
+              class="room-add"
+              id="room-add"
+              type="button"
+              title="新建或加入房间"
+              aria-label="新建或加入房间"
+            >
+              ＋
             </button>
-          </nav>
-          <div class="wx-rail-bottom">
-            <div class="status wx-rail-status" id="conn-status" title="连接状态">
-              <span class="dot" id="conn-dot"></span>
-              <span id="conn-text" class="wx-sr-only">正在连接…</span>
-            </div>
+            <button
+              class="room-sidebar-close"
+              id="room-sidebar-close"
+              type="button"
+              title="关闭房间列表"
+              aria-label="关闭房间列表"
+            >
+              ✕
+            </button>
           </div>
-          <!-- Read by the e2e suites and the shell; visually redundant with the
-               avatar's tooltip, so it stays hidden but populated. -->
-          <span class="wx-sr-only" id="room-account"></span>
-        </aside>
-
-        <!-- ── The room list, dressed as WeChat's chat list ───────────── -->
-        <aside class="room-sidebar wx-list" id="room-sidebar" aria-label="房间列表">
-          <header class="wx-pagehead">
-            <h1 class="wx-page-title">微信</h1>
-            <div class="wx-searchbox" id="wx-chat-searchbox">
-              <span class="wx-ico" data-icon="search"></span>
-              <input
-                id="wx-chat-search-input"
-                type="search"
-                placeholder="搜索"
-                autocomplete="off"
-                spellcheck="false"
-                aria-label="搜索聊天"
-              />
-            </div>
-            <div class="wx-pagehead-actions">
-              <button class="wx-iconbtn" id="wx-chat-search-btn" type="button" title="搜索">
-                <span class="wx-ico" data-icon="search"></span>
-              </button>
-              <button
-                class="room-add wx-iconbtn"
-                id="room-add"
-                type="button"
-                title="新建或加入房间"
-                aria-label="新建或加入房间"
-              >
-                <span class="wx-ico" data-icon="plus"></span>
-              </button>
-            </div>
-          </header>
-          <div class="wx-listscroll" id="wx-chat-scroll">
-            <!-- 小T is inserted here before #room-list by web/shim.js. -->
-            <div class="room-list" id="room-list" role="list"></div>
-          </div>
-
-          <!-- Who is connected right now, pushed by the room socket. The same
-               panel the web shell always had, below the chat list. -->
+          <!-- Filled by web/rooms.js from GET /api/rooms; the shell is static so
+               the two panes exist before any request finishes. -->
+          <div class="room-list" id="room-list"></div>
+          <!-- Who is connected right now, pushed by the room socket. Hidden
+               until the socket's hello names at least one member. -->
           <div class="presence-panel" id="presence-panel" hidden>
             <div class="presence-head">
               <span class="presence-title">在线 <span class="presence-count" id="presence-count">0</span></span>
@@ -155,7 +178,6 @@
             </div>
             <div class="presence-list" id="presence-list"></div>
           </div>
-
           <div class="room-sidebar-foot">
             <span class="room-account-label">当前账号</span>
             <span class="room-account-name" id="room-account"></span>
@@ -163,48 +185,65 @@
           </div>
         </aside>
 
-        <!-- ── The conversation, dressed as WeChat's chat pane ────────── -->
-        <div class="chat-pane wx-chat" id="chat-pane">
-          <header class="wx-chathead" id="wx-chathead">
-            <button class="wx-iconbtn wx-back" id="wx-chat-back" type="button" title="返回" aria-label="返回">
-              <span class="wx-ico" data-icon="back"></span>
-            </button>
-            <div class="wx-chathead-main">
-              <span class="wx-chathead-title" id="titlebar-room" hidden></span>
-            </div>
-            <div class="wx-chathead-actions">
-              <button class="wx-iconbtn" id="btn-search" type="button" title="搜索 (Ctrl+F)">
-                <span class="wx-ico" data-icon="search"></span>
-              </button>
-              <button class="wx-iconbtn room-manage" id="btn-room-manage" type="button" title="群管理" hidden>
-                <span class="wx-ico" data-icon="group"></span>
-              </button>
-              <button class="wx-iconbtn" id="btn-settings" type="button" title="设置">
-                <span class="wx-ico" data-icon="settings"></span>
-              </button>
-            </div>
-          </header>
-
-          <!-- Message search: the renderer wires these ids; the layout only puts
-               them as a bar under the conversation header. -->
-          <div class="searchbar hidden" id="searchbar">
-            <span aria-hidden="true">🔍</span>
-            <input
-              type="search"
-              id="search-input"
-              placeholder="搜索消息…"
-              autocomplete="off"
-              spellcheck="false"
-            />
-            <span class="count" id="search-count"></span>
-            <button class="nav" id="search-prev" type="button" title="上一个 (Shift+Enter)">▲</button>
-            <button class="nav" id="search-next" type="button" title="下一个 (Enter)">▼</button>
-            <button class="nav" id="search-close" type="button" title="关闭 (Esc)">✕</button>
+        <div class="chat-pane">
+          <!-- Shown when the account has no room open: the chat below has
+               nothing to draw and the composer is disabled until one is. -->
+          <div class="web-no-room hidden" id="web-no-room">
+            <div class="web-no-room-big" aria-hidden="true">💬</div>
+            <div class="web-no-room-text">还没有房间</div>
+            <div class="web-no-room-sub">新建一个房间，或输入房间密码加入已有的房间。</div>
+            <button class="btn btn-primary" id="web-no-room-add" type="button">新建 / 加入房间</button>
           </div>
 
-          <!-- The new-member history cutoff: shown when the server hides the
-               messages that predate this account joining the room. -->
-          <div class="wx-history-hint hidden" id="wx-history-hint"></div>
+          <!-- The call's video tiles. Hidden while nobody has a camera on;
+               when a participant turns theirs on the stage takes the top of the
+               chat pane and the message list shrinks under it. Its own bar can
+               expand the stage to the whole page, collapse it into the floating
+               mini window, and (in full screen) mute, switch camera or hang up
+               without going back to the call bar. -->
+          <section
+            class="web-video-stage hidden"
+            id="web-video-stage"
+            aria-label="视频通话"
+            tabindex="-1"
+          >
+            <div class="web-video-bar" id="web-video-bar">
+              <div class="web-video-bar-copy">
+                <span class="web-video-title" id="web-video-title">视频通话</span>
+                <span class="web-video-note" id="web-video-note"></span>
+              </div>
+              <div class="web-video-bar-actions">
+                <button
+                  class="btn btn-ghost web-video-full-only"
+                  id="web-video-mute"
+                  type="button"
+                >
+                  静音
+                </button>
+                <button
+                  class="btn btn-ghost web-video-full-only"
+                  id="web-video-camera"
+                  type="button"
+                >
+                  关摄像头
+                </button>
+                <button class="btn" id="web-video-minimize" type="button" title="最小化视频通话">
+                  最小化
+                </button>
+                <button class="btn" id="web-video-fullscreen" type="button" title="全屏视频通话">
+                  全屏
+                </button>
+                <button
+                  class="btn btn-danger web-video-full-only"
+                  id="web-video-leave"
+                  type="button"
+                >
+                  挂断
+                </button>
+              </div>
+            </div>
+            <div class="web-video-grid" id="web-video-grid"></div>
+          </section>
 
           <main class="msg-list" id="msg-list" tabindex="-1">
             <div class="empty-state" id="empty-state">
@@ -213,25 +252,9 @@
             </div>
           </main>
 
-          <!-- The call's video tiles: hidden while nobody has a camera on. -->
-          <section class="web-video-stage hidden" id="web-video-stage" aria-label="视频通话" tabindex="-1">
-            <div class="web-video-bar" id="web-video-bar">
-              <div class="web-video-bar-copy">
-                <span class="web-video-title" id="web-video-title">视频通话</span>
-                <span class="web-video-note" id="web-video-note"></span>
-              </div>
-              <div class="web-video-bar-actions">
-                <button class="btn btn-ghost web-video-full-only" id="web-video-mute" type="button">静音</button>
-                <button class="btn btn-ghost web-video-full-only" id="web-video-camera" type="button">关摄像头</button>
-                <button class="btn" id="web-video-minimize" type="button" title="最小化视频通话">最小化</button>
-                <button class="btn" id="web-video-fullscreen" type="button" title="全屏视频通话">全屏</button>
-                <button class="btn btn-danger web-video-full-only" id="web-video-leave" type="button">挂断</button>
-              </div>
-            </div>
-            <div class="web-video-grid" id="web-video-grid"></div>
-          </section>
-
-          <!-- The room's voice-call bar. -->
+          <!-- The room's voice-call bar. Hidden when nobody is calling; shows a
+               join invitation, or the participants and mute/hang-up controls
+               while this page is in the call. Filled by web/call.js. -->
           <div class="web-call hidden" id="web-call">
             <div class="web-call-main">
               <span class="web-call-icon" aria-hidden="true">📞</span>
@@ -251,8 +274,6 @@
             <div class="web-call-audio" id="web-call-audio" hidden></div>
           </div>
 
-          <!-- The WeChat-style composer: text row over a tool row, send on the
-               right, and the ＋ panel above it on phones. -->
           <footer class="composer" id="composer">
             <div class="composer-reply hidden" id="composer-reply">
               <div class="txt" id="reply-text"></div>
@@ -262,17 +283,27 @@
               <div class="md" id="composer-preview-md"></div>
             </div>
             <div class="composer-mention hidden" id="composer-mention"></div>
-            <!-- Windows-style emoji panel, filled by web/emoji.js. -->
-            <div class="emoji-panel hidden" id="emoji-panel" role="dialog" aria-label="表情符号"></div>
+            <!-- The Windows-style emoji panel, filled by web/emoji.js. It is
+                 absolutely positioned above the composer. -->
+            <div
+              class="emoji-panel hidden"
+              id="emoji-panel"
+              role="dialog"
+              aria-label="表情符号"
+            ></div>
             <div class="composer-row">
               <div class="composer-tools">
-                <button class="btn btn-ghost wx-tool" id="btn-emoji" type="button" title="表情符号" aria-label="表情符号">😊</button>
-                <button class="btn btn-ghost wx-tool" id="btn-attach" type="button" title="发送文件" aria-label="发送文件">📎</button>
-                <button class="btn btn-ghost wx-tool" id="btn-voice" type="button" title="语音消息" aria-label="语音消息">🎤</button>
-                <button class="btn btn-ghost wx-tool" id="btn-call" type="button" title="发起或加入语音/视频通话" aria-label="通话">📞</button>
-                <button class="btn btn-ghost wx-tool wx-plus-btn" id="btn-plus" type="button" title="更多" aria-label="更多">
-                  <span class="wx-ico" data-icon="plus-circle"></span>
+                <button
+                  class="btn btn-ghost"
+                  id="btn-emoji"
+                  type="button"
+                  title="表情符号"
+                >
+                  😊
                 </button>
+                <button class="btn btn-ghost" id="btn-attach" type="button" title="发送文件">📎</button>
+                <button class="btn btn-ghost" id="btn-voice" type="button" title="语音消息">🎤</button>
+                <button class="btn btn-ghost" id="btn-call" type="button" title="发起或加入语音/视频通话">📞</button>
               </div>
               <textarea
                 class="composer-input"
@@ -283,42 +314,10 @@
               ></textarea>
               <button class="btn btn-primary" id="btn-send" type="button" title="发送 (Enter)">发送</button>
             </div>
-            <!-- The phone ＋ panel: the composer's existing actions, WeChat's
-                 nine-grid shape. Only entries that map to an existing action
-                 are offered. -->
-            <div class="wx-plus-panel hidden" id="wx-plus-panel" role="dialog" aria-label="更多功能">
-              <button class="wx-plus-item" type="button" data-plus="album">
-                <span class="wx-plus-icon"><span class="wx-ico" data-icon="image"></span></span>
-                <span>相册</span>
-              </button>
-              <button class="wx-plus-item" type="button" data-plus="camera">
-                <span class="wx-plus-icon"><span class="wx-ico" data-icon="camera"></span></span>
-                <span>拍摄</span>
-              </button>
-              <button class="wx-plus-item" type="button" data-plus="file">
-                <span class="wx-plus-icon"><span class="wx-ico" data-icon="file"></span></span>
-                <span>文件</span>
-              </button>
-              <button class="wx-plus-item" type="button" data-plus="music">
-                <span class="wx-plus-icon"><span class="wx-ico" data-icon="music"></span></span>
-                <span>音乐</span>
-              </button>
-            </div>
           </footer>
-
-          <!-- No room open: a WeChat-style watermark with the one action that
-               matters (the e2e suites look for this overlay and its button). -->
-          <div class="web-no-room hidden" id="web-no-room">
-            <div class="wx-watermark" aria-hidden="true"><span class="wx-ico" data-icon="wechat"></span></div>
-            <div class="web-no-room-text">还没有房间</div>
-            <div class="web-no-room-sub">新建一个房间，或输入房间密码加入已有的房间。</div>
-            <button class="btn btn-primary" id="web-no-room-add" type="button">新建 / 加入房间</button>
-          </div>
         </div>
       </div>
 
-      <!-- Renderer-owned status bar: hidden on the web, but main.js writes into
-           every one of these ids (and the zoom label is asserted by phase6). -->
       <footer class="statusbar">
         <span id="status-text" class="grow"></span>
         <span class="sep">|</span>
@@ -334,7 +333,7 @@
       </footer>
     </div>
 
-    <!-- Frameless resize affordances; hidden in a page. -->
+    <!-- Frameless resize affordances; hidden in a page by web.css. -->
     <div class="rz rz-n" data-dir="n"></div>
     <div class="rz rz-s" data-dir="s"></div>
     <div class="rz rz-w" data-dir="w"></div>

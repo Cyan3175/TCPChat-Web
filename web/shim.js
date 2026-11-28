@@ -45,7 +45,6 @@ import {
   setActiveRoom,
   setManageVisible,
   showNoRoom as setNoRoomOverlay,
-  updateRoomRowPreview,
 } from './rooms.js'
 import { createBotCore } from './bot-core.js'
 
@@ -345,105 +344,6 @@ let hasMore = false
 let historySeq = 0
 let stats = {}
 
-/*
- * New-member history cutoff, as the server reported it.
- *
- * The Worker hides messages that predate this account joining the room; the
- * count is what the shell's hint line explains ("已隐藏入群前的 N 条消息").
- * Both reset with the room, and neither is ever decided here.
- */
-let historyGated = false
-let historyHidden = 0
-
-/*
- * Chat-list previews: roomId → { text, time } for the newest message.
- *
- * WeChat's list shows the last message under the title; the room list response
- * has no message data, so the client keeps the newest one it has seen per room
- * (from history, live frames and its own sends). Persisted per account so a
- * reload still shows something useful before any room is opened.
- */
-let lastPreviewByRoom = new Map()
-let previewsLoadedFor = ''
-const PREVIEW_KEY = 'tcpchat.web.previews.'
-
-/** The newest message of the open room, as a preview {text, time}. */
-function previewOfMessage(message) {
-  if (!message) return null
-  let text = ''
-  const attach = message.attach
-  if (attach) {
-    const kind = Number(attach.kind) || 1
-    const name = typeof attach.name === 'string' ? attach.name : ''
-    if (kind === 2) text = '[图片]'
-    else if (kind === 3) text = '[视频]'
-    else if (kind === 4 || kind === 5) text = '[语音]'
-    else text = '[文件] ' + name
-  } else {
-    text = typeof message.text === 'string' ? message.text.replace(/\s+/g, ' ').trim() : ''
-  }
-  if (text.length > 80) text = text.slice(0, 80) + '…'
-  return { text, time: typeof message.time === 'string' ? message.time : new Date().toISOString() }
-}
-
-function loadPreviews() {
-  if (!account) return
-  if (previewsLoadedFor === account.name) return
-  previewsLoadedFor = account.name
-  lastPreviewByRoom = new Map()
-  try {
-    const parsed = JSON.parse(localStorage.getItem(PREVIEW_KEY + account.name) || '[]')
-    if (Array.isArray(parsed)) {
-      for (const [room, preview] of parsed) {
-        if (typeof room === 'string' && preview && typeof preview.text === 'string') {
-          lastPreviewByRoom.set(room, { text: preview.text, time: String(preview.time || '') })
-        }
-      }
-    }
-  } catch {
-    /* corrupt cache: start empty */
-  }
-}
-
-let previewSaveTimer = null
-
-function savePreviewsSoon() {
-  if (!account) return
-  if (previewSaveTimer) return
-  previewSaveTimer = setTimeout(() => {
-    previewSaveTimer = null
-    if (!account) return
-    try {
-      localStorage.setItem(PREVIEW_KEY + account.name, JSON.stringify(Array.from(lastPreviewByRoom.entries()).slice(-100)))
-    } catch {
-      /* storage full: previews are a nicety */
-    }
-  }, 400)
-}
-
-function rememberPreview(message) {
-  if (!activeRoom || !message) return
-  const preview = previewOfMessage(message)
-  if (!preview) return
-  lastPreviewByRoom.set(activeRoom, preview)
-  savePreviewsSoon()
-}
-
-/** Recompute the open room's preview from the store (after a delete). */
-function refreshActivePreview() {
-  if (!activeRoom) return
-  const newest = ordered.length > 0 ? ordered[ordered.length - 1] : null
-  if (newest) lastPreviewByRoom.set(activeRoom, previewOfMessage(newest))
-  else lastPreviewByRoom.delete(activeRoom)
-  savePreviewsSoon()
-}
-
-/** Repaint just the open room's list row, instead of redrawing the whole list. */
-function updateActivePreviewRow() {
-  if (!activeRoom) return
-  updateRoomRowPreview(activeRoom, lastPreviewByRoom.get(activeRoom) || null)
-}
-
 /**
  * The open room's live state, as the socket last reported it.
  *
@@ -553,11 +453,9 @@ function ingest(wire, remoteName, options) {
   const silent = Boolean(options && options.silent)
   const message = storeMessage(wire, remoteName)
   sortAndStore()
-  rememberPreview(message)
   if (!silent) {
     emit('message-added', message)
     notifyIncoming(message)
-    updateActivePreviewRow()
   }
   return message
 }
@@ -1028,10 +926,6 @@ async function handleFrame(frame) {
        already in the voice call. */
     setPresence(frame.presence)
     setCallMembers(frame.call)
-    /* A socket that arrives before any history page still learns about the
-       new-member cutoff from the hello. */
-    setHistoryGating(frame)
-    if (added.length > 0) updateActivePreviewRow()
     if (hadCursor && frame.hasMore === true) {
       /* The page was away long enough that more than one seed page arrived;
          re-read the history so the middle of the gap is not lost. */
@@ -1067,13 +961,7 @@ async function handleFrame(frame) {
     byRemoteName.clear()
     ordered = []
     historySeq = 0
-    setHistoryGating(null)
-    if (activeRoom) {
-      lastPreviewByRoom.delete(activeRoom)
-      savePreviewsSoon()
-    }
     emit('messages-reset', [])
-    updateActivePreviewRow()
     return
   }
   if (frame.type === 'error') {
@@ -1086,9 +974,7 @@ function removeLocal(remoteName) {
   const existed = byRemoteName.delete(remoteName)
   if (!existed) return
   sortAndStore()
-  refreshActivePreview()
   emit('message-removed', remoteName)
-  updateActivePreviewRow()
 }
 
 /**
@@ -1122,12 +1008,6 @@ function applyHistoryPage(payload) {
   sortAndStore()
   hasMore = Boolean(payload.hasMore)
   lastSync = payload.serverTime || new Date().toISOString()
-  setHistoryGating(payload)
-  if (ordered.length > 0) {
-    lastPreviewByRoom.set(activeRoom, previewOfMessage(ordered[ordered.length - 1]))
-    savePreviewsSoon()
-    updateActivePreviewRow()
-  }
   /* One event for the whole page: the renderer swaps its list in a single
      render. Replaying message-added per row would re-run Markdown, KaTeX and
      highlighting for every message of a 500-row page, which is exactly what a
@@ -1138,23 +1018,6 @@ function applyHistoryPage(payload) {
   emit('status', statusText)
 }
 
-/**
- * Remember the server's new-member cutoff and tell the shell.
- *
- * The page payload, the open response and the socket hello all may carry the
- * flag; whichever answers first wins, and any answer without it (an older
- * Worker) clears it.
- */
-function setHistoryGating(payload) {
-  const gated = Boolean(payload && (payload.historyGated === true || payload.messagesHistoryGated === true))
-  const hiddenRaw = Number(payload && (payload.hiddenCount ?? payload.messagesHidden))
-  const hidden = Number.isFinite(hiddenRaw) && hiddenRaw > 0 ? hiddenRaw : 0
-  if (gated === historyGated && hidden === historyHidden) return
-  historyGated = gated
-  historyHidden = hidden
-  emit('history-gated', { gated, hidden })
-}
-
 /** The page an open response carried, or null when the client must fetch it. */
 function pageInOpenResponse(opened) {
   if (!opened || !Array.isArray(opened.messages)) return null
@@ -1162,8 +1025,6 @@ function pageInOpenResponse(opened) {
     messages: opened.messages,
     hasMore: opened.messagesHasMore === true,
     serverTime: typeof opened.serverTime === 'string' ? opened.serverTime : null,
-    historyGated: opened.messagesHistoryGated === true,
-    hiddenCount: Number(opened.messagesHidden) || 0,
   }
 }
 
@@ -1216,8 +1077,6 @@ async function postMessage(text, quote, attach) {
   local.attach = attach || null
   byRemoteName.set(remoteName, local)
   sortAndStore()
-  rememberPreview(local)
-  updateActivePreviewRow()
   return { ok: true, message: local }
 }
 
@@ -1812,7 +1671,6 @@ function roomTitle(roomId) {
 /** Put the account name in the sidebar and bind the add/manage/sign-out buttons. */
 function mountRoomUI() {
   if (!account) return
-  loadPreviews()
   mountRoomsUI({
     onAdd: () => void handleAddRoom(),
     onSelect: (room) => void handleSelectRoom(room.room),
@@ -1822,14 +1680,14 @@ function mountRoomUI() {
   })
   setAccountName(account.name)
   mountBotFriendUI()
-  /* The avatar cache and the contacts page listen for this to load the
-     account's profile and its co-member directory. */
+  /* Avatar support listens for this to load the account's own picture and the
+     co-member avatar directory. */
   emit('account-ready', { name: account.name, admin: Boolean(account.admin) })
 }
 
 /** Draw the room list and the open room's name in the title bar. */
 function renderRooms() {
-  renderRoomList(rooms, activeRoom, { previews: lastPreviewByRoom })
+  renderRoomList(rooms, activeRoom)
   setActiveRoom(activeRoom)
   setManageVisible(Boolean(activeRoom && roomCanManage))
   const node = document.getElementById('titlebar-room')
@@ -1863,7 +1721,7 @@ function setComposerEnabled(enabled) {
     input.disabled = !enabled
     input.placeholder = enabled ? '输入消息，Enter 发送，Shift+Enter 换行 · Ctrl+V或右键粘贴文件 · 群主/管理员可以@成员或@所有人' : '先新建或加入一个房间'
   }
-  for (const id of ['btn-send', 'btn-attach', 'btn-voice', 'btn-call', 'btn-emoji', 'btn-plus']) {
+  for (const id of ['btn-send', 'btn-attach', 'btn-voice', 'btn-call', 'btn-emoji']) {
     const node = document.getElementById(id)
     if (node) node.disabled = !enabled
   }
@@ -1887,9 +1745,8 @@ function applyBotComposerButtons() {
     'btn-voice': '语音消息',
     'btn-call': '发起或加入语音/视频通话',
     'btn-emoji': '表情符号',
-    'btn-plus': '更多',
   }
-  for (const id of ['btn-attach', 'btn-voice', 'btn-call', 'btn-emoji', 'btn-plus']) {
+  for (const id of ['btn-attach', 'btn-voice', 'btn-call', 'btn-emoji']) {
     const button = document.getElementById(id)
     if (!button) continue
     button.hidden = botMode
@@ -2043,7 +1900,6 @@ function mountBotFriendUI() {
     const avatar = document.createElement('span')
     avatar.className = 'friend-avatar'
     avatar.setAttribute('aria-hidden', 'true')
-    avatar.dataset.avatarName = BOT_TITLE
     avatar.textContent = 'T'
 
     const main = document.createElement('div')
@@ -2065,10 +1921,7 @@ function mountBotFriendUI() {
     })
 
     wrap.append(item)
-    /* The list may sit inside a scroll page rather than directly under the
-       sidebar; insert before the list in whichever parent holds it. */
-    const container = roomList.parentElement || sidebar
-    container.insertBefore(wrap, roomList)
+    sidebar.insertBefore(wrap, roomList)
   }
 
   const manage = document.getElementById('btn-room-manage')
@@ -2287,7 +2140,6 @@ function clearActiveRoom() {
   setCallMembers([])
   emit('messages-reset', [])
   emit('messages-loaded', [])
-  setHistoryGating(null)
   emit('room-changed', null)
   emitPermissions()
   setManageVisible(false)
@@ -2331,7 +2183,6 @@ async function adoptRoom(opened, options) {
      and call are not this room's. The new hello refills both. */
   setPresence([])
   setCallMembers([])
-  setHistoryGating(null)
   emit('room-changed', { room: activeRoom, title: activeRoomTitle })
   emitPermissions()
   /* A different room may have a different attachment picture (the ledger is
@@ -2628,7 +2479,6 @@ async function handleRoomGone(message) {
     historySeq = 0
     emit('messages-reset', [])
     emit('messages-loaded', [])
-    setHistoryGating(null)
     emit('room-changed', null)
     emitPermissions()
     setManageVisible(false)
@@ -3360,7 +3210,6 @@ const EVENTS = [
   'glass-luma',
   'window-state',
   'account-ready',
-  'history-gated',
 ]
 
 const NO_GLASS = {
@@ -3436,10 +3285,10 @@ const api = {
   /**
    * The signed-in account and its profile.
    *
-   * `profile`/`setAvatar` are the account-token routes the WeChat shell uses for
-   * the avatar; `contacts` is the co-member directory that feeds the 通讯录 page
-   * and the message/list avatars. All three go through accountJson, so a room
-   * token can never reach them.
+   * `profile`/`setAvatar` are the account-token routes the avatar feature uses;
+   * `contacts` is the co-member directory (names + pictures + shared rooms) that
+   * lets the page paint other people's avatars. All three go through accountJson,
+   * so a room token can never reach them.
    */
   account: {
     current: () => (account ? { name: account.name, admin: Boolean(account.admin) } : null),
@@ -3457,26 +3306,6 @@ const api = {
     },
   },
 
-  /**
-   * The room list as a small API, so the shell can switch / open / leave rooms
-   * through the same handlers the sidebar rows use instead of synthesising
-   * clicks on a row that may not be rendered.
-   */
-  rooms: {
-    list: () => rooms.map((room) => Object.assign({}, room)),
-    active: () => (botMode ? BOT_ROOM_ID : activeRoom),
-    title: (roomId) =>
-      roomId === activeRoom ? roomTitle(activeRoom) || activeRoomTitle : roomTitle(String(roomId || '')),
-    canManage: () => Boolean(activeRoom && roomCanManage),
-    isBot: () => botMode,
-    select: (roomId) => handleSelectRoom(typeof roomId === 'string' ? roomId : ''),
-    add: () => handleAddRoom(),
-    remove: (room) => handleRemoveRoom(room),
-    manage: () => handleManageRoom(),
-    openBot: () => enterBotMode(),
-    signOut: () => signOut(),
-  },
-
   chat: {
     state: async () => {
       if (!booted) booted = bootstrap()
@@ -3489,12 +3318,6 @@ const api = {
     },
     /** What the open room lets this account do; see permissionsSnapshot(). */
     permissions: async () => permissionsSnapshot(),
-    /**
-     * The new-member history cutoff the server applied to the open room.
-     * { gated, hidden } — gated means messages before the join are not served;
-     * hidden is how many rows that is (0 when unknown).
-     */
-    historyInfo: async () => ({ gated: historyGated, hidden: historyHidden }),
     /**
      * The names of the open room's members, for the @mention picker.
      *
@@ -3900,19 +3723,9 @@ async function promptNotificationPermission(force) {
 
 /** Schedule the prompt a beat after the UI that triggered it has settled. */
 function scheduleNotificationPrompt(force, delay) {
-  /* The permission prompt is a modal overlay; if the account already opened a
-     dialog (add room / 群管理 / settings) the prompt would appear on top of it
-     and swallow the dialog's own buttons. Wait for the overlays to close first,
-     then ask. */
-  const show = (attempt) => {
-    const overlayOpen = Boolean(document.querySelector('.web-gate.web-modal, .modal-mask'))
-    if (overlayOpen && attempt < 60) {
-      setTimeout(() => show(attempt + 1), 1000)
-      return
-    }
+  setTimeout(() => {
     void promptNotificationPermission(force)
-  }
-  setTimeout(() => show(0), typeof delay === 'number' ? delay : 800)
+  }, typeof delay === 'number' ? delay : 800)
 }
 
 /* ------------------------------------------------------------------ */

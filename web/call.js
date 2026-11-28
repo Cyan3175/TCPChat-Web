@@ -108,8 +108,6 @@ function renderPresence() {
   if (!panel || !list) return
   const members = state.presence
   if (count) count.textContent = String(members.length)
-  /* The online panel is the socket's live state; it hides when nobody is
-     connected (and when there is no room, because the list is empty then). */
   panel.hidden = members.length === 0
   list.replaceChildren()
   if (members.length === 0) return
@@ -121,8 +119,8 @@ function renderPresence() {
 
     const avatar = document.createElement('span')
     avatar.className = 'presence-avatar'
-    /* web/avatars.js paints every [data-avatar-name] node; the initial below is
-       the fallback for the first frame before the contacts cache answers. */
+    /* web/avatars.js paints every [data-avatar-name]; the initials below are the
+       first-frame fallback until the directory answers. */
     avatar.dataset.avatarName = member.name
     avatar.textContent = initialsOf(member.name)
     row.append(avatar)
@@ -611,7 +609,7 @@ function renderStage() {
   else stage.style.removeProperty('--web-video-mini-bottom')
 }
 
-/** Show one feed in a tile, or the person's initials when there is none. */
+/** Show one feed in a tile, or the person's picture/initials when there is none. */
 function applyTileFeed(tile, feed, personName) {
   if (tile.feed === feed) {
     if (feed && feed.paused) playMedia(feed)

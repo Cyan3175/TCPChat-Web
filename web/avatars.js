@@ -1,21 +1,19 @@
 /**
- * Avatars — WeChat-style profile pictures everywhere in the shell.
+ * Avatars — the one feature kept from the WeChat round, on the original UI.
  *
- * The account's avatar is one small data URL on the server (`/api/auth/profile`);
- * every other avatar comes from `GET /api/contacts`, the co-members of the rooms
- * this account is in (name → picture, plus the per-room member lists used for the
- * WeChat group-icon collages). This module owns that cache and paints it into the
- * DOM declaratively:
+ * The account's avatar is a small data URL on the server
+ * (`GET/POST /api/auth/profile`); other people's avatars come from
+ * `GET /api/contacts`, the co-members of this account's rooms. This module owns
+ * both caches and paints them into the existing DOM declaratively:
  *
- *   <span data-avatar-name="兰君丽">          one person's picture/initial
- *   <span data-avatar-room="<roomId>"          a group: up to four member tiles
- *          data-avatar-title="学习小组">        (or the title's initial)
- *   <span data-avatar-self>                    the signed-in account
+ *   <span data-avatar-name="兰君丽">   one person's picture (or coloured initial)
+ *   <span data-avatar-self>            the signed-in account
  *
- * A MutationObserver fills anything the renderer or the room list adds later, so
- * no other module needs to know how avatars are stored. A user without a picture
- * gets a deterministic coloured initial rather than the grey default of the real
- * client, which keeps a list of unseen accounts readable.
+ * Nothing else in the app changes: the avatar upload button lives inside the
+ * existing settings dialog (a new group in that dialog), and the pictures show
+ * up beside messages, in the online list, in the 群管理 member list and in the
+ * settings row. A MutationObserver fills elements the renderer or the room list
+ * creates later, so no other module needs to know how avatars are stored.
  */
 
 const PALETTE = [
@@ -23,51 +21,22 @@ const PALETTE = [
   '#2fb5c5', '#d977b8', '#8a9b6e', '#e6b422', '#6086a8',
 ]
 
-const BOT_NAME = '小T'
-
-/** A small SVG for 小T: the local bot friend, drawn once as a data URL. */
-const BOT_AVATAR = (() => {
-  const svg =
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">' +
-    '<rect width="40" height="40" rx="5" fill="#07c160"/>' +
-    '<path d="M20 8.4c-7.2 0-12.8 4.5-12.8 10.2 0 3 1.7 5.7 4.5 7.5-.3 1.5-1 2.8-2.1 3.8 2.5 0 4.7-.7 6.3-1.9 1.3.3 2.7.4 4.1.4 7.2 0 12.8-4.5 12.8-10.2S27.2 8.4 20 8.4z" fill="#fff"/>' +
-    '</svg>'
-  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)
-})()
-
 const state = {
   selfName: '',
   selfAvatar: '',
   /** lower-case name → data URL */
   avatars: new Map(),
-  /** the GET /api/contacts answer, normalised */
-  contacts: [],
-  /** roomId → [{ name, avatar }] (co-members only; self is added when painting) */
-  roomMembers: new Map(),
   loaded: false,
   loadedAt: 0,
   inflight: null,
   selfLoadPending: false,
 }
 
-const changeHandlers = new Set()
 let observer = null
+let installed = false
 
-function emitChange(reason) {
-  for (const handler of changeHandlers) {
-    try {
-      handler(reason)
-    } catch (err) {
-      console.error('[tcpchat] avatar change handler threw', err)
-    }
-  }
-}
-
-/** Subscribe to "the avatar data changed". */
-export function onAvatarsChange(handler) {
-  if (typeof handler !== 'function') return () => {}
-  changeHandlers.add(handler)
-  return () => changeHandlers.delete(handler)
+function tcpchat() {
+  return typeof window !== 'undefined' ? window.tcpchat : null
 }
 
 /* ------------------------------------------------------------------ */
@@ -85,7 +54,7 @@ export function avatarColor(name) {
   return PALETTE[hashOf(String(name || '').toLowerCase()) % PALETTE.length]
 }
 
-/** The character shown on a pictureless avatar: 小T → T, Bob → B, 兰君丽 → 兰. */
+/** The character shown on a pictureless avatar: Bob → B, 兰君丽 → 兰. */
 export function avatarInitial(name) {
   const text = String(name == null ? '' : name).trim()
   if (text === '') return '?'
@@ -97,27 +66,28 @@ export function avatarInitial(name) {
 export function avatarUrlFor(name) {
   const key = String(name == null ? '' : name).toLowerCase()
   if (!key) return ''
-  return state.avatars.get(key) || ''
+  const url = state.avatars.get(key)
+  if (url) return url
+  if (state.selfName && key === state.selfName.toLowerCase()) return state.selfAvatar
+  return ''
 }
 
 /* ------------------------------------------------------------------ */
 /* Painting                                                            */
 /* ------------------------------------------------------------------ */
 
-/** Paint one element as a single person's avatar. */
 function paintPerson(node, name) {
   const label = String(name || '')
-  node.classList.add('wx-avatar')
   node.dataset.avatarPainted = label
-  const url = label === BOT_NAME ? BOT_AVATAR : avatarUrlFor(label) || (label && label.toLowerCase() === state.selfName.toLowerCase() ? state.selfAvatar : '')
+  const url = avatarUrlFor(label)
   if (url) {
-    node.classList.add('has-photo')
+    node.classList.add('has-avatar')
     node.style.backgroundImage = 'url("' + url + '")'
     node.style.backgroundColor = ''
     if (node.childElementCount > 0) node.replaceChildren()
     node.textContent = ''
   } else {
-    node.classList.remove('has-photo')
+    node.classList.remove('has-avatar')
     node.style.backgroundImage = ''
     node.style.backgroundColor = avatarColor(label)
     if (node.childElementCount > 0) node.replaceChildren()
@@ -125,61 +95,10 @@ function paintPerson(node, name) {
   }
 }
 
-function memberTile(name) {
-  const tile = document.createElement('span')
-  tile.className = 'wx-avatar-cell'
-  const url = avatarUrlFor(name)
-  if (url) {
-    tile.style.backgroundImage = 'url("' + url + '")'
-  } else {
-    tile.style.backgroundColor = avatarColor(name)
-    tile.textContent = avatarInitial(name)
-  }
-  tile.title = name
-  return tile
-}
-
-/** Paint one element as a group avatar (WeChat's member-tile collage). */
-function paintRoom(node, roomId) {
-  const title = String(node.dataset.avatarTitle || '')
-  node.classList.add('wx-avatar', 'wx-avatar-room')
-  node.dataset.avatarPainted = 'room:' + roomId
-  const members = state.roomMembers.get(roomId) || []
-  /* The collage shows the account itself first (WeChat includes you), then the
-     other members; the contacts payload deliberately leaves self out. */
-  const people = []
-  if (state.selfName) people.push(state.selfName)
-  for (const member of members) {
-    if (!member || !member.name) continue
-    if (member.name.toLowerCase() === state.selfName.toLowerCase()) continue
-    people.push(member.name)
-  }
-  const tiles = people.slice(0, 4)
-  node.replaceChildren()
-  node.style.backgroundImage = ''
-  node.classList.remove('collage-1', 'collage-2', 'collage-3', 'collage-4')
-  if (tiles.length >= 2) {
-    node.classList.add('collage', 'collage-' + tiles.length)
-    node.style.backgroundColor = '#d8d8d8'
-    node.textContent = ''
-    for (const name of tiles) node.append(memberTile(name))
-    return
-  }
-  node.classList.remove('collage')
-  node.style.backgroundColor = avatarColor(title || '群聊')
-  node.textContent = avatarInitial(title || '群')
-}
-
 function fillElement(node) {
   if (!(node instanceof Element)) return
   if (node.hasAttribute('data-avatar-self')) {
-    node.classList.add('wx-avatar')
     paintPerson(node, state.selfName || node.dataset.avatarName || '')
-    return
-  }
-  const room = node.getAttribute('data-avatar-room')
-  if (room) {
-    paintRoom(node, room)
     return
   }
   if (node.hasAttribute('data-avatar-name')) paintPerson(node, node.dataset.avatarName)
@@ -187,16 +106,8 @@ function fillElement(node) {
 
 function fillTree(root) {
   if (!(root instanceof Element)) return
-  if (
-    root.hasAttribute('data-avatar-name') ||
-    root.hasAttribute('data-avatar-room') ||
-    root.hasAttribute('data-avatar-self')
-  ) {
-    fillElement(root)
-  }
-  for (const node of root.querySelectorAll('[data-avatar-name],[data-avatar-room],[data-avatar-self]')) {
-    fillElement(node)
-  }
+  if (root.hasAttribute('data-avatar-name') || root.hasAttribute('data-avatar-self')) fillElement(root)
+  for (const node of root.querySelectorAll('[data-avatar-name],[data-avatar-self]')) fillElement(node)
 }
 
 /** Repaint every avatar currently in the document. */
@@ -223,39 +134,12 @@ function watchDom() {
 function applyContacts(payload) {
   const list = Array.isArray(payload && payload.contacts) ? payload.contacts : []
   const avatars = new Map()
-  const contacts = []
   for (const row of list) {
     if (!row || typeof row.name !== 'string' || row.name === '') continue
     const avatar = typeof row.avatar === 'string' ? row.avatar : ''
-    const shared = Array.isArray(row.sharedRooms) ? row.sharedRooms.filter((id) => typeof id === 'string') : []
-    contacts.push({
-      name: row.name,
-      avatar,
-      admin: row.admin === true,
-      sharedRooms: shared,
-      lastJoined: typeof row.lastJoined === 'string' ? row.lastJoined : '',
-    })
     if (avatar) avatars.set(row.name.toLowerCase(), avatar)
   }
-  contacts.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-
-  const roomMembers = new Map()
-  const source = payload && payload.roomMembers && typeof payload.roomMembers === 'object' ? payload.roomMembers : {}
-  for (const [room, rows] of Object.entries(source)) {
-    if (typeof room !== 'string' || !Array.isArray(rows)) continue
-    const members = []
-    for (const row of rows) {
-      if (!row || typeof row.name !== 'string' || row.name === '') continue
-      const avatar = typeof row.avatar === 'string' ? row.avatar : ''
-      members.push({ name: row.name, avatar })
-      if (avatar) avatars.set(row.name.toLowerCase(), avatar)
-    }
-    roomMembers.set(room, members)
-  }
-
-  state.contacts = contacts
   state.avatars = avatars
-  state.roomMembers = roomMembers
   state.loaded = true
   state.loadedAt = Date.now()
 }
@@ -264,48 +148,46 @@ function applySelfProfile(payload) {
   if (!payload || typeof payload !== 'object') return
   const name = typeof payload.name === 'string' ? payload.name : state.selfName
   if (name) state.selfName = name
-  state.selfAvatar = typeof payload.avatar === 'string' && payload.avatar.startsWith('data:image/') ? payload.avatar : ''
-  if (state.selfAvatar) state.avatars.set(state.selfName.toLowerCase(), state.selfAvatar)
+  state.selfAvatar =
+    typeof payload.avatar === 'string' && payload.avatar.startsWith('data:image/') ? payload.avatar : ''
+  if (state.selfAvatar && state.selfName) state.avatars.set(state.selfName.toLowerCase(), state.selfAvatar)
 }
 
 /** Read the signed-in account's own profile (avatar included). */
 export async function refreshSelfProfile() {
   if (state.selfLoadPending) return
-  const tcpchat = typeof window !== 'undefined' ? window.tcpchat : null
-  if (!tcpchat || !tcpchat.account || !tcpchat.account.current()) return
+  const tcp = tcpchat()
+  if (!tcp || !tcp.account || !tcp.account.current()) return
   state.selfLoadPending = true
   try {
-    const payload = await tcpchat.account.profile()
+    const payload = await tcp.account.profile()
     applySelfProfile(payload)
     refreshAvatars()
-    emitChange('self')
   } catch {
-    /* No profile route (older Worker) or offline: initials stay. */
+    /* older Worker without the profile route, or offline: initials stay */
   } finally {
     state.selfLoadPending = false
   }
 }
 
-/** Read the co-member directory (avatars + room member lists). Throttled. */
+/** Read the co-member avatar directory. Throttled and failure-tolerant. */
 export async function refreshSocial(options) {
   const opts = options || {}
-  const tcpchat = typeof window !== 'undefined' ? window.tcpchat : null
-  if (!tcpchat || !tcpchat.account || !tcpchat.account.current()) return
+  const tcp = tcpchat()
+  if (!tcp || !tcp.account || !tcp.account.current()) return
   if (state.inflight) return state.inflight
   if (!opts.force && state.loaded && Date.now() - state.loadedAt < (opts.maxAgeMs || 45000)) return
-  if (!state.selfName) state.selfName = tcpchat.account.current().name || ''
+  if (!state.selfName) {
+    const current = tcp.account.current()
+    if (current) state.selfName = current.name
+  }
   state.inflight = (async () => {
     try {
-      const payload = await tcpchat.account.contacts()
+      const payload = await tcp.account.contacts()
       applyContacts(payload)
-      if (!state.selfName) {
-        const current = tcpchat.account.current()
-        if (current) state.selfName = current.name
-      }
       refreshAvatars()
-      emitChange('contacts')
     } catch {
-      /* Contacts are decoration; a failure leaves the initial avatars. */
+      /* avatars are decoration; a failure leaves the coloured initials */
     } finally {
       state.inflight = null
     }
@@ -315,9 +197,9 @@ export async function refreshSocial(options) {
 
 /** Save a new picture for the signed-in account. @param {string} dataUrl */
 export async function setSelfAvatar(dataUrl) {
-  const tcpchat = typeof window !== 'undefined' ? window.tcpchat : null
-  if (!tcpchat || !tcpchat.account) throw new Error('还没有登录')
-  const payload = await tcpchat.account.setAvatar(String(dataUrl || ''))
+  const tcp = tcpchat()
+  if (!tcp || !tcp.account) throw new Error('还没有登录')
+  const payload = await tcp.account.setAvatar(String(dataUrl || ''))
   const avatar = payload && typeof payload.avatar === 'string' ? payload.avatar : ''
   state.selfAvatar = avatar
   if (state.selfName) {
@@ -325,51 +207,167 @@ export async function setSelfAvatar(dataUrl) {
     else state.avatars.delete(state.selfName.toLowerCase())
   }
   refreshAvatars()
-  emitChange('self')
   return avatar
 }
 
 /* ------------------------------------------------------------------ */
-/* Queries                                                            */
+/* Avatar upload                                                       */
 /* ------------------------------------------------------------------ */
 
-export function selfName() {
-  return state.selfName
+function readImageFile(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file)
+    const image = new Image()
+    image.onload = () => {
+      URL.revokeObjectURL(url)
+      resolve(image)
+    }
+    image.onerror = () => {
+      URL.revokeObjectURL(url)
+      reject(new Error('这张图片无法读取'))
+    }
+    image.src = url
+  })
 }
 
-export function selfAvatar() {
-  return state.selfAvatar
+/** Centre-crop to a square and encode small enough for the profile cap. */
+async function avatarDataUrlFromFile(file) {
+  const image = await readImageFile(file)
+  const size = 128
+  const canvas = document.createElement('canvas')
+  canvas.width = size
+  canvas.height = size
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('浏览器无法处理这张图片')
+  const scale = Math.max(size / image.width, size / image.height || 1)
+  const width = Math.max(1, Math.round(image.width * scale))
+  const height = Math.max(1, Math.round(image.height * scale))
+  const dx = Math.round((size - width) / 2)
+  const dy = Math.round((size - height) / 2)
+  ctx.fillStyle = '#f2f2f2'
+  ctx.fillRect(0, 0, size, size)
+  ctx.drawImage(image, dx, dy, width, height)
+  let quality = 0.85
+  let dataUrl = canvas.toDataURL('image/jpeg', quality)
+  while (dataUrl.length > 39000 && quality > 0.4) {
+    quality -= 0.12
+    dataUrl = canvas.toDataURL('image/jpeg', quality)
+  }
+  if (dataUrl.length > 39000) throw new Error('头像图片太大，换一张小一点的吧')
+  return dataUrl
+}
+
+/** The renderer's own toasts live in overlays.js; the page must not import it
+    here, so this small notice duplicates the same DOM shape. */
+function notice(text, bad) {
+  const box = document.getElementById('toasts')
+  if (!box || !text) return
+  const node = document.createElement('div')
+  node.className = 'toast' + (bad ? ' bad' : '')
+  node.textContent = String(text)
+  box.append(node)
+  setTimeout(() => node.remove(), 3200)
+}
+
+async function pickAvatar() {
+  const tcp = tcpchat()
+  if (!tcp || !tcp.files) return
+  let files = []
+  try {
+    files = await tcp.files.pick(2)
+  } catch {
+    return
+  }
+  if (!Array.isArray(files) || files.length === 0) return
+  try {
+    const dataUrl = await avatarDataUrlFromFile(files[0])
+    await setSelfAvatar(dataUrl)
+    refreshAvatars()
+    notice('头像已更新')
+    const preview = document.querySelector('.avatar-setting-preview')
+    if (preview) refreshAvatars(preview.parentElement || document.body)
+  } catch (err) {
+    notice(err && err.message ? err.message : '头像更新失败', true)
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* The avatar row inside the existing settings dialog                  */
+/* ------------------------------------------------------------------ */
+
+function installSettingsAvatar() {
+  const seen = new WeakSet()
+  const dialogObserver = new MutationObserver(() => {
+    for (const body of document.querySelectorAll('.modal-mask .modal .modal-body')) {
+      if (seen.has(body)) continue
+      const modal = body.closest('.modal')
+      if (!modal || !modal.querySelector('#set-ui') || body.querySelector('#avatar-setting')) {
+        seen.add(body)
+        continue
+      }
+      seen.add(body)
+      const group = document.createElement('div')
+      group.className = 'settings-group'
+      group.id = 'avatar-setting'
+      group.innerHTML =
+        '<div class="settings-group-title">头像</div>' +
+        '<div class="avatar-setting">' +
+        '<span class="avatar-setting-preview" data-avatar-self="1"></span>' +
+        '<div class="avatar-setting-copy">' +
+        '<button class="btn" id="avatar-pick" type="button">更换头像</button>' +
+        '<div class="caption">选择一张图片，会裁成正方形小图保存在账号里，并显示在消息、在线列表和群成员列表里。</div>' +
+        '</div>' +
+        '</div>'
+      body.prepend(group)
+      group.querySelector('#avatar-pick')?.addEventListener('click', () => void pickAvatar())
+      refreshAvatars(group)
+    }
+  })
+  dialogObserver.observe(document.body, { childList: true, subtree: true })
 }
 
 /* ------------------------------------------------------------------ */
 /* Install                                                            */
 /* ------------------------------------------------------------------ */
 
-let installed = false
-
 export function installAvatars() {
   if (installed) return
   installed = true
   watchDom()
   refreshAvatars()
+  installSettingsAvatar()
 
-  const tcpchat = typeof window !== 'undefined' ? window.tcpchat : null
-  if (tcpchat && typeof tcpchat.on === 'function') {
-    tcpchat.on('account-ready', (info) => {
+  const tcp = tcpchat()
+  if (tcp && typeof tcp.on === 'function') {
+    tcp.on('account-ready', (info) => {
       if (info && typeof info.name === 'string' && info.name) state.selfName = info.name
       void refreshSelfProfile()
       void refreshSocial({ force: true })
     })
-    tcpchat.on('room-changed', () => {
-      /* A new room can bring members the directory has not seen yet. */
-      void refreshSocial({ maxAgeMs: 15000 })
+    /* A room switch can bring members the directory has not seen yet. */
+    tcp.on('room-changed', () => void refreshSocial({ maxAgeMs: 15000 }))
+    /* A message from somebody missing from the cache means the membership
+       changed since the last directory read (or this page just met them); read
+       the directory again so the picture replaces the coloured initial. */
+    tcp.on('message-added', (message) => {
+      const from = message && message.from
+      if (!from || state.inflight) return
+      if (avatarUrlFor(from)) return
+      if (state.loaded && Date.now() - state.loadedAt < 3000) return
+      void refreshSocial({ maxAgeMs: 3000 })
     })
   }
-  window.addEventListener('focus', () => {
-    void refreshSocial({ maxAgeMs: 45000 })
-  })
-  /* The shell asks for the bot glyph directly; export the constant through a
-     function so nothing else duplicates it. */
+  window.addEventListener('focus', () => void refreshSocial({ maxAgeMs: 45000 }))
+  window.__avatarShell = {
+    uploadAvatar: async (file) => {
+      const dataUrl = await avatarDataUrlFromFile(file)
+      await setSelfAvatar(dataUrl)
+      refreshAvatars()
+      return dataUrl
+    },
+    refresh: () => {
+      void refreshSelfProfile()
+      void refreshSocial({ force: true })
+    },
+  }
 }
-
-export { BOT_AVATAR, BOT_NAME }
