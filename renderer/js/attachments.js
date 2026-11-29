@@ -139,6 +139,12 @@ export function canAccelerateDownload(attach) {
  * writes each range into the chosen file; the bytes are the same attachment the
  * normal download would have saved. `canceled` means the user dismissed the
  * picker or pressed 取消 — no error toast for that.
+ *
+ * On completion the toast names the file and where it went. The web platform
+ * only exposes the folder name when the page asked for a folder (the directory
+ * picker does); with the save-file picker the full path is deliberately hidden,
+ * so the toast then says the file was saved to the location chosen in the
+ * dialog.
  */
 export async function downloadAcceleratedWithToast(remoteName) {
   const chat = window.tcpchat && window.tcpchat.chat
@@ -148,7 +154,12 @@ export async function downloadAcceleratedWithToast(remoteName) {
   }
   const result = await chat.downloadAccelerated(remoteName)
   if (result?.ok) {
-    showToast(`已保存「${result.path || '附件'}」（${result.chunks || '?'} 段并行下载）`)
+    const fileName = result.savedName || result.path || '附件'
+    if (result.savedTo) {
+      showToast(`「${fileName}」已保存到「${result.savedTo}」`, false, 6000)
+    } else {
+      showToast(`「${fileName}」已保存到你选择的位置`, false, 6000)
+    }
     return
   }
   if (result?.canceled) return

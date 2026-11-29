@@ -1729,6 +1729,32 @@ async function acceleratedFetchChunk(url, chunk, sink, state) {
 let acceleratedDownloadActive = false
 
 /**
+ * Pick a file name that does not clobber an existing file in the chosen folder:
+ * image.png, image (1).png, image (2).png…
+ *
+ * @param {FileSystemDirectoryHandle} directory
+ * @param {string} fileName
+ * @returns {Promise<FileSystemFileHandle>}
+ */
+async function uniqueFileHandle(directory, fileName) {
+  const dot = fileName.lastIndexOf('.')
+  const base = dot > 0 ? fileName.slice(0, dot) : fileName
+  const ext = dot > 0 ? fileName.slice(dot) : ''
+  for (let index = 0; index < 100; index += 1) {
+    const candidate = index === 0 ? fileName : base + ' (' + index + ')' + ext
+    try {
+      await directory.getFileHandle(candidate)
+    } catch (err) {
+      if (err && err.name === 'NotFoundError') {
+        return await directory.getFileHandle(candidate, { create: true })
+      }
+      throw err
+    }
+  }
+  return await directory.getFileHandle('download-' + Date.now() + ext, { create: true })
+}
+
+/**
  * Download one attachment as parallel byte ranges.
  *
  * @param {string} remoteName message remote name (or attachment key)
@@ -1736,8 +1762,9 @@ let acceleratedDownloadActive = false
  *   sink: it assembles the bytes in memory and returns their SHA-256 instead of
  *   opening the save picker (used by the e2e suite; the UI always writes to the
  *   file the user picked).
- * @returns {Promise<{ok: boolean, canceled?: boolean, path?: string, bytes?: number,
- *   sha256?: string, chunks?: number, maxParallel?: number, elapsedMs?: number, error?: string}>}
+ * @returns {Promise<{ok: boolean, canceled?: boolean, path?: string, savedName?: string,
+ *   savedFolder?: string, savedTo?: string, bytes?: number, sha256?: string,
+ *   chunks?: number, maxParallel?: number, elapsedMs?: number, error?: string}>}
  */
 async function acceleratedDownload(remoteName, options = {}) {
   if (acceleratedDownloadActive) return { ok: false, error: '已有加速下载正在进行，请等它结束或取消后再试' }
@@ -1761,19 +1788,44 @@ async function runAcceleratedDownload(remoteName, options = {}) {
   const url = attachmentDownloadUrl(key, name)
   const memorySink = options && options.sink === 'memory'
 
-  /* The picker must be opened inside the click gesture, before any await. */
+  /* The picker must be opened inside the click gesture, before any await.
+     A folder is asked for when the browser supports it, because the folder
+     handle's `.name` is the only part of the save location the web platform
+     exposes — that is what the completion notification can honestly show
+     ("已保存到「Downloads/文件名」"). Browsers that only have the save-file
+     picker still work; their notification names the file and says the folder
+     was the one chosen in the dialog (the full path is hidden from pages by
+     design). */
   let picker = null
+  let directory = null
+  let savedFile = null
+  let savedFolder = ''
+  let savedName = name
   if (!memorySink) {
-    if (typeof window.showSaveFilePicker !== 'function') {
-      return { ok: false, error: '这个浏览器不支持多段加速下载，请用普通下载' }
-    }
-    try {
-      picker = await window.showSaveFilePicker({ suggestedName: name })
-    } catch (err) {
-      if (err && (err.name === 'AbortError' || err.name === 'NotAllowedError')) {
-        return { ok: false, canceled: true }
+    if (typeof window.showDirectoryPicker === 'function') {
+      try {
+        directory = await window.showDirectoryPicker({ id: 'tcpchat-attachments', mode: 'readwrite' })
+      } catch (err) {
+        if (err && (err.name === 'AbortError' || err.name === 'NotAllowedError')) {
+          return { ok: false, canceled: true }
+        }
+        return { ok: false, error: err && err.message ? err.message : String(err) }
       }
-      return { ok: false, error: err && err.message ? err.message : String(err) }
+      savedFolder = directory.name || ''
+      savedFile = await uniqueFileHandle(directory, name)
+      savedName = savedFile.name
+    } else if (typeof window.showSaveFilePicker === 'function') {
+      try {
+        picker = await window.showSaveFilePicker({ suggestedName: name, id: 'tcpchat-attachments' })
+      } catch (err) {
+        if (err && (err.name === 'AbortError' || err.name === 'NotAllowedError')) {
+          return { ok: false, canceled: true }
+        }
+        return { ok: false, error: err && err.message ? err.message : String(err) }
+      }
+      savedName = picker.name || name
+    } else {
+      return { ok: false, error: '这个浏览器不支持多段加速下载，请用普通下载' }
     }
   }
 
@@ -1796,7 +1848,7 @@ async function runAcceleratedDownload(remoteName, options = {}) {
         abort: async () => {},
       }
     } else {
-      const writable = await picker.createWritable()
+      const writable = await (savedFile || picker).createWritable()
       sink = {
         write: async (position, data) => writable.write({ type: 'write', position, data }),
         close: async () => writable.close(),
@@ -1807,9 +1859,10 @@ async function runAcceleratedDownload(remoteName, options = {}) {
             /* already closed */
           }
           try {
-            if (typeof picker.remove === 'function') await picker.remove()
+            if (directory) await directory.removeEntry(savedName)
+            else if (typeof picker.remove === 'function') await picker.remove()
           } catch {
-            /* not all browsers expose remove */
+            /* best effort: the partial file may stay on disk */
           }
         },
       }
@@ -1891,7 +1944,13 @@ async function runAcceleratedDownload(remoteName, options = {}) {
     if (panel) panel.finish()
     const result = {
       ok: true,
-      path: name,
+      path: savedName,
+      savedName,
+      savedFolder,
+      /* The folder name is only known with the directory picker; the save-file
+         picker deliberately hides the path, so the notification then falls back
+         to "你选择的位置". */
+      savedTo: memorySink ? '' : savedFolder ? savedFolder + '/' + savedName : '',
       bytes: total,
       chunks: state.chunks,
       maxParallel: state.maxParallel,
@@ -1910,11 +1969,12 @@ async function runAcceleratedDownload(remoteName, options = {}) {
     }
     return result
   } catch (err) {
-    if (memorySink === false && picker) {
+    if (memorySink === false) {
       try {
-        if (typeof picker.remove === 'function') await picker.remove()
+        if (directory && savedFile) await directory.removeEntry(savedName)
+        else if (picker && typeof picker.remove === 'function') await picker.remove()
       } catch {
-        /* best effort */
+        /* best effort: the partial file may stay on disk */
       }
     }
     if (panel) panel.close()
@@ -3874,7 +3934,8 @@ const api = {
      * every other browser.
      */
     downloadAccelerated: async (remoteName, options) => acceleratedDownload(remoteName, options),
-    canAccelerate: () => typeof window.showSaveFilePicker === 'function',
+    canAccelerate: () =>
+      typeof window.showDirectoryPicker === 'function' || typeof window.showSaveFilePicker === 'function',
     openExternal: async (url) => {
       const target = String(url || '')
       if (!/^https?:\/\//i.test(target)) return { ok: false, error: '只允许 http(s) 链接' }
