@@ -89,19 +89,20 @@ function onBreakpointChange() {
     sidebar.removeAttribute('aria-hidden')
   }
   syncComposerPlaceholder()
+  syncComposerEnterKey()
 }
 
 /**
  * The desktop placeholder explains Ctrl+V, right-click paste and @mentions in
  * one long line. A phone shows it in a one-line textarea that cannot fit it, so
- * the room prompt keeps only "输入消息，Enter 发送"; every other state's text
+ * the room prompt keeps only "输入消息，Enter 换行"; every other state's text
  * (no room, 小T loading) is already short enough and is left alone.
  *
  * The shim rewrites this attribute when a room opens or 小T takes over, so the
  * swap is kept as a small observer rather than a one-time assignment.
  */
 function shortPlaceholder(value) {
-  return value.startsWith('输入消息') ? '输入消息，Enter 发送' : value
+  return value.startsWith('输入消息') ? '输入消息，Enter 换行' : value
 }
 
 function compactPlaceholder(value) {
@@ -117,6 +118,25 @@ function syncComposerPlaceholder() {
   if (current !== shortPlaceholder(basePlaceholder)) basePlaceholder = current
   const next = compactPlaceholder(basePlaceholder)
   if (current !== next) composerInput.setAttribute('placeholder', next)
+}
+
+/**
+ * Tell the composer and the virtual keyboard how Enter behaves here.
+ *
+ * A phone keyboard's Enter/换行 key must insert a real newline, not send: the
+ * 发送 button is the explicit way to send. `renderer/js/composer.js` reads
+ * `window.tcpchat.input.enterSends` on every Enter keydown, so this only has to
+ * flip the flag at the breakpoint. `enterkeyhint` asks the keyboard to label
+ * that key 换行/return instead of the browser's default (often "send").
+ */
+function syncComposerEnterKey() {
+  if (!composerInput) return
+  const tcp = window.tcpchat
+  if (!tcp) return
+  if (!tcp.input) tcp.input = {}
+  tcp.input.enterSends = !isMobile()
+  if (isMobile()) composerInput.setAttribute('enterkeyhint', 'enter')
+  else composerInput.removeAttribute('enterkeyhint')
 }
 
 /** Wire the mobile shell. Safe to call more than once. */
@@ -153,6 +173,7 @@ export function installMobileShell() {
     })
   }
   syncComposerPlaceholder()
+  syncComposerEnterKey()
 
   /*
    * Choosing anything in the drawer is the end of that visit to it. The delete

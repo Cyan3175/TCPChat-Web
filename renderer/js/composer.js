@@ -1,8 +1,11 @@
 /**
  * Composer: message input, reply state and the send/attach/voice actions.
  *
- * Enter sends; Shift+Enter and Ctrl+Enter insert a newline. The textarea grows
- * with the content up to the same 170px ceiling the C# build uses, then scrolls.
+ * On the desktop keyboard Enter sends; Shift+Enter and Ctrl+Enter insert a
+ * newline. On a phone the shell sets `window.tcpchat.input.enterSends = false`
+ * at the mobile breakpoint, so the keyboard's 换行 key inserts a newline there
+ * and the 发送 button is the only way to send. The textarea grows with the
+ * content up to the same 170px ceiling the C# build uses, then scrolls.
  */
 
 import { $, h, show, clear, humanSize } from './dom.js'
@@ -716,6 +719,13 @@ export function initComposer() {
     if (event.key !== 'Enter') return
     if (mention.open) return // the mention picker owns Enter while it is open
     if (event.isComposing || event.keyCode === 229) return // IME composition
+    /*
+     * Phones: the keyboard's 换行 (return) key must insert a real newline;
+     * sending is the 发送 button's job. The web shell flips this flag at its
+     * phone breakpoint (web/mobile.js); the desktop host never sets it, so
+     * Enter keeps sending there.
+     */
+    if (window.tcpchat?.input?.enterSends === false) return
     if (event.shiftKey || event.ctrlKey || event.metaKey) return // newline
     event.preventDefault()
     void send()
