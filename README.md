@@ -125,6 +125,11 @@ cookie，所以刷新页面会自动换一个新的登录令牌、不用再输�
 
 - 页面从 `GET /api/config` 读取 Turnstile 的站点 key，在登录卡片里渲染验证组件；
   浏览器需要能访问 `challenges.cloudflare.com` 才能显示它；
+- 打开页面时先完成**一次**全屏人机验证；通过后登录/注册卡片会复用同一个 token，
+  不会再要求第二次验证。如果挑战比较慢（手机、交互式验证），页面会提示“人机验证
+  还在进行”，并提供「重新验证」按钮（重置同一个控件），不会把没完成的验证换成
+  登录卡片里的第二个验证控件。只有验证过期/失败，或者一次登录尝试被服务端拒绝后
+  （Turnstile token 一次性），才需要重新验证一次；
 - 服务端用 Worker secret `TURNSTILE_SECRET_KEY` 校验，失败会返回明确的中文提示；
 - **服务端不只信任 `success`**：当 `wrangler.toml` 里配置了 `TURNSTILE_HOSTNAMES`
   （生产环境为 `tcpchat.dpdns.org`）时，还会核对 siteverify 返回的 `hostname`

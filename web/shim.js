@@ -4429,6 +4429,24 @@ async function signOut() {
 
 const TURNSTILE_SCRIPT = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
 
+/**
+ * How long the full-screen gate waits before showing a "still verifying" hint
+ * and a retry button. A real interactive challenge can take a while on a phone;
+ * the gate must not be mistaken for a broken page.
+ */
+const TURNSTILE_GATE_HINT_MS = 15000
+
+/**
+ * Hard ceiling for the full-screen gate.
+ *
+ * The old 10 s ceiling was shorter than an interactive challenge: the gate
+ * disappeared mid-verification and the login card immediately rendered a second
+ * widget, which read as "登录界面需要第二次人机验证". The gate now waits a full
+ * minute; if it really cannot finish, it takes its widget off screen before the
+ * login card can render the single remaining attempt (never two live widgets).
+ */
+const TURNSTILE_GATE_TIMEOUT_MS = 60000
+
 /** GET /api/config once; a failure is an empty config (no widget). */
 let publicConfigPromise = null
 function loadPublicConfig() {
@@ -4510,24 +4528,58 @@ async function solveTurnstileGate() {
 
     let widget = null
     let settled = false
-    /*
-     * A rendered widget is not a promise that it will ever answer. A blocked
-     * key, a browser Cloudflare refuses, or a challenge that never completes
-     * used to leave this full-screen gate up forever with the login card
-     * unreachable. After 10 s the gate gives way to the account card, which
-     * renders its own widget and still will not submit without a token — the
-     * server enforces the challenge either way.
-     */
-    const timer = setTimeout(() => {
-      finish('')
-    }, 10000)
+    let hintTimer = null
+    let timeoutTimer = null
+
+    /* A retry on the same gate: resetting the widget keeps exactly one
+       challenge on screen. It never opens a second widget or falls through to
+       the login card while the first one can still answer. */
+    const retry = document.createElement('button')
+    retry.type = 'button'
+    retry.className = 'btn btn-ghost'
+    retry.textContent = '重新验证'
+    retry.hidden = true
+    retry.addEventListener('click', () => {
+      if (settled || widget === null || !window.turnstile) return
+      try {
+        window.turnstile.reset(widget)
+      } catch {
+        /* the next render would be a second widget; refresh is the fallback */
+      }
+      hint.textContent = ''
+      retry.hidden = true
+    })
+    card.append(retry)
+
     function finish(value) {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      if (hintTimer) clearTimeout(hintTimer)
+      if (timeoutTimer) clearTimeout(timeoutTimer)
+      /* Take the gate (and its widget element) off screen. Deliberately no
+         turnstile.remove() here: the blocked-key widget throws asynchronously
+         when removed mid-challenge, and the settled guard above already makes
+         every late callback harmless. The login card can only render once this
+         card is gone, so the user never sees two widgets at once. */
+      widget = null
+      turnstileState.widget = null
       wrap.remove()
       resolve(value)
     }
+
+    /* A real interactive challenge can take longer than the old 10 s ceiling.
+       Show a hint and a same-widget retry instead of letting the login card
+       render a second challenge while this one is still alive. */
+    hintTimer = setTimeout(() => {
+      if (settled) return
+      hint.textContent = '人机验证还在进行，请完成上方验证；如果长时间没有反应，可以点「重新验证」或刷新页面。'
+      retry.hidden = false
+    }, TURNSTILE_GATE_HINT_MS)
+    timeoutTimer = setTimeout(() => {
+      if (settled) return
+      turnstileState.token = ''
+      finish('')
+    }, TURNSTILE_GATE_TIMEOUT_MS)
 
     try {
       widget = window.turnstile.render(turnstileBox, {
@@ -4536,6 +4588,7 @@ async function solveTurnstileGate() {
         size: 'flexible',
         theme: 'auto',
         callback: (token) => {
+          if (settled) return
           const value = String(token || '')
           if (!value) return
           turnstileState.token = value
@@ -4543,10 +4596,13 @@ async function solveTurnstileGate() {
           finish(value)
         },
         'expired-callback': () => {
+          if (settled) return
           turnstileState.token = ''
           hint.textContent = '人机验证已过期，请重新完成。'
+          retry.hidden = false
         },
         'error-callback': (code) => {
+          if (settled) return
           turnstileState.token = ''
           console.warn('[tcpchat] turnstile gate error', code)
           finish('')
