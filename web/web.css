@@ -24,6 +24,42 @@ body {
   height: 100%;
 }
 
+/*
+ * The page canvas.
+ *
+ * base.css leaves the body transparent because the desktop window itself is
+ * transparent; in a page that means <html> and <body> paint nothing at all.
+ * That is what put a black strip along the top on iPadOS: iOS 26 Safari no
+ * longer reads <meta name="theme-color"> for its status/tool bars and samples
+ * the page's own background instead, falling back to the system default (black
+ * in dark mode) when the page paints none. Painting the canvas with the title
+ * bar's own colour fixes that in both themes, and it also gives the safe-area
+ * band behind the status bar and any overscroll area an app-coloured fill
+ * instead of black or white.
+ *
+ * --surface-chrome is the title bar's token, so the canvas follows the app
+ * theme and the UI-set palette. The renderer signals dark mode with
+ * data-ds-dark-theme on <body>; :has() carries that to <html> as well, and the
+ * prefers-color-scheme rule covers the first paint before app.js has run.
+ */
+html {
+  background-color: #ffffff;
+}
+
+body {
+  background-color: var(--surface-chrome, #ffffff);
+}
+
+html:has(body[data-ds-dark-theme]) {
+  background-color: #2c2c2e;
+}
+
+@media (prefers-color-scheme: dark) {
+  html {
+    background-color: #2c2c2e;
+  }
+}
+
 body {
   margin: 0;
   overflow: hidden;
@@ -51,6 +87,29 @@ body {
 /* A page has nothing to drag. */
 .titlebar {
   -webkit-app-region: no-drag;
+}
+
+/*
+ * iOS/iPadOS Home Screen apps run edge to edge: the status bar floats over the
+ * page and env(safe-area-inset-top) is the band it covers. The phone layout
+ * below the 720px breakpoint already reserved that band, but an iPad is wider
+ * than the breakpoint and got the desktop layout, so its title bar sat inside
+ * the status bar's blur/fade — the dark bar users saw along the top of iPadOS.
+ * Reserving the inset at every width keeps the chrome below the bar, and
+ * because the title bar's background paints through its padding the band shows
+ * the app's own title colour rather than the system bar. env() is 0 in an
+ * ordinary browser window, so the desktop layout is untouched there.
+ *
+ * The sticky position is for Safari 26's bar tinting: it no longer reads
+ * theme-color and instead samples an opaque, viewport-constrained element at
+ * the top edge. The title bar never scrolls (the message list scrolls inside
+ * it), so sticky is visually identical to the relative position it had.
+ */
+.titlebar {
+  position: sticky;
+  top: 0;
+  height: calc(var(--chrome-height) + env(safe-area-inset-top));
+  padding-top: env(safe-area-inset-top);
 }
 
 #btn-min,
@@ -2381,4 +2440,233 @@ body[data-web="on"] .avatar-setting-copy .caption {
     height: 28px;
     font-size: 12px;
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Room join modes: the creation choice, the applicant's waiting card  */
+/* and the 群管理 settings / approval queue. Appended so every rule    */
+/* the dialogs had before this feature stays byte-for-byte.            */
+/* ------------------------------------------------------------------ */
+
+/* [hidden] has to beat the display rules these blocks carry. */
+.web-room-joinmode[hidden],
+.web-room-approval[hidden],
+.web-room-wait[hidden],
+.web-manage-section[hidden] {
+  display: none !important;
+}
+
+/* ---- add-room dialog: create as 自由加入 or 审批加入 -------- */
+.web-room-joinmode {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  background: rgba(0, 0, 0, 0.02);
+}
+
+.web-room-joinmode-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-secondary, #444);
+}
+
+.web-room-joinmode-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.web-gate-card .web-room-joinmode-option {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-primary, #111);
+  cursor: pointer;
+}
+
+.web-gate-card .web-room-joinmode-option input[type='radio'] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 1px 0 0;
+  padding: 0;
+  accent-color: var(--dsw-alias-state-business-primary, #4d6bfe);
+  cursor: pointer;
+}
+
+/* ---- add-room dialog: 该房间需要审批加入 / 等待审批中 ------- */
+.web-room-approval {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  border: 1px solid rgba(77, 107, 254, 0.35);
+  background: rgba(77, 107, 254, 0.08);
+}
+
+.web-room-approval-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--dsw-alias-label-secondary, #444);
+}
+
+.web-room-approval .web-room-approval-cancel {
+  align-self: flex-end;
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.web-room-approval .web-room-approval-cancel[hidden] {
+  display: none;
+}
+
+/* ---- add-room dialog: the waiting card ---------------------- */
+.web-room-wait {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  border: 1px dashed rgba(77, 107, 254, 0.45);
+  background: rgba(77, 107, 254, 0.06);
+}
+
+.web-room-wait-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary, #111);
+}
+
+.web-room-wait-detail {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--dsw-alias-label-caption);
+}
+
+.web-room-wait-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.web-room-wait-actions .btn {
+  height: 30px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+.web-room-wait-actions .btn[hidden] {
+  display: none;
+}
+
+.web-room-wait[data-state='rejected'] {
+  border-color: rgba(208, 48, 80, 0.5);
+  background: rgba(208, 48, 80, 0.07);
+}
+
+/* ---- 群管理: 加入方式 + 待审批申请 -------------------------- */
+.web-manage-joinmode {
+  display: flex;
+  gap: 6px;
+}
+
+.web-manage-joinmode .web-manage-joinmode-option {
+  flex: 1 1 0;
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.web-manage-joinmode .web-manage-joinmode-option.is-active {
+  color: var(--dsw-alias-state-business-primary, #4d6bfe);
+  border-color: rgba(77, 107, 254, 0.45);
+  background: rgba(77, 107, 254, 0.1);
+}
+
+.web-manage-joinstatus {
+  margin: 0;
+}
+
+.web-manage-joinstatus:empty {
+  display: none;
+}
+
+.web-manage-joinstatus.is-error {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.web-manage-requests {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 150px;
+  overflow-y: auto;
+  margin: 0 -4px;
+  padding: 0 4px;
+}
+
+.room-join-request {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  font-size: 13px;
+}
+
+.room-join-request:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.room-join-request-avatar {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 50%;
+  background-color: #c8c8c8;
+  background-size: cover;
+  background-position: center;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.room-join-request-avatar.has-avatar {
+  color: transparent;
+}
+
+.room-join-request-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.room-join-request-meta {
+  flex: none;
+  font-size: 11px;
+  color: var(--dsw-alias-label-caption);
+}
+
+.room-join-request .btn {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
 }

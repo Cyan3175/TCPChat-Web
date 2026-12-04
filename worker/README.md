@@ -573,15 +573,27 @@ GET    /api/config        (no token, public)                    -> { ok, turnsti
 POST   /api/room/open     (Bearer account token) { "password": "..." }
                                                                 -> { ok, token, name, admin, room }
 GET    /api/rooms         (Bearer account token)                -> { ok, rooms }
-POST   /api/rooms/add     (Bearer account token) { "password": "...", "title": "..." }
-                                                                -> { ok, room, token, name, admin, title, created }
+POST   /api/rooms/add     (Bearer account token) { "password": "...", "title": "...", "joinMode": "free"|"approval" }
+                                                                -> { ok, room, token, name, admin, title, created, joinMode }
+                                                                -> { ok, pending: true, room, title, joinMode: "approval", requestedAt } for an approval room
 POST   /api/rooms/open    (Bearer account token) { "room": "..." }
-                                                                -> { ok, room, token, name, admin, title }
+                                                                -> { ok, room, token, name, admin, title, joinMode }
 POST   /api/rooms/remove  (Bearer account token) { "room": "..." }
+                                                                -> { ok }
+GET    /api/rooms/join-status?room=ROOM (Bearer account token)
+                                                                -> { ok, room, title, joinMode, member, request }
+POST   /api/rooms/join-status/cancel { "room": "..." }
                                                                 -> { ok }
 GET    /api/contacts      (Bearer account token)                -> { ok, contacts, roomMembers }
 POST   /api/rooms/preview (Bearer account token) { "password": "..." }
-                                                                -> { ok, room, exists, title, member }
+                                                                -> { ok, room, exists, title, member, joinMode, requestState }
+GET    /api/room/join-requests (Bearer room token, admin or owner)
+                                                                -> { ok, room, title, joinMode, requests }
+POST   /api/room/join-requests/decide { "name": "...", "approve": true|false }
+                                                                -> { ok, name, approved, request }
+GET    /api/room/join-mode     (Bearer room token, admin or owner) -> { ok, joinMode }
+POST   /api/room/join-mode     { "mode": "free"|"approval" }
+                                                                -> { ok, joinMode, approvedCount }
 GET    /api/room/members  (Bearer room token, admin or owner)
                                                                 -> { ok, room, title, owner, isOwner, globalAdmin, members }
 POST   /api/room/members/add (Bearer room token, admin or owner) { "name": "..." }
@@ -615,8 +627,9 @@ POST   /api/admin/accounts/revoke { "name": "..." }
                                (Bearer account token, dashboard admin) -> { ok, name, found, revoked, admin }
 GET    /api/admin/me           (Cookie: tcpchat_admin)          -> { ok, name, admin, token }
 PUT    /api/files/NAME   raw bytes (room token)                 -> { ok, deduped, name, size, stats }
-GET    /api/files/NAME   (room token, or ?token=&name= for a browser download)
-                                                               -> the bytes, Content-Disposition: attachment
+GET    /api/files/NAME   (room token, or ?token=&name= for a browser download,
+                          or the tcpchat_files_token cookie for an in-page viewer)
+                                                               -> the bytes, Content-Disposition: inline|attachment
 DELETE /api/files/NAME   (room token)                           -> { ok, stats }
 GET    /api/files-status (room token)                           -> the quota stats object
 GET    /api/admin/files  (Bearer account token, dashboard admin) -> the same stats object
@@ -690,7 +703,74 @@ Only a moderator may delete a message — a global admin, or the room's owner �
 and any message in the room may be deleted by a moderator. A member's request
 gets 403. A deleted name stays withdrawn until the room is cleared.
 
-### Human verification (Turnstile)
+### New-member history gating
+
+A membership row records a join watermark: the room's highest message seq at the
+moment the account joined. The room object keeps it in:
+
+```sql
+CREATE TABLE IF NOT EXISTS member_joins (
+    name TEXT PRIMARY KEY COLLATE NOCASE,
+    joined_at TEXT NOT NULL,
+    join_seq INTEGER NOT NULL
+)
+```
+
+`/auth/account/rooms/add` and `/auth/room/add-member` write the watermark (the
+Worker's `stampRoomJoin` calls `/internal/join` on the room object) before the
+first session is created, so a new member can never receive a page that predates
+the stamp. `/api/state`, `/ws` hello and `/api/health` filter rows with
+`seq > join_seq` and additively report `historyGated: true` + `hiddenCount` when
+rows were hidden; the open/add answer uses `messagesHistoryGated` /
+`messagesHidden` and its seeded page is filtered the same way. An account that
+was already a member before this feature, the room owner and a global admin are
+exempt (owner/admin see everything; a legacy name with no `member_joins` row has
+cutoff 0). The row survives a remove/leave; rejoining writes a new, higher
+watermark, so rejoining is a new membership for the gate. Dissolving the room
+deletes the rows with the room.
+
+### Room join modes (`free` | `approval`)
+
+The index object's `rooms` table gained `join_mode TEXT NOT NULL DEFAULT 'free'`
+(migration-safe ALTER, so every existing room stays free), plus:
+
+```sql
+CREATE TABLE IF NOT EXISTS join_requests (
+    id TEXT PRIMARY KEY, room TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE,
+    state TEXT NOT NULL, requested_at TEXT NOT NULL, decided_at TEXT, decided_by TEXT
+)
+```
+
+A password join of an approval room where the caller is not a member answers
+`{ ok: true, pending: true, room, title, joinMode: "approval", requestedAt }`
+instead of a room token and records a pending request. The owner or a global
+admin lists/decides in 群管理 (`/api/room/join-requests`, `.../decide`). Approval
+uses the normal `/auth/room/add-member` path plus the history stamp, so an
+approved member appears in the account's room list and is gated from earlier
+messages. The conditional decision UPDATE is the concurrency control: two
+moderators approving at once create one membership and one moderator gets
+`already`. Switching a room to free admits every pending applicant
+(`approvedCount`), which is also the history-stamp path. Free rooms are byte-for-
+byte the old behaviour.
+
+### seewo_ environment restriction
+
+Accounts whose name starts with `seewo_` may only register/log in from the
+classroom environment. The Worker checks, before Turnstile and before the
+password:
+
+- `User-Agent` contains `Windows NT 10.0` and a Chrome token, and is not
+  Edge/Opera/Firefox/mobile;
+- the client-reported device has `touch: true` and a physical screen
+  (`screen.width × dpr`, either orientation, ±2 px) of 3840×2160 or 2880×1920;
+- the authoritative client IP (`CF-Connecting-IP`; `X-Forwarded-For` is not
+  trusted) is `10.24.0.0/16`, loopback, or one of `SEEWO_ALLOWED_IPS` (comma
+  separated IPs / IPv4 CIDRs) — Cloudflare sees the public IP, so a deployment
+  behind the classroom NAT must list its egress address.
+
+Refusals are `403 { ok: false, code: "seewo_device", error: "该账号仅允许在指定环境登录：…" }`.
+Only names with the prefix are affected; this is a deployment policy, the IP
+check is the real barrier.
 
 The only anonymous ways into this API are `POST /api/auth/register` and
 `POST /api/auth/login`; the chat account gate and the `/admin` dashboard login
@@ -717,6 +797,8 @@ is only ever sent to Cloudflare inside the siteverify request body.
 | --- | --- | --- |
 | `TURNSTILE_SITE_KEY` | `[vars]`, public | widget key relayed by `/api/config` only when the secret is also set; empty when unset |
 | `TURNSTILE_SECRET_KEY` | Worker secret | verification secret; **unset means the challenge is off** |
+
+### Human verification (Turnstile)
 
 Set the site key in `wrangler.toml` `[vars]` (or Dashboard → Variables) and the
 secret with `npx wrangler secret put TURNSTILE_SECRET_KEY`: they are one
@@ -831,6 +913,54 @@ a few KB and can seek, and the browser's own downloader can resume an
 interrupted save instead of starting over. A ranged request reads R2 metadata
 and then the range, so it counts **two** Class B operations in the ledger
 (below); a plain GET still counts one.
+
+#### Inline viewers, stable URLs and Unicode names
+
+`Content-Disposition` is `attachment` for a plain navigation (the native download
+keeps its display name) and `inline` when the request asks for `?inline=1` or
+`Sec-Fetch-Dest` is `image`/`video`/`audio`/`track`. The in-page viewers always
+send `inline=1`; this is what makes Safari play `<audio>/<video>` and show
+`<img>` instead of downloading the object.
+
+Viewer URLs deliberately carry no room token. `POST /api/rooms/add` and
+`/api/rooms/open` install two cookies:
+
+```
+tcpchat_files_token=<room token>; Path=/api/files/; HttpOnly; SameSite=Lax; Secure (https); Max-Age=30d
+tcpchat_files_room=<room id>;    Path=/;          SameSite=Lax;             Secure (https); Max-Age=30d
+```
+
+`GET/HEAD /api/files/NAME` accepts the token cookie in place of `?token=` (the
+query wins when present, so native downloads and multi-tab fallback still work).
+Because the viewer URL is now stable across reloads (it used to embed a freshly
+minted room token every open), `Cache-Control: private, immutable` actually hits
+and history images are not re-downloaded on every refresh. The readable room
+cookie lets the client omit `?token=` only when the active room matches the cookie.
+
+A display name may be any short Unicode string; the R2 object key is still ASCII
+(`att_<epoch>_<hex>_<slug>`). The download reply carries the display name via
+`filename="<ascii fallback>"` plus RFC 5987
+`filename*=UTF-8''<percent-encoded>`; Chinese names therefore survive both the
+in-page viewer and the native download. `isSafeDisplayName` refuses control
+characters and path separators in `attach.name` at message validation time.
+
+#### Chunked (multipart) uploads
+
+Files above the single-request ceiling use R2 multipart uploads: `POST
+/api/files/upload/init { name, size, partCount }`, then `PUT
+/api/files/upload/part?uploadId=&partNumber=` per 5 MiB part (parts may be sent
+concurrently; the index ledger serialises its writes), `POST
+/api/files/upload/complete`, and `POST /api/files/upload/abort` for cancellation.
+The Worker records the ledger row in `multipart_uploads` and reserves the full
+size at init, so the quota guard accounts for an upload that is still in flight.
+`partCount` is recorded so the final part may be shorter than 5 MiB (R2's
+documented rule); a client that omits it keeps the old "only part 1 may be
+short" rule. Part/complete/abort verify that the ledger row's room is the
+caller's room, and complete builds the object key from the ledger, never from the
+request body — an upload id alone cannot append to or finish another room's
+upload. A page refresh used to leave an `open` reservation forever; the Worker
+now sweeps uploads older than one hour (from `/api/files-status` and upload init),
+aborts the R2 multipart upload and frees the ledger row.
 
 #### The index is the ledger
 

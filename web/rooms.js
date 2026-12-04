@@ -60,6 +60,39 @@ export function displayTitleOf(room) {
 }
 
 /**
+ * The approval-join surface the shim publishes on `window.tcpchat.rooms`.
+ *
+ * Join modes are an additive Worker feature; an older bridge (or an older page
+ * load during an update) simply has no such methods. Every caller here looks a
+ * method up at use time and hides the feature when it is missing, so the rest of
+ * the dialog keeps its old behaviour instead of throwing.
+ */
+function roomsJoinApi() {
+  const bridge = typeof window === 'object' && window ? window.tcpchat : null
+  const rooms = bridge && typeof bridge === 'object' ? bridge.rooms : null
+  return rooms && typeof rooms === 'object' ? rooms : null
+}
+
+/** One method of the join surface, or null when this bridge has no such method. */
+function joinApiMethod(name) {
+  const rooms = roomsJoinApi()
+  return rooms && typeof rooms[name] === 'function' ? rooms[name].bind(rooms) : null
+}
+
+/** Did /api/rooms/add answer "application recorded, no room session yet"? */
+function isPendingJoin(result) {
+  return Boolean(result && result.pending === true && typeof result.room === 'string' && result.room !== '')
+}
+
+/** Whole seconds since an ISO timestamp, for the waiting card's counter. */
+function waitSecondsSince(iso) {
+  if (typeof iso !== 'string' || iso === '') return null
+  const started = Date.parse(iso)
+  if (!Number.isFinite(started)) return null
+  return Math.max(0, Math.round((Date.now() - started) / 1000))
+}
+
+/**
  * "今天 17:20", "昨天 09:03", "3 天前", "10月31日" — a room's last activity.
  *
  * Short because it sits under the title in a narrow sidebar and is a hint about
@@ -271,9 +304,12 @@ function dialogActions(cancelLabel, confirmLabel, danger) {
  *   onPreview?: (password: string, title?: string) => Promise<{
  *     exists: boolean, title: string, member: boolean,
  *     titleChecked?: string, titleTaken?: boolean,
+ *     joinMode?: 'free'|'approval', requestState?: 'pending'|'approved'|'rejected'|null,
  *   }|null>,
  *   onCheckName?: (title: string) => Promise<{ taken: boolean, title: string }|null>,
- *   onSubmit: (values: { title: string, password: string }) => Promise<any>,
+ *   onSubmit: (values: { title: string, password: string, joinMode?: 'free'|'approval' }) => Promise<any>,
+ *   onJoinStatus?: (room: string) => Promise<object>,
+ *   onCancelJoin?: (room: string) => Promise<object>,
  * }} options
  * @returns {Promise<any|null>} the onSubmit result, or null when cancelled
  */
@@ -297,6 +333,12 @@ export function openAddRoomDialog(options) {
        to a canonical room name: the shim uses it to explain that an existing
        room's name won. */
     let typedName = ''
+    /* The mode a room this password would CREATE gets. Only creation uses it;
+       an existing room keeps whatever its owner chose. */
+    let joinMode = 'free'
+    /* The waiting card's state while an approval application is outstanding. */
+    let wait = null
+    let sending = false
 
     const card = document.createElement('form')
     card.className = 'web-gate-card web-room-dialog'
@@ -339,12 +381,72 @@ export function openAddRoomDialog(options) {
     passwordLabel.append(passwordInput)
     card.append(passwordLabel)
 
+    /* 加入方式, for a room this password would create. Hidden until the password
+       preflight has confirmed the room is new: an existing room keeps its
+       owner's mode, so a choice here would be a lie for it. */
+    const joinModeSection = el('div', 'web-room-joinmode')
+    joinModeSection.hidden = true
+    joinModeSection.append(el('div', 'web-room-joinmode-label', '加入方式'))
+    const joinModeOptions = el('div', 'web-room-joinmode-options')
+    for (const [value, label] of [
+      ['free', '自由加入（凭密码）'],
+      ['approval', '审批加入（群主或管理员同意后加入）'],
+    ]) {
+      const option = document.createElement('label')
+      option.className = 'web-room-joinmode-option'
+      const input = document.createElement('input')
+      input.type = 'radio'
+      input.name = 'room-join-mode'
+      input.value = value
+      input.checked = value === 'free'
+      input.addEventListener('change', () => {
+        if (!input.checked) return
+        joinMode = value
+        hint.textContent = ''
+      })
+      option.append(input, el('span', '', label))
+      joinModeOptions.append(option)
+    }
+    joinModeSection.append(joinModeOptions)
+    card.append(joinModeSection)
+
     /* The line that explains what the typed password resolves to. */
     const previewLine = el('p', 'web-gate-preview')
     card.append(previewLine)
 
+    /* 该房间需要审批加入: the state line (and, while an application is pending,
+       its 取消申请 button) for an approval room this account is not a member of. */
+    const approvalNote = el('div', 'web-room-approval')
+    approvalNote.hidden = true
+    const approvalText = el('p', 'web-room-approval-text')
+    const approvalCancel = el('button', 'btn btn-ghost web-room-approval-cancel', '取消申请')
+    approvalCancel.type = 'button'
+    approvalCancel.hidden = true
+    approvalNote.append(approvalText, approvalCancel)
+    card.append(approvalNote)
+
     const hint = el('p', 'web-gate-hint')
     card.append(hint)
+
+    /* The waiting card: shown once an application is recorded (or when the
+       dialog is opened with a pending one). It replaces the normal action row
+       so 取消 means "close the dialog" and cancelling the application is its own
+       explicit button. */
+    const waitBox = el('div', 'web-room-wait')
+    waitBox.hidden = true
+    const waitTitle = el('p', 'web-room-wait-title')
+    const waitDetail = el('p', 'web-room-wait-detail')
+    const waitActions = el('div', 'web-room-wait-actions')
+    const refreshWait = el('button', 'btn', '刷新状态')
+    refreshWait.type = 'button'
+    const reapplyWait = el('button', 'btn', '重新申请')
+    reapplyWait.type = 'button'
+    reapplyWait.hidden = true
+    const cancelWait = el('button', 'btn btn-ghost', '取消申请')
+    cancelWait.type = 'button'
+    waitActions.append(refreshWait, reapplyWait, cancelWait)
+    waitBox.append(waitTitle, waitDetail, waitActions)
+    card.append(waitBox)
 
     const { row, cancel, confirm } = dialogActions('取消', '进入房间', false)
     card.append(row)
@@ -352,6 +454,7 @@ export function openAddRoomDialog(options) {
     const finish = (value) => {
       if (settled) return
       settled = true
+      stopWaiting()
       if (checkTimer) clearTimeout(checkTimer)
       if (titleTimer) clearTimeout(titleTimer)
       modal.close()
@@ -389,6 +492,23 @@ export function openAddRoomDialog(options) {
     function applyPreview(result) {
       if (result && result.exists === true) {
         const title = typeof result.title === 'string' ? result.title.trim() : ''
+        /* An approval room this account is not a member of: joining means
+           applying, so the dialog says who decides and — when an application is
+           already recorded — offers its cancel button right there. */
+        if (result.joinMode === 'approval' && result.member !== true) {
+          joinModeSection.hidden = true
+          setButtonLabel('申请加入')
+          showApprovalNote(result.requestState === 'pending')
+          if (title !== '') {
+            lockName(title)
+            setPreviewLine('该密码已有房间「' + title + '」，需要审批加入')
+          } else {
+            unlockName()
+            setPreviewLine('该密码已有房间（未命名），需要审批加入')
+          }
+          return
+        }
+        hideApprovalNote()
         setButtonLabel('加入房间')
         if (title !== '') {
           lockName(title)
@@ -401,9 +521,11 @@ export function openAddRoomDialog(options) {
         }
         return
       }
+      hideApprovalNote()
       if (result && result.exists === false) {
         unlockName()
         setButtonLabel('创建房间')
+        joinModeSection.hidden = false
         /* A new room's name must be unique; when the password preflight also
            checked the typed name and found it taken, say so right there. */
         const name = nameInput.value.trim()
@@ -425,6 +547,7 @@ export function openAddRoomDialog(options) {
       }
       /* Unknown (preflight failed): let the server decide; no lock left behind,
          but the name field can still be checked on its own. */
+      joinModeSection.hidden = true
       unlockName()
       setButtonLabel('进入房间')
       setPreviewLine('')
@@ -435,6 +558,388 @@ export function openAddRoomDialog(options) {
       const name = nameInput.value.trim()
       setPreviewLine(name ? '将新建房间「' + name + '」' : '将新建一个房间，请填写房间名称。')
     }
+
+    /* ---- approval join: notice, waiting card and its status poller ---- */
+
+    function hideApprovalNote() {
+      approvalNote.hidden = true
+      approvalCancel.hidden = true
+    }
+
+    /** Show 该房间需要审批加入; with `pending`, the recorded-application line. */
+    function showApprovalNote(pending) {
+      approvalNote.hidden = false
+      if (pending) {
+        approvalText.textContent = '等待审批中…（可取消）'
+        approvalCancel.hidden = typeof joinApiMethod('cancelJoin') !== 'function'
+      } else {
+        approvalText.textContent = '该房间需要审批加入：群主或管理员同意后才能进入。'
+        approvalCancel.hidden = true
+      }
+    }
+
+    function waitElapsedText(iso) {
+      const seconds = waitSecondsSince(iso)
+      return seconds === null
+        ? '请等待群主或管理员审批。'
+        : '已等待 ' + seconds + ' 秒，群主或管理员同意后会自动进入房间。'
+    }
+
+    function stopWaitTimers() {
+      if (!wait) return
+      if (wait.pollTimer) {
+        clearInterval(wait.pollTimer)
+        wait.pollTimer = null
+      }
+      if (wait.tickTimer) {
+        clearInterval(wait.tickTimer)
+        wait.tickTimer = null
+      }
+      if (wait.focusHandler) {
+        window.removeEventListener('focus', wait.focusHandler)
+        wait.focusHandler = null
+      }
+    }
+
+    /** Leave the waiting card and put the dialog back into its normal state. */
+    function stopWaiting() {
+      if (!wait) return
+      stopWaitTimers()
+      wait = null
+      waitBox.hidden = true
+      waitBox.removeAttribute('data-state')
+      refreshWait.hidden = false
+      refreshWait.disabled = false
+      reapplyWait.hidden = true
+      reapplyWait.disabled = false
+      cancelWait.disabled = false
+      cancelWait.textContent = '取消申请'
+      row.hidden = false
+      passwordInput.disabled = false
+      joinModeSection.hidden = true
+    }
+
+    /**
+     * Keep the dialog open on an outstanding application.
+     *
+     * The add answer carries the room id, which is what GET /api/rooms/join-status
+     * needs: polling it every 2.5s (and on window focus) is how an approval or a
+     * rejection reaches a dialog that is just sitting there. When the bridge has
+     * no joinStatus at all the shim's own toast is the fallback, so the dialog
+     * closes rather than showing a waiting card that can never update.
+     */
+    function enterWaiting(pendingAnswer) {
+      if (settled) return
+      stopWaiting()
+      const joinStatus = typeof options.onJoinStatus === 'function' ? options.onJoinStatus : joinApiMethod('joinStatus')
+      if (typeof joinStatus !== 'function') {
+        finish(pendingAnswer)
+        return
+      }
+      wait = {
+        room: pendingAnswer.room,
+        title: typeof pendingAnswer.title === 'string' && pendingAnswer.title !== ''
+          ? pendingAnswer.title
+          : preview && typeof preview.title === 'string' ? preview.title : '',
+        requestedAt: typeof pendingAnswer.requestedAt === 'string' ? pendingAnswer.requestedAt : '',
+        joinStatus,
+        busy: false,
+        joining: false,
+        approved: false,
+        rejected: false,
+        pollTimer: null,
+        tickTimer: null,
+        focusHandler: null,
+      }
+      row.hidden = true
+      approvalNote.hidden = true
+      joinModeSection.hidden = true
+      waitBox.hidden = false
+      waitBox.dataset.state = 'pending'
+      waitTitle.textContent = '等待审批中…'
+      waitDetail.textContent = waitElapsedText(wait.requestedAt)
+      refreshWait.hidden = false
+      refreshWait.disabled = false
+      reapplyWait.hidden = true
+      cancelWait.hidden = false
+      cancelWait.disabled = false
+      cancelWait.textContent = '取消申请'
+      passwordInput.disabled = true
+      hint.textContent = ''
+      wait.focusHandler = () => {
+        void refreshWaitStatus()
+      }
+      window.addEventListener('focus', wait.focusHandler)
+      wait.tickTimer = setInterval(() => {
+        if (!wait || wait.approved || wait.rejected) return
+        waitDetail.textContent = waitElapsedText(wait.requestedAt)
+      }, 1000)
+      wait.pollTimer = setInterval(() => {
+        void refreshWaitStatus()
+      }, 2500)
+      void refreshWaitStatus()
+    }
+
+    /** One GET /api/rooms/join-status read, applied to the waiting card. */
+    async function refreshWaitStatus() {
+      if (settled || !wait || wait.busy || wait.joining) return
+      wait.busy = true
+      let answer = null
+      try {
+        answer = await wait.joinStatus(wait.room)
+      } catch {
+        answer = null
+      } finally {
+        wait.busy = false
+      }
+      if (settled || !wait || !answer || answer.ok !== true) return
+      if (answer.member === true) {
+        void joinApprovedRoom()
+        return
+      }
+      const request = answer.request && typeof answer.request === 'object' ? answer.request : null
+      if (request && typeof request.requestedAt === 'string' && request.requestedAt !== '') {
+        wait.requestedAt = request.requestedAt
+      }
+      if (request && request.state === 'rejected') {
+        showRejectedState()
+        return
+      }
+      if (!request) {
+        /* The application is gone (cancelled elsewhere) or the room turned free
+           without adding this account; both mean "just apply again". */
+        showApplyAgainState(
+          answer.joinMode === 'free' ? '房间已改为自由加入，可以重新提交加入。' : '加入申请已不存在，可以重新申请。',
+          answer.joinMode === 'free',
+        )
+        return
+      }
+      waitDetail.textContent = waitElapsedText(wait.requestedAt)
+    }
+
+    /** The moderator said no: settle the card on that, with a re-apply path. */
+    function showRejectedState() {
+      if (!wait || wait.rejected) return
+      stopWaitTimers()
+      wait.rejected = true
+      waitBox.hidden = false
+      waitBox.dataset.state = 'rejected'
+      waitTitle.textContent = '加入申请被拒绝'
+      waitDetail.textContent = '群主或管理员拒绝了这次加入申请，你可以重新申请。'
+      refreshWait.hidden = true
+      reapplyWait.hidden = false
+      reapplyWait.disabled = false
+      cancelWait.hidden = false
+      cancelWait.disabled = false
+      cancelWait.textContent = '取消'
+      hint.textContent = '加入申请被拒绝'
+    }
+
+    /** The application disappeared (cancelled elsewhere / room became free). */
+    function showApplyAgainState(message, becameFree) {
+      stopWaiting()
+      if (settled) return
+      if (becameFree && preview) {
+        preview = Object.assign({}, preview, { joinMode: 'free', requestState: null })
+        applyPreview(preview)
+      } else {
+        showApprovalNote(false)
+      }
+      hint.textContent = message || ''
+    }
+
+    /** The server says this account is now a member: re-add to get the token. */
+    async function joinApprovedRoom() {
+      if (settled || !wait || wait.joining) return
+      wait.joining = true
+      wait.approved = true
+      waitTitle.textContent = '审批已通过'
+      waitDetail.textContent = '正在进入房间…'
+      refreshWait.hidden = true
+      reapplyWait.hidden = true
+      cancelWait.hidden = true
+      hint.textContent = '审批已通过，正在进入房间…'
+      try {
+        const result = await options.onSubmit(dialogValues())
+        if (settled) return
+        if (isPendingJoin(result)) {
+          /* The server had not settled the membership after all: keep waiting. */
+          wait.joining = false
+          wait.approved = false
+          waitTitle.textContent = '等待审批中…'
+          waitDetail.textContent = waitElapsedText(wait.requestedAt)
+          refreshWait.hidden = false
+          cancelWait.hidden = false
+          cancelWait.textContent = '取消申请'
+          return
+        }
+        finish(result)
+      } catch (err) {
+        if (settled || !wait) return
+        /* Approved server-side but the open failed (network hiccup): the poller
+           keeps running, so the next status read retries the join. */
+        wait.joining = false
+        wait.approved = true
+        waitTitle.textContent = '审批已通过，进入失败'
+        waitDetail.textContent = (err && err.message ? err.message : '进入房间失败') + '，稍后自动重试…'
+        hint.textContent = '审批已通过，进入失败，正在自动重试…'
+        refreshWait.hidden = true
+        cancelWait.hidden = true
+      }
+    }
+
+    /** Submit the application again after a rejection (or a vanished request). */
+    async function reapplyJoin() {
+      if (settled || !wait || sending) return
+      sending = true
+      reapplyWait.disabled = true
+      cancelWait.disabled = true
+      hint.textContent = '正在重新提交申请…'
+      waitTitle.textContent = '正在重新提交申请…'
+      waitDetail.textContent = ''
+      try {
+        const result = await options.onSubmit(dialogValues())
+        if (settled) return
+        if (isPendingJoin(result)) enterWaiting(result)
+        else finish(result)
+      } catch (err) {
+        if (settled || !wait) return
+        waitTitle.textContent = '加入申请被拒绝'
+        waitDetail.textContent = '重新申请失败：' + (err && err.message ? err.message : '请稍后重试')
+        hint.textContent = err && err.message ? err.message : '重新申请失败，请重试。'
+        reapplyWait.disabled = false
+        cancelWait.disabled = false
+      } finally {
+        sending = false
+      }
+    }
+
+    /** 取消申请 in the waiting card (post-submit, so the room id is known). */
+    async function cancelWaitingApplication() {
+      if (!wait || settled) return
+      const cancelJoin = joinApiMethod('cancelJoin')
+      if (typeof cancelJoin !== 'function') {
+        hint.textContent = '当前页面无法取消申请，请关闭对话框后重试。'
+        return
+      }
+      const current = wait
+      cancelWait.disabled = true
+      refreshWait.disabled = true
+      hint.textContent = '正在取消申请…'
+      try {
+        await cancelJoin(current.room)
+        if (settled) return
+        if (wait !== current) return
+        showApplyAgainState('已取消加入申请。', false)
+      } catch (err) {
+        if (settled) return
+        hint.textContent = err && err.message ? err.message : '取消申请失败，请重试。'
+        if (wait === current) {
+          cancelWait.disabled = false
+          refreshWait.disabled = false
+        }
+      }
+    }
+
+    let cancelPendingBusy = false
+
+    /**
+     * 取消申请 while the preview says an application is already pending.
+     *
+     * The preview does not carry the room id, so this first looks the room up in
+     * the bridge's pending list and, failing that, re-submits the same password —
+     * which is idempotent server-side (a duplicate pending row is never created)
+     * and answers with the room id.
+     */
+    async function cancelPendingApplication() {
+      if (settled || cancelPendingBusy) return
+      const cancelJoin = joinApiMethod('cancelJoin')
+      if (typeof cancelJoin !== 'function') {
+        hint.textContent = '当前页面无法取消申请，请关闭对话框后重试。'
+        return
+      }
+      cancelPendingBusy = true
+      approvalCancel.disabled = true
+      hint.textContent = '正在取消申请…'
+      try {
+        const wantedTitle = preview && typeof preview.title === 'string' ? preview.title.trim() : ''
+        let room = ''
+        const listPending = joinApiMethod('pending')
+        if (typeof listPending === 'function') {
+          try {
+            const list = await listPending()
+            const entries = (Array.isArray(list) ? list : []).filter(
+              (entry) => entry && typeof entry.room === 'string' && entry.room !== '',
+            )
+            const hit =
+              entries.find((entry) => wantedTitle !== '' && entry.title === wantedTitle) ||
+              (entries.length === 1 ? entries[0] : null)
+            if (hit) room = hit.room
+          } catch {
+            /* fall through to the add probe */
+          }
+        }
+        if (room === '') {
+          const add = joinApiMethod('add')
+          if (typeof add !== 'function') {
+            hint.textContent = '取消申请失败，请稍后重试。'
+            return
+          }
+          const answer = await add({
+            password: passwordInput.value,
+            title: preview && typeof preview.title === 'string' ? preview.title : '',
+          })
+          if (settled) return
+          if (isPendingJoin(answer)) room = answer.room
+          else if (answer && answer.ok === true) {
+            hint.textContent = '你已经是这个房间的成员了，请直接加入。'
+            return
+          }
+        }
+        if (room === '') {
+          hint.textContent = '取消申请失败，请稍后重试。'
+          return
+        }
+        await cancelJoin(room)
+        if (settled) return
+        if (preview) preview = Object.assign({}, preview, { requestState: null })
+        showApprovalNote(false)
+        hint.textContent = '已取消加入申请。'
+      } catch (err) {
+        if (!settled) hint.textContent = err && err.message ? err.message : '取消申请失败，请重试。'
+      } finally {
+        cancelPendingBusy = false
+        if (!settled) approvalCancel.disabled = false
+      }
+    }
+
+    /** The values an add/join submit sends; the shim forwards joinMode on create. */
+    function dialogValues() {
+      return {
+        title: nameInput.value.trim(),
+        password: passwordInput.value,
+        typedTitle: typedName,
+        joinMode,
+      }
+    }
+
+    refreshWait.addEventListener('click', () => {
+      void refreshWaitStatus()
+    })
+    reapplyWait.addEventListener('click', () => {
+      void reapplyJoin()
+    })
+    cancelWait.addEventListener('click', () => {
+      if (!wait) return
+      if (wait.rejected) {
+        finish(null)
+        return
+      }
+      void cancelWaitingApplication()
+    })
+    approvalCancel.addEventListener('click', () => {
+      void cancelPendingApplication()
+    })
 
     /**
      * Check one typed room name for uniqueness, exactly like the password check.
@@ -622,15 +1127,25 @@ export function openAddRoomDialog(options) {
           return
         }
       }
+      if (sending || settled || wait) return
+      sending = true
       confirm.disabled = true
       cancel.disabled = true
-      hint.textContent = preview && preview.exists ? '正在加入…' : '正在进入…'
+      hint.textContent = preview && preview.exists ? (preview.joinMode === 'approval' ? '正在提交加入申请…' : '正在加入…') : '正在进入…'
       try {
         /* typedTitle lets the shim tell "joined an existing room whose name is
-           different from what I typed" from "joined the room I named". */
-        const result = await options.onSubmit({ title: name, password, typedTitle: typedName })
+           different from what I typed" from "joined the room I named"; joinMode
+           is the create dialog's free/approval choice (an existing room keeps
+           its own mode and the server ignores it). */
+        const result = await options.onSubmit(dialogValues())
+        sending = false
+        if (isPendingJoin(result)) {
+          enterWaiting(result)
+          return
+        }
         finish(result)
       } catch (err) {
+        sending = false
         const message = err && err.message ? err.message : '进入失败，请重试'
         hint.textContent = message
         confirm.disabled = false
@@ -719,9 +1234,11 @@ export function confirmDanger(options) {
  * mutations are callbacks into the shim, and every one of them is re-checked by
  * the server, so a hand-edited DOM cannot grant anything.
  *
- * Looked-up member data is passed in rather than fetched here: this module owns
- * no network. The callback answers the payload from GET /api/room/members plus
- * the caller's own name (selfName) so the row for yourself has no remove button.
+ * Looked-up member data is passed in rather than fetched here: this module
+ * prefers callbacks for anything the host may want to own, and falls back to the
+ * join surface the shim publishes on `window.tcpchat.rooms` for the approval
+ * settings and queue. With no join surface at all those two sections are hidden,
+ * so an older bridge keeps exactly the dialog it had.
  *
  * @param {{
  *   title: string,
@@ -731,6 +1248,11 @@ export function confirmDanger(options) {
  *   onRemoveMember: (name: string) => Promise<void>,
  *   onClear: () => Promise<number>,
  *   onDissolve: () => Promise<void>,
+ *   onJoinMode?: () => Promise<object>,
+ *   onSetJoinMode?: (mode: 'free'|'approval') => Promise<object>,
+ *   onJoinRequests?: () => Promise<object>,
+ *   onDecideJoin?: (name: string, approve: boolean) => Promise<object>,
+ *   onJoinModeChanged?: (mode: 'free'|'approval') => void,
  * }} options
  */
 export function openRoomManageDialog(options) {
@@ -785,6 +1307,27 @@ export function openRoomManageDialog(options) {
   )
   card.append(addSection)
 
+  /* 加入方式: free join (know the password and you are in) versus approval join
+     (a moderator decides). Shown only when the bridge publishes the join API —
+     an older page hides the whole feature instead of showing dead controls. */
+  const joinModeSection = el('div', 'web-manage-section web-manage-joinmode-section')
+  joinModeSection.append(el('div', 'web-manage-label', '加入方式'))
+  const joinModeRow = el('div', 'web-manage-joinmode')
+  const joinModeFree = el('button', 'btn web-manage-joinmode-option', '自由加入')
+  joinModeFree.type = 'button'
+  const joinModeApproval = el('button', 'btn web-manage-joinmode-option', '审批加入')
+  joinModeApproval.type = 'button'
+  joinModeRow.append(joinModeFree, joinModeApproval)
+  const joinModeNote = el(
+    'p',
+    'web-manage-note',
+    '自由加入：知道房间密码就能进入；审批加入：需要群主或管理员同意后才能进入。',
+  )
+  const joinModeStatus = el('p', 'web-manage-note web-manage-joinstatus')
+  joinModeSection.append(joinModeRow, joinModeNote, joinModeStatus)
+  joinModeSection.hidden = true
+  card.append(joinModeSection)
+
   /* Members. */
   const membersSection = el('div', 'web-manage-section')
   const membersLabel = el('div', 'web-manage-label', '成员')
@@ -793,6 +1336,17 @@ export function openRoomManageDialog(options) {
   const membersBox = el('div', 'web-manage-members')
   membersSection.append(membersLabel, membersBox)
   card.append(membersSection)
+
+  /* 待审批申请: only an approval room has any, so the section appears only after
+     the mode is known and 审批加入 is selected. */
+  const requestsSection = el('div', 'web-manage-section web-manage-requests-section')
+  const requestsLabel = el('div', 'web-manage-label', '待审批申请')
+  const requestCount = el('span', '', '')
+  requestsLabel.append(requestCount)
+  const requestsBox = el('div', 'web-manage-requests')
+  requestsSection.append(requestsLabel, requestsBox)
+  requestsSection.hidden = true
+  card.append(requestsSection)
 
   /* Room-level actions. */
   const actionsSection = el('div', 'web-manage-section')
@@ -894,6 +1448,221 @@ export function openRoomManageDialog(options) {
     paintMembers(await options.onLoadMembers())
   }
 
+  /* ---- 加入方式 and the approval queue ------------------------------ */
+
+  /* The bridge's join methods, looked up by name: an older page has none of
+     them, and then the two new sections stay hidden instead of showing dead
+     controls. The options callbacks win when a host passes them explicitly. */
+  const callJoinMode = typeof options.onJoinMode === 'function' ? options.onJoinMode : joinApiMethod('joinMode')
+  const callSetJoinMode = typeof options.onSetJoinMode === 'function' ? options.onSetJoinMode : joinApiMethod('setJoinMode')
+  const callJoinRequests = typeof options.onJoinRequests === 'function' ? options.onJoinRequests : joinApiMethod('joinRequests')
+  const callDecideJoin = typeof options.onDecideJoin === 'function' ? options.onDecideJoin : joinApiMethod('decideJoin')
+  let roomJoinMode = 'free'
+  let joinModeBusy = false
+  let requestsBusy = false
+  let requestsTimer = null
+  let requestsFocus = null
+  let closed = false
+
+  function paintJoinMode() {
+    const approval = roomJoinMode === 'approval'
+    joinModeFree.classList.toggle('is-active', !approval)
+    joinModeApproval.classList.toggle('is-active', approval)
+    joinModeFree.setAttribute('aria-pressed', String(!approval))
+    joinModeApproval.setAttribute('aria-pressed', String(approval))
+    joinModeFree.disabled = joinModeBusy
+    joinModeApproval.disabled = joinModeBusy
+    joinModeStatus.classList.toggle('is-error', false)
+    requestsSection.hidden = !approval
+  }
+
+  /** Draw the pending applications, each with its 同意 / 拒绝 buttons. */
+  function paintRequests(requests) {
+    const pending = (Array.isArray(requests) ? requests : []).filter(
+      (request) => request && request.state === 'pending' && typeof request.name === 'string' && request.name !== '',
+    )
+    requestCount.textContent = '待审批申请（' + pending.length + '）'
+    requestsBox.replaceChildren()
+    if (pending.length === 0) {
+      requestsBox.append(el('p', 'room-manage-empty', '暂无待审批申请'))
+      return
+    }
+    for (const request of pending) {
+      const row = el('div', 'room-join-request')
+      row.dataset.name = request.name
+      /* Painted by web/avatars.js from data-avatar-name, like member rows. */
+      const avatar = el('span', 'room-join-request-avatar')
+      avatar.dataset.avatarName = request.name
+      avatar.setAttribute('aria-hidden', 'true')
+      row.append(avatar)
+      row.append(el('span', 'room-join-request-name', request.name))
+      row.append(
+        el('span', 'room-join-request-meta', request.requestedAt ? '申请于 ' + roomMeta(request.requestedAt) : ''),
+      )
+      const approve = el('button', 'btn', '同意')
+      approve.type = 'button'
+      const reject = el('button', 'btn btn-ghost', '拒绝')
+      reject.type = 'button'
+      approve.addEventListener('click', () => {
+        void decideRequest(request, true, approve, reject)
+      })
+      reject.addEventListener('click', () => {
+        void decideRequest(request, false, approve, reject)
+      })
+      row.append(approve, reject)
+      requestsBox.append(row)
+    }
+  }
+
+  async function refreshRequests() {
+    if (roomJoinMode !== 'approval') {
+      requestsSection.hidden = true
+      return
+    }
+    requestsSection.hidden = false
+    if (typeof callJoinRequests !== 'function' || requestsBusy || closed) return
+    requestsBusy = true
+    try {
+      const answer = await callJoinRequests()
+      if (!closed) paintRequests(answer && answer.requests)
+    } catch (err) {
+      if (!closed) {
+        requestsBox.replaceChildren(
+          el('p', 'room-manage-empty', err && err.message ? err.message : '待审批申请加载失败'),
+        )
+      }
+    } finally {
+      requestsBusy = false
+    }
+  }
+
+  /** 同意 / 拒绝 one application, then re-read the queue (and members). */
+  async function decideRequest(request, approve, approveButton, rejectButton) {
+    if (typeof callDecideJoin !== 'function' || closed) return
+    approveButton.disabled = true
+    rejectButton.disabled = true
+    joinModeStatus.classList.remove('is-error')
+    joinModeStatus.textContent = (approve ? '正在同意「' : '正在拒绝「') + request.name + '」…'
+    try {
+      await callDecideJoin(request.name, approve)
+      if (closed) return
+      joinModeStatus.textContent = approve
+        ? '已同意「' + request.name + '」加入。'
+        : '已拒绝「' + request.name + '」的申请。'
+      await refreshRequests()
+      if (approve) {
+        try {
+          await refreshMembers()
+        } catch {
+          /* the joined member shows on the next open; the queue already updated */
+        }
+      }
+    } catch (err) {
+      if (!closed) {
+        joinModeStatus.textContent = err && err.message ? err.message : '操作失败，请重试。'
+        joinModeStatus.classList.add('is-error')
+        approveButton.disabled = false
+        rejectButton.disabled = false
+      }
+    }
+  }
+
+  /** Save one mode switch; switching to free admits every pending applicant. */
+  async function writeJoinMode(mode) {
+    if (joinModeBusy || closed || mode === roomJoinMode || typeof callSetJoinMode !== 'function') return
+    joinModeBusy = true
+    paintJoinMode()
+    joinModeStatus.classList.remove('is-error')
+    joinModeStatus.textContent = '正在保存加入方式…'
+    try {
+      const saved = await callSetJoinMode(mode)
+      if (closed) return
+      roomJoinMode = saved && saved.joinMode === 'approval' ? 'approval' : 'free'
+      paintJoinMode()
+      const approvedCount = saved && Number(saved.approvedCount) > 0 ? Number(saved.approvedCount) : 0
+      if (roomJoinMode === 'free' && approvedCount > 0) {
+        joinModeStatus.textContent = '已改为自由加入，' + approvedCount + ' 个待审批申请已自动通过。'
+      } else {
+        joinModeStatus.textContent = roomJoinMode === 'approval' ? '已改为审批加入。' : '已改为自由加入。'
+      }
+      await refreshRequests()
+      /* Switching to free admits every pending applicant, so the member list can
+         change even though no 同意 was clicked. */
+      try {
+        await refreshMembers()
+      } catch {
+        /* the next open of 群管理 shows the new members */
+      }
+      if (roomJoinMode === 'approval') startRequestsPolling()
+      else stopRequestsPolling()
+      if (typeof options.onJoinModeChanged === 'function') options.onJoinModeChanged(roomJoinMode)
+    } catch (err) {
+      if (!closed) {
+        joinModeStatus.textContent = err && err.message ? err.message : '保存加入方式失败，请重试。'
+        joinModeStatus.classList.add('is-error')
+      }
+    } finally {
+      joinModeBusy = false
+      if (!closed) paintJoinMode()
+    }
+  }
+
+  function startRequestsPolling() {
+    if (requestsTimer || typeof callJoinRequests !== 'function') return
+    requestsTimer = setInterval(() => {
+      void refreshRequests()
+    }, 3000)
+    requestsFocus = () => {
+      void refreshRequests()
+    }
+    window.addEventListener('focus', requestsFocus)
+  }
+
+  function stopRequestsPolling() {
+    if (requestsTimer) {
+      clearInterval(requestsTimer)
+      requestsTimer = null
+    }
+    if (requestsFocus) {
+      window.removeEventListener('focus', requestsFocus)
+      requestsFocus = null
+    }
+  }
+
+  /** Read the room's join mode (and queue, for an approval room) on open. */
+  async function loadJoinSettings() {
+    if (typeof callJoinMode !== 'function') {
+      joinModeSection.hidden = true
+      requestsSection.hidden = true
+      return
+    }
+    joinModeSection.hidden = false
+    try {
+      const answer = await callJoinMode()
+      if (closed) return
+      roomJoinMode = answer && answer.joinMode === 'approval' ? 'approval' : 'free'
+      paintJoinMode()
+      if (roomJoinMode === 'approval' && typeof callJoinRequests === 'function') {
+        requestsSection.hidden = false
+        await refreshRequests()
+        if (!closed) startRequestsPolling()
+      } else {
+        requestsSection.hidden = true
+      }
+    } catch {
+      /* An unreadable setting hides the sections instead of showing dead ones. */
+      joinModeSection.hidden = true
+      requestsSection.hidden = true
+    }
+  }
+
+  joinModeFree.addEventListener('click', () => {
+    void writeJoinMode('free')
+  })
+  joinModeApproval.addEventListener('click', () => {
+    void writeJoinMode('approval')
+  })
+
   /**
    * Add one member by nickname and paint the refreshed list.
    *
@@ -979,12 +1748,15 @@ export function openRoomManageDialog(options) {
 
   const modal = openModal(card, () => close())
   function close() {
+    closed = true
+    stopRequestsPolling()
     modal.close()
   }
   closeButton.addEventListener('click', () => close())
 
   titleInput.focus()
   refreshMembers().catch((err) => setHint(err && err.message ? err.message : '成员加载失败', true))
+  void loadJoinSettings()
 }
 
 /**

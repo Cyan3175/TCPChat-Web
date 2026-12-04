@@ -23,7 +23,14 @@ const pending = new Map()
 
 /** Resolve (downloading if needed) the local URL for a message's attachment. */
 export function resolveAttachment(remoteName) {
-  if (urlCache.has(remoteName)) return Promise.resolve(urlCache.get(remoteName))
+  /*
+   * A null entry records a failed download. Treat it as "not cached": otherwise
+   * a retry after the failure (the audio/voice retry controls, a room that was
+   * briefly paused) would replay the same rejection forever instead of asking
+   * the host again.
+   */
+  const cached = urlCache.get(remoteName)
+  if (cached) return Promise.resolve(cached)
   if (pending.has(remoteName)) return pending.get(remoteName)
 
   const promise = window.tcpchat.chat
@@ -122,6 +129,100 @@ function attachMenuItems(remoteName, attach, extra = []) {
     { label: `大小 ${humanSize(attach.size)}`, disabled: true },
   )
   return items
+}
+
+/* ------------------------------------------------------------------ */
+/* The per-attachment ⋮ menu                                           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Look of the attachment ⋮ button.
+ *
+ * Deliberately inline: the control is added by the renderer and must not depend
+ * on — or add to — the stylesheet, which another change may be editing at the
+ * same time. 40×40 is the smallest comfortable touch target; the circle is
+ * semi-transparent so it reads on pictures as well as on bubbles.
+ */
+const MENU_BUTTON_STYLE = {
+  width: '40px',
+  height: '40px',
+  minWidth: '40px',
+  minHeight: '40px',
+  display: 'grid',
+  placeItems: 'center',
+  padding: '0',
+  border: '0',
+  borderRadius: '50%',
+  background: 'rgb(0 0 0 / 45%)',
+  color: '#fff',
+  fontSize: '20px',
+  lineHeight: '1',
+  cursor: 'pointer',
+  flex: 'none',
+  touchAction: 'manipulation',
+  WebkitTapHighlightColor: 'transparent',
+}
+
+/**
+ * Build the ⋮ button that opens one attachment's action menu.
+ *
+ * The button owns every event it receives (pointer, click, context menu) and
+ * stops it from reaching the card underneath: a card's left click downloads it,
+ * an image's opens the lightbox and a video's starts playback, so an unstopped
+ * tap on the menu would do all of that before the menu even appeared.
+ *
+ * On touch, pointerup opens immediately (no click delay), with a movement/time
+ * gate so a scroll gesture that happens to start on the button does not open the
+ * menu; the compatibility click after a tap is swallowed by the debounce. A
+ * keyboard Enter only fires click and still works, and a right-click opens the
+ * same menu.
+ *
+ * @param {string} remoteName
+ * @param {object} attach
+ * @param {(items: object[], event: object) => void} openMenu
+ * @param {object} [style] extra inline styles (placement, e.g. absolute)
+ */
+function attachMenuButton(remoteName, attach, openMenu, style = {}) {
+  const button = h('button', {
+    class: 'attach-menu-btn',
+    type: 'button',
+    title: '更多操作',
+    'aria-label': '附件更多操作',
+    text: '⋮',
+    style: { ...MENU_BUTTON_STYLE, ...style },
+  })
+  let down = null
+  let lastOpened = 0
+  const open = (event) => {
+    event.preventDefault()
+    event.stopPropagation()
+    /* One tap can deliver pointerup and then click; opening twice would make the
+       menu close and reopen, which looks like a broken button. */
+    const now = performance.now()
+    if (now - lastOpened < 400) return
+    lastOpened = now
+    const rect = button.getBoundingClientRect()
+    openMenu(attachMenuItems(remoteName, attach), {
+      clientX: rect.left + rect.width / 2,
+      clientY: rect.bottom + 2,
+    })
+  }
+  button.addEventListener('pointerdown', (event) => {
+    event.stopPropagation()
+    down = { x: event.clientX, y: event.clientY, at: performance.now() }
+  })
+  button.addEventListener('pointerup', (event) => {
+    event.stopPropagation()
+    const press = down
+    down = null
+    if (!press) return
+    const moved = Math.hypot(event.clientX - press.x, event.clientY - press.y)
+    if (moved > 12 || performance.now() - press.at > 800) return
+    open(event)
+  })
+  button.addEventListener('click', open)
+  button.addEventListener('contextmenu', open)
+  return button
 }
 
 /** Whether the parallel downloader is offered for this attachment here. */
@@ -223,6 +324,21 @@ export function renderAttachment(attach, remoteName, openMenu) {
     const box = lazyBox('attach-progress', '正在加载图片…')
     return lazy(box, async () => {
       const url = await resolveAttachment(remoteName)
+      /*
+       * The ⋮ button needs a positioned ancestor. The wrapper sizes itself to the
+       * picture (fit-content, capped at the bubble's width), so the image keeps
+       * its .attach-image class, its 340px cap and its own click-to-zoom, and the
+       * bubble layout is unchanged.
+       */
+      const wrap = h('span', {
+        style: {
+          position: 'relative',
+          display: 'block',
+          width: 'fit-content',
+          maxWidth: '100%',
+          lineHeight: '0',
+        },
+      })
       const img = h('img', {
         class: 'attach-image',
         alt: name,
@@ -239,10 +355,11 @@ export function renderAttachment(attach, remoteName, openMenu) {
         },
         onerror: () => {
           invalidateAttachment(remoteName)
-          box.replaceWith(h('div', { class: 'caption', text: '图片加载失败' }))
+          wrap.replaceWith(h('div', { class: 'caption', text: '图片加载失败' }))
         },
       })
-      box.replaceWith(img)
+      wrap.append(img, attachMenuButton(remoteName, attach, openMenu, { position: 'absolute', top: '6px', right: '6px' }))
+      box.replaceWith(wrap)
     })
   }
 
@@ -289,7 +406,8 @@ export function renderAttachment(attach, remoteName, openMenu) {
           video.play().catch(() => {})
         },
       })
-      wrap.append(video, badge)
+      const menu = attachMenuButton(remoteName, attach, openMenu, { position: 'absolute', top: '8px', right: '8px' })
+      wrap.append(video, badge, menu)
       box.replaceWith(wrap)
     })
   }
@@ -301,22 +419,105 @@ export function renderAttachment(attach, remoteName, openMenu) {
   if (kind === KIND_AUDIO) {
     const box = lazyBox('attach-progress', '正在加载音频…')
     return lazy(box, async () => {
-      const url = await resolveAttachment(remoteName)
-      const row = h('div', { class: 'attach-audio' }, [
-        h('span', { text: '🎵' }),
-        h('audio', {
+      let url = await resolveAttachment(remoteName)
+      const icon = h('span', { text: '🎵' })
+      const row = h('div', { class: 'attach-audio' })
+      let audio = null
+      let failed = false
+      let stallTimer = null
+
+      const clearStall = () => {
+        if (stallTimer) clearTimeout(stallTimer)
+        stallTimer = null
+      }
+
+      /* Shown instead of the player when the bytes cannot be fetched or decoded;
+         it is itself the retry control. A caption class keeps its look the same
+         as the other attachment fallbacks, and tapping it re-resolves the file
+         (the failure is not cached, see resolveAttachment). */
+      const fallback = h('button', {
+        class: 'caption',
+        type: 'button',
+        text: '音频无法播放，点此重试',
+        style: {
+          border: '0',
+          background: 'transparent',
+          color: 'inherit',
+          padding: '4px 0',
+          minHeight: '40px',
+          font: 'inherit',
+          textAlign: 'left',
+          cursor: 'pointer',
+          touchAction: 'manipulation',
+        },
+        onclick: () => void retry(),
+      })
+
+      const buildPlayer = () => {
+        const el = h('audio', {
           src: url,
           controls: true,
+          playsinline: true,
           preload: 'metadata',
           oncontextmenu: (event) => {
             event.preventDefault()
-          // The bubble underneath listens for contextmenu too: without this the
-          // attachment menu opens and is instantly replaced by the message menu.
-          event.stopPropagation()
+            // The bubble underneath listens for contextmenu too: without this the
+            // attachment menu opens and is instantly replaced by the message menu.
+            event.stopPropagation()
             openMenu(attachMenuItems(remoteName, attach), event)
           },
-        }),
-      ])
+        })
+        el.addEventListener('error', () => fail('音频无法播放，点此重试'))
+        /*
+         * A stall while a play request is outstanding (buffering, a rate-shaped
+         * route, a dropped range) would otherwise look like a dead player. Only a
+         * long stall replaces the player, so a momentary hiccup does not throw
+         * away a file that is about to start.
+         */
+        el.addEventListener('stalled', () => {
+          if (el.paused || failed) return
+          clearStall()
+          stallTimer = setTimeout(() => {
+            stallTimer = null
+            if (!failed && !el.paused && el.readyState < 3) fail('音频加载超时，点此重试')
+          }, 12000)
+        })
+        el.addEventListener('playing', clearStall)
+        el.addEventListener('canplay', clearStall)
+        el.addEventListener('timeupdate', clearStall)
+        return el
+      }
+
+      const fail = (message) => {
+        if (failed) return
+        failed = true
+        clearStall()
+        if (audio) audio.remove()
+        audio = null
+        if (!fallback.isConnected) {
+          fallback.textContent = message
+          row.insertBefore(fallback, menuButton)
+        }
+      }
+
+      const retry = async () => {
+        fallback.textContent = '正在重新加载…'
+        invalidateAttachment(remoteName)
+        try {
+          url = await resolveAttachment(remoteName)
+        } catch (err) {
+          fallback.textContent = err.message || '音频不可用'
+          return
+        }
+        failed = false
+        fallback.remove()
+        audio = buildPlayer()
+        row.insertBefore(audio, menuButton)
+      }
+
+      audio = buildPlayer()
+      const menuButton = attachMenuButton(remoteName, attach, openMenu, { alignSelf: 'center' })
+      row.append(icon, audio, menuButton)
       box.replaceWith(row)
     })
   }
@@ -327,6 +528,9 @@ export function renderAttachment(attach, remoteName, openMenu) {
     {
       class: 'file-card',
       title: name,
+      /* The ⋮ menu needs a positioned ancestor; the reserved right padding keeps
+         the button off the file name instead of covering its tail. */
+      style: { position: 'relative', paddingRight: '44px' },
       /* Large files on a browser with the File System Access API use the
          parallel downloader (one stream can crawl on long routes); everything
          else keeps the browser-native download. The context menu always offers
@@ -347,6 +551,12 @@ export function renderAttachment(attach, remoteName, openMenu) {
         h('div', { class: 'nm', text: name }),
         h('div', { class: 'sz', text: humanSize(attach.size) }),
       ]),
+      attachMenuButton(remoteName, attach, openMenu, {
+        position: 'absolute',
+        top: '50%',
+        right: '0',
+        transform: 'translateY(-50%)',
+      }),
     ],
   )
   return card
@@ -423,10 +633,47 @@ function renderVoice(attach, remoteName, openMenu) {
   )
 
   const button = h('button', { class: 'play', type: 'button', title: '播放', text: '▶' })
+  const menu = attachMenuButton(remoteName, attach, openMenu, { alignSelf: 'center' })
+
+  let stallTimer = null
+  const clearStall = () => {
+    if (stallTimer) clearTimeout(stallTimer)
+    stallTimer = null
+  }
+
+  /**
+   * Playback failed: drop the Audio object so the next tap builds a fresh one
+   * from a re-resolved URL, forget the failed download, and say so.
+   *
+   * Without dropping it a retry would call play() on the same broken source
+   * forever; without invalidating the URL the host's cached failure would be
+   * replayed (see resolveAttachment).
+   */
+  const fail = (message) => {
+    clearStall()
+    stop()
+    audio = null
+    invalidateAttachment(remoteName)
+    button.title = '播放失败，点按重试'
+    showToast(message, true)
+  }
+
+  /** A play() that never actually starts should not look like a dead button. */
+  const armStall = () => {
+    clearStall()
+    stallTimer = setTimeout(() => {
+      stallTimer = null
+      if (audio && playing && audio.currentTime === 0) {
+        audio.pause()
+        fail('语音加载较慢，请点击重试')
+      }
+    }, 12000)
+  }
 
   const stop = () => {
     playing = false
     button.textContent = '▶'
+    button.title = '播放'
     /*
      * Only give up the slot if it is still ours.
      *
@@ -444,12 +691,17 @@ function renderVoice(attach, remoteName, openMenu) {
       if (!audio) {
         const url = await resolveAttachment(remoteName)
         audio = new Audio(url)
-        audio.addEventListener('ended', stop)
-        audio.addEventListener('pause', stop)
-        audio.addEventListener('error', () => {
+        audio.addEventListener('ended', () => {
+          clearStall()
           stop()
-          showToast('语音播放失败', true)
         })
+        audio.addEventListener('pause', stop)
+        audio.addEventListener('playing', clearStall)
+        audio.addEventListener('timeupdate', clearStall)
+        audio.addEventListener('stalled', () => {
+          if (playing) armStall()
+        })
+        audio.addEventListener('error', () => fail('语音播放失败，点按重试'))
       }
       if (playing) {
         audio.pause()
@@ -463,10 +715,11 @@ function renderVoice(attach, remoteName, openMenu) {
         playing = true
         currentVoiceStop = stop
         button.textContent = '❚❚'
+        button.title = '暂停'
+        armStall()
       }
     } catch (err) {
-      stop()
-      showToast(err.message || '语音播放失败', true)
+      fail(err.message || '语音播放失败，点按重试')
     } finally {
       busy = false
     }
@@ -484,7 +737,7 @@ function renderVoice(attach, remoteName, openMenu) {
         openMenu(attachMenuItems(remoteName, attach), event)
       },
     },
-    [button, bars, h('span', { class: 'dur', text: formatDuration(attach.durationMs) })],
+    [button, bars, h('span', { class: 'dur', text: formatDuration(attach.durationMs) }), menu],
   )
 }
 

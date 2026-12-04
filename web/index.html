@@ -21,18 +21,59 @@
       content="default-src 'none'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://challenges.cloudflare.com; media-src 'self' blob:; font-src 'self'; frame-src 'self' https://challenges.cloudflare.com; worker-src 'self'; manifest-src 'self'; connect-src 'self' ws: wss: https://challenges.cloudflare.com; form-action 'none'; base-uri 'none'; object-src 'none'"
     />
     <title>TCP Chat</title>
-    <meta name="theme-color" content="#f9f8f8" />
+    <!--
+      Browser/OS chrome colour and theme.
+
+      Safari 26 stopped honouring theme-color for its bars and instead samples
+      the page's own html/body background (web.css paints it with the title bar
+      colour); Chrome, Android and older Safari still read this tag, and the
+      dark variant keeps their bars dark in dark mode. color-scheme lets the
+      system controls (scrollbars, form widgets, and the status bar's text
+      colour on iOS) follow the page rather than guessing.
+    -->
+    <meta name="theme-color" content="#ffffff" />
+    <meta name="theme-color" content="#2c2c2e" media="(prefers-color-scheme: dark)" />
+    <meta name="color-scheme" content="light dark" />
     <!-- Tab icon. The SVG is crisp at any size; the PNG/ICO are fallbacks for
          browsers and platforms that do not take SVG favicons. -->
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png" />
-    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <!--
+      iOS Home Screen icon: 180x180, square, fully opaque.
+
+      iOS applies its own rounded mask to a Home Screen icon and fills any
+      transparent area with black, so this file is not the tab icon with its
+      rounded, transparent corners: scripts/make-ios-icons.py re-cuts the
+      artwork as a full-bleed tile (same design and colours) and the same file
+      is the source of icon-192 / icon-512.
+
+      What iOS 18+ and the iOS 26 "Liquid Glass" appearance actually allow for
+      a Home Screen web app: the system derives its dark, tinted and clear/glass
+      renderings from the single icon itself. There is no web API to ship
+      separate per-appearance artwork: `media` on <link rel="apple-touch-icon">
+      is ignored by Safari, WebKit ignores manifest icons' purpose:monochrome
+      and dark-mode hints, and there is no dark/clear apple-touch-icon relation.
+      The only lever is the artwork, so it is one opaque, high-contrast, simply
+      shaped tile that survives an automatic tint or glass treatment. The
+      manifest additionally ships purpose:"monochrome" icons for platforms that
+      do consume them (Android themed icons) and for WebKit if it ever exposes
+      the appearance hooks.
+    -->
+    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
     <!-- The web app manifest: what lets a browser install the site as an app.
          On iOS it is the Home Screen install (apple-mobile-web-app-capable) that
          launches the page standalone, and standalone is a prerequisite for the
          notification permission there. -->
     <link rel="manifest" href="./manifest.webmanifest" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
+    <!--
+      The status bar stays in the system's hands: `default` is the only setting
+      that is legible in both themes (`black-translucent` forces white clock
+      text, which disappears over this app's light title bar). iOS 26 can still
+      run a web app edge to edge; web.css reserves env(safe-area-inset-top) on
+      the title bar at every width and paints the page canvas, so no unpainted
+      black band is left along the top.
+    -->
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="TCP Chat" />
 

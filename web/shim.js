@@ -144,12 +144,63 @@ const resolveKind = (kind, name, type) => {
   return byType > 0 ? byType : 1
 }
 
-/** Only [A-Za-z0-9._-], never a leading dot, and short — the server's rule too. */
-function sanitizeFileName(name) {
-  const cleaned = String(name == null ? '' : name).replace(/[^A-Za-z0-9._-]+/g, '_')
-  const capped = cleaned.length > 80 ? cleaned.slice(cleaned.length - 80) : cleaned
-  const trimmed = capped.replace(/^[.]+/, '')
-  return trimmed === '' ? 'file' : trimmed
+/**
+ * The name the chat shows and the browser saves.
+ *
+ * The Worker's `isSafeDisplayName` rule, but the client sanitises before sending
+ * so a crafted File name can never reach a saved-file dialog looking like a path:
+ * control characters (CR/LF are header-injection material), quotes, backslashes
+ * and slashes are stripped; everything else Unicode is kept — 中文, spaces,
+ * parentheses and dots are exactly what a file name may contain. The cap keeps a
+ * name readable in the chat card; the fallback keeps an empty name from becoming
+ * an unnamed attachment.
+ *
+ * @param {unknown} name
+ * @returns {string}
+ */
+function safeDisplayName(name) {
+  const cleaned = String(name == null ? '' : name)
+    .replace(/[\u0000-\u001F\u007F"\\/]+/g, '')
+    .trim()
+  const capped = cleaned.length > 120 ? cleaned.slice(0, 120) : cleaned
+  return capped === '' || capped === '.' || capped === '..' ? 'file' : capped
+}
+
+/*
+ * MIME type -> object-key extension, for a file whose name carries no usable
+ * extension (a pasted clipboard image is often just "image"). The key needs an
+ * extension because the Worker answers Content-Type from it.
+ */
+const MIME_KEY_EXTENSIONS = {
+  'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp',
+  'image/bmp': 'bmp', 'image/svg+xml': 'svg', 'image/avif': 'avif', 'image/heic': 'heic',
+  'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov', 'video/ogg': 'ogv',
+  'audio/mpeg': 'mp3', 'audio/wav': 'wav', 'audio/ogg': 'ogg', 'audio/mp4': 'm4a',
+  'audio/webm': 'weba', 'audio/aac': 'aac', 'audio/flac': 'flac',
+  'application/pdf': 'pdf', 'text/plain': 'txt', 'application/json': 'json',
+  'application/zip': 'zip',
+}
+
+/**
+ * The ASCII half of an attachment's object key.
+ *
+ * The Worker stores attachment bytes under a key that may only use
+ * [A-Za-z0-9._-] — the display name can never be the key — so the key keeps a
+ * safe extension (which is also what the Worker derives Content-Type from) and
+ * nothing else. The message's attach.name is what the chat shows and what
+ * ?name= carries, so 中文名.png is stored as att_<epoch>_<hex>_png while every
+ * surface (card, download dialog, header) still says 中文名.png.
+ *
+ * @param {string} displayName
+ * @param {string} [type] MIME type, used when the name has no usable extension
+ * @returns {string}
+ */
+function objectKeyExtension(displayName, type) {
+  const ext = extensionOf(displayName)
+  if (/^[a-z0-9]{1,10}$/.test(ext)) return '.' + ext
+  const mime = String(type || '').split(';')[0].trim().toLowerCase()
+  const derived = MIME_KEY_EXTENSIONS[mime]
+  return derived ? '.' + derived : '.bin'
 }
 
 const randomHex = (bytes) => {
@@ -216,6 +267,16 @@ let session = null
 /** The account's rooms, exactly as GET /api/rooms listed them. */
 let rooms = []
 
+/**
+ * Join applications this page submitted (or learned about), by room id.
+ *
+ * An approval room answers /api/rooms/add with {pending:true} and no token, so
+ * the room cannot be listed in the sidebar; this is what lets the client say
+ * "waiting for approval" without asking the server again. rooms.joinStatus()
+ * refreshes and updates it.
+ */
+const pendingJoins = new Map()
+
 /** The room the chat pane is showing, or '' when there is none yet. */
 let activeRoom = ''
 
@@ -246,6 +307,30 @@ let roomSwitching = false
  */
 let roomEpoch = 0
 
+/**
+ * New-member history gating for the open room.
+ *
+ * The Worker filters the log to the rows newer than the membership's join
+ * watermark and says so additively (historyGated/hiddenCount on state, hello and
+ * open/add answers); the client only draws the hint that explains the gap. An
+ * owner or a global admin is never gated by the server, and the hint is hidden
+ * for them anyway. `historyHintDismissed` is per room entry: switching rooms (or
+ * re-entering one) brings the hint back, dismissing it only silences this visit.
+ */
+let historyGated = false
+let historyHidden = 0
+let historyHintDismissed = false
+
+/** The id of the injected hint bar; the element is created here, not in HTML. */
+const HISTORY_HINT_ID = 'web-history-hint'
+
+/**
+ * Recent pages per room, so a switch back can paint the room before the open
+ * answers. Bounded: the browser should not hold every room's history forever.
+ */
+const ROOM_PAGE_CACHE_LIMIT = 6
+const roomPageCache = new Map()
+
 /** The account token, and the room token, are both memory-only. */
 function sessionToken() {
   return session ? session.token : ''
@@ -253,6 +338,9 @@ function sessionToken() {
 
 function setSession(next) {
   roomEpoch += 1
+  /* A new room session: an upload that was still running belongs to the room
+     being replaced, so it must not finish and post its message here. */
+  abortCurrentUpload()
   /* A new room token invalidates every attachment URL the viewers hold. */
   clearAttachmentUrls()
   session = next && next.token
@@ -268,6 +356,7 @@ function setSession(next) {
 
 function clearSession() {
   roomEpoch += 1
+  abortCurrentUpload()
   session = null
   /* The next account has its own room, so the old room's quota state is not
      carried over; enabled by default until the next status read. */
@@ -296,6 +385,9 @@ function permissionsSnapshot() {
 /** Tell the renderer and the title bar that the open room's powers changed. */
 function emitPermissions() {
   emit('permissions-changed', permissionsSnapshot())
+  /* The gating hint is a member-only notice; an owner/admin flag landing after
+     the page must remove it (and a demotion can bring it back). */
+  renderHistoryHint()
 }
 
 /* ------------------------------------------------------------------ */
@@ -408,6 +500,17 @@ function sortAndStore() {
   })
 }
 
+/**
+ * Turn one stored/wire message into the object the renderer draws.
+ *
+ * The shape is built explicitly and is the full set of fields the renderer may
+ * see. Deliberately absent: pending/status. The desktop host's optimistic send
+ * marked a local echo with `pending: true` and the renderer draws 发送中… for it;
+ * the web bridge never does an optimistic send (the message appears when the
+ * server broadcasts it), so a web message must never carry that flag — including
+ * one restored from a row written by an older client that did. The renderer's
+ * render key also ignores the flag (fixed upstream separately).
+ */
 function internalFromWire(wire, remoteName) {
   return {
     v: Number(wire.v) || 1,
@@ -480,10 +583,37 @@ function authHeaders(extra) {
   return headers
 }
 
+/**
+ * One JSON API request, with an abort-based timeout.
+ *
+ * A stalled connection used to leave an action (and often the composer's 发送中
+ * state) waiting forever: fetch has no default timeout. Every JSON call now
+ * fails within JSON_TIMEOUT_MS with a readable Chinese error, so the caller's
+ * catch/finally can re-enable its UI.
+ *
+ * @param {string} path
+ * @param {RequestInit} [options]
+ * @returns {Promise<any>}
+ */
 async function apiJson(path, options) {
   const opts = Object.assign({}, options || {})
   opts.headers = authHeaders(opts.headers)
-  const response = await fetch(path, opts)
+  const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : JSON_TIMEOUT_MS
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  opts.signal = controller.signal
+  delete opts.timeoutMs
+  let response
+  try {
+    response = await fetch(path, opts)
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw Object.assign(new Error('请求超时，请检查网络后重试'), { name: 'TimeoutError', timeout: true })
+    }
+    throw err
+  } finally {
+    clearTimeout(timer)
+  }
   let body = null
   try {
     body = await response.json()
@@ -519,22 +649,33 @@ async function apiJson(path, options) {
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 
 /**
- * Size of one chunk for files above the single-request body ceiling. Each
- * chunk is a separate PUT and must stay comfortably under Cloudflare's
- * request-body limit (25 MiB), and above R2 multipart's 5 MiB minimum part
- * size. 10 MiB satisfies both and keeps the part count reasonable.
+ * Size of one multipart part. R2 requires every part except the last to be at
+ * least 5 MiB; the Worker gets `partCount` in /upload/init, which is what makes a
+ * short final part legal. 5 MiB stays well under Cloudflare's request-body
+ * ceiling and keeps a phone's per-PUT memory small.
  */
-const UPLOAD_CHUNK_BYTES = 10 * 1024 * 1024
+const UPLOAD_CHUNK_BYTES = 5 * 1024 * 1024
 
-/** R2 multipart's minimum part size; the client keeps every part at or above it. */
-const MPU_MIN_PART_BYTES = 5 * 1024 * 1024
+/** R2 multipart's minimum part size, written down where the part size is chosen. */
+/* (A part is UPLOAD_CHUNK_BYTES = 5 MiB, the R2 minimum; the Worker gets
+   `partCount` so a short final part is legal.) */
 
 /**
- * Files up to this size still travel as one PUT (Cloudflare's request-body
- * ceiling). Anything above it is split into chunks. Keeps the client's split
- * point aligned with the Worker's buffered-upload ceiling.
+ * Files above this size are uploaded as R2 multipart even though one PUT could
+ * still carry them: a single 25 MiB buffered PUT is the path that made Safari
+ * look frozen, and multipart is resumable per part. Smaller files keep the one
+ * durable deduped PUT (the e2e suites assert exactly one PUT for them).
  */
-const SINGLE_REQUEST_MAX_BYTES = 25 * 1024 * 1024
+const MULTIPART_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024
+
+/** A JSON API call that has not answered by then is reported as a timeout. */
+const JSON_TIMEOUT_MS = 20000
+
+/** One upload part that has not finished by then is reported as a timeout. */
+const UPLOAD_TIMEOUT_MS = 120000
+
+/** How often an upload progress callback may fire, at most (Safari layout storms). */
+const UPLOAD_PROGRESS_INTERVAL_MS = 250
 
 /**
  * Human size for an upload refusal, rounded UP to one decimal: 100 MiB + 1 byte
@@ -560,16 +701,79 @@ function uploadLimitText(bytes) {
   return `${Math.trunc(n)} B`
 }
 
+/** The error shape the upload paths use for "the user cancelled this". */
+function abortError(message) {
+  const err = new Error(message || '已取消发送')
+  err.name = 'AbortError'
+  err.canceled = true
+  return err
+}
+
+/** Detach an abort listener once the request settled. */
+function detachAbort(signal, listener) {
+  if (!signal || !listener) return
+  try {
+    signal.removeEventListener('abort', listener)
+  } catch {
+    /* an already-aborted controller has no listeners left */
+  }
+}
+
 /**
  * PUT a body over XMLHttpRequest so the caller gets upload progress and speed.
  *
  * `fetch` cannot report the progress of a streaming body, so uploads go through
  * XHR here. `onProgress(loaded, total, speedBytesPerSec)` is called as bytes
  * move; `onProgress` may be omitted for callers that do not need it.
+ *
+ * `options.signal` cancels the request (rejecting with the AbortError shape), and
+ * `options.timeoutMs` bounds it so a stalled connection cannot leave the
+ * composer's 发送中 state up forever.
+ *
+ * @param {string} url
+ * @param {Blob|File|string} body
+ * @param {Record<string,string>} headers
+ * @param {((loaded: number, total: number, speed: number) => void)|null} onProgress
+ * @param {{signal?: AbortSignal, timeoutMs?: number}} [options]
+ * @returns {Promise<{status: number, body: any}>}
  */
-function xhrPut(url, body, headers, onProgress) {
+function xhrPut(url, body, headers, onProgress, options) {
+  const opts = options || {}
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
+    let settled = false
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      detachAbort(opts.signal, onAbort)
+      fn(value)
+    }
+    const onAbort = () => {
+      try {
+        xhr.abort()
+      } catch {
+        /* already finished */
+      }
+      finish(reject, abortError())
+    }
+    const timer = opts.timeoutMs
+      ? setTimeout(() => {
+          try {
+            xhr.abort()
+          } catch {
+            /* already finished */
+          }
+          finish(reject, Object.assign(new Error('上传超时，请检查网络后重试'), { name: 'TimeoutError', timeout: true }))
+        }, opts.timeoutMs)
+      : null
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        finish(reject, abortError())
+        return
+      }
+      opts.signal.addEventListener('abort', onAbort, { once: true })
+    }
     xhr.open('PUT', url, true)
     for (const key of Object.keys(headers || {})) xhr.setRequestHeader(key, headers[key])
     let lastLoaded = 0
@@ -586,15 +790,16 @@ function xhrPut(url, body, headers, onProgress) {
       }
     }
     xhr.onload = () => {
-      let body = null
+      let parsed = null
       try {
-        body = JSON.parse(xhr.responseText)
+        parsed = JSON.parse(xhr.responseText)
       } catch {
-        body = null
+        parsed = null
       }
-      resolve({ status: xhr.status, body })
+      finish(resolve, { status: xhr.status, body: parsed })
     }
-    xhr.onerror = () => reject(new Error('网络错误，上传失败'))
+    xhr.onerror = () => finish(reject, new Error('网络错误，上传失败'))
+    xhr.onabort = () => finish(reject, abortError())
     xhr.send(body)
   })
 }
@@ -615,23 +820,213 @@ function xhrPut(url, body, headers, onProgress) {
  * view (a string is not an array-like object to the typed-array constructor), so
  * every fetched attachment used to come out as an empty Blob — the "下载下来是
  * 0 B" bug.
+ *
+ * @param {string} url
+ * @param {Record<string,string>} headers
+ * @param {{timeoutMs?: number}} [options]
  */
-function xhrGet(url, headers) {
+function xhrGet(url, headers, options) {
+  const opts = options || {}
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
+    let settled = false
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      fn(value)
+    }
+    const timer = opts.timeoutMs
+      ? setTimeout(() => {
+          try {
+            xhr.abort()
+          } catch {
+            /* already finished */
+          }
+          finish(reject, Object.assign(new Error('下载超时，请检查网络后重试'), { name: 'TimeoutError', timeout: true }))
+        }, opts.timeoutMs)
+      : null
     xhr.open('GET', url, true)
     xhr.responseType = 'arraybuffer'
     for (const key of Object.keys(headers || {})) xhr.setRequestHeader(key, headers[key])
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
-        resolve({ status: xhr.status, arrayBuffer: xhr.response })
+        finish(resolve, { status: xhr.status, arrayBuffer: xhr.response })
       } else {
-        reject(Object.assign(new Error('HTTP ' + xhr.status), { status: xhr.status }))
+        finish(reject, Object.assign(new Error('HTTP ' + xhr.status), { status: xhr.status }))
       }
     }
-    xhr.onerror = () => reject(new Error('网络错误，下载失败'))
+    xhr.onerror = () => finish(reject, new Error('网络错误，下载失败'))
+    xhr.onabort = () => finish(reject, abortError('下载已取消'))
     xhr.send()
   })
+}
+
+/* ------------------------------------------------------------------ */
+/* Uploads — one cancellable upload at a time                          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The upload the user can cancel, and the room it belongs to.
+ *
+ * sendFiles uploads one file at a time (the composer's progress toast names the
+ * file), so there is never more than one live upload. It is remembered here for
+ * two reasons: chat.cancelSendFiles() aborts exactly this one, and a room switch
+ * aborts it too — a file upload that finishes after the pane moved to another
+ * room must never post its message there.
+ *
+ * Shape: { controller, roomEpoch, uploadId, path, kind, token, deduped, mode }.
+ */
+let currentUpload = null
+
+/** Start tracking one file upload; returns the record its flow reads. */
+function beginUpload(details) {
+  const record = {
+    controller: new AbortController(),
+    roomEpoch,
+    uploadId: '',
+    path: '',
+    kind: 1,
+    token: sessionToken(),
+    deduped: false,
+    mode: 'single',
+    ...(details || {}),
+  }
+  currentUpload = record
+  return record
+}
+
+/** Stop tracking a finished upload (only if it is still the current one). */
+function endUpload(record) {
+  if (currentUpload === record) currentUpload = null
+}
+
+/** Is this upload no longer allowed to continue? */
+function uploadIsStale(record) {
+  return Boolean(record && (record.controller.signal.aborted || record.roomEpoch !== roomEpoch))
+}
+
+/**
+ * Abort the live upload, if any.
+ *
+ * The abort rejects whatever request is in flight; its own flow does the cleanup
+ * (multipart abort request, deleting a PUT that succeeded before the cancel was
+ * seen). Called by chat.cancelSendFiles(), a room switch and beforeunload.
+ *
+ * @returns {object|null} the aborted record
+ */
+function abortCurrentUpload() {
+  const record = currentUpload
+  if (!record) return null
+  currentUpload = null
+  try {
+    record.controller.abort()
+  } catch {
+    /* already aborted */
+  }
+  return record
+}
+
+/**
+ * Best-effort remove an object uploaded for a message that will never be posted.
+ *
+ * Only ever called for an object this page's PUT stored itself (never for a
+ * deduplicated answer, whose bytes belong to another message). `token` is the
+ * room token captured when the upload started: after a room switch the current
+ * session is a different room, but the old one is normally still live for this
+ * one delete. The request is keepalive so a page unload does not lose it.
+ *
+ * @param {string} path object key
+ * @param {string} token room token the upload started with
+ * @param {{keepalive?: boolean}} [options]
+ */
+function discardUploadedAttachment(path, token, options) {
+  if (typeof path !== 'string' || path === '') return
+  try {
+    void fetch('/api/files/' + encodeURIComponent(path), {
+      method: 'DELETE',
+      headers: token ? { Authorization: 'Bearer ' + token } : {},
+      keepalive: Boolean(options && options.keepalive),
+    }).catch(() => {})
+  } catch {
+    /* best effort: the ledger overcounts rather than leaking forever */
+  }
+}
+
+/**
+ * Coalesce upload progress to a human-visible rate.
+ *
+ * Safari re-layouts its progress UI per callback; an upload calling back every
+ * few hundred bytes made a large file look hung. The wrapper passes the latest
+ * values at most every UPLOAD_PROGRESS_INTERVAL_MS, always passes the last one
+ * (loaded === total), and `flush()` guarantees a final 100% report even when the
+ * upload finished between ticks.
+ *
+ * @param {(loaded: number, total: number, speed: number) => void} onProgress
+ * @returns {{report: Function, flush: Function}}
+ */
+function throttledProgress(onProgress) {
+  if (typeof onProgress !== 'function') {
+    return { report: () => {}, flush: () => {} }
+  }
+  let lastAt = 0
+  let pending = null
+  const emit = (values) => {
+    lastAt = performance.now()
+    pending = null
+    try {
+      onProgress(values[0], values[1], values[2])
+    } catch {
+      /* the caller's UI must not break the upload */
+    }
+  }
+  return {
+    report(loaded, total, speed) {
+      pending = [loaded, total, speed]
+      const now = performance.now()
+      const done = Number.isFinite(total) && total > 0 && loaded >= total
+      if (done || now - lastAt >= UPLOAD_PROGRESS_INTERVAL_MS) emit(pending)
+    },
+    flush() {
+      if (pending) emit(pending)
+    },
+  }
+}
+
+/** The multipart parts of one upload, at the fixed part size. */
+function uploadPartsOf(total) {
+  const parts = []
+  for (let offset = 0; offset < total; offset += UPLOAD_CHUNK_BYTES) {
+    parts.push({ start: offset, end: Math.min(offset + UPLOAD_CHUNK_BYTES, total) })
+  }
+  return parts
+}
+
+/** How many multipart parts may be in flight at once (iOS is more conservative). */
+function uploadPartConcurrency() {
+  return isIosWebKit() ? 2 : 3
+}
+
+/**
+ * Should this file use R2 multipart?
+ *
+ * Large files, and Safari/WebKit (which has no File System Access API and whose
+ * single-PUT path made big uploads look frozen), go multipart. Everything else
+ * keeps the one durable deduped PUT.
+ *
+ * @param {Blob|File} file
+ * @returns {boolean}
+ */
+function prefersMultipartUpload(file) {
+  const size = Number(file && file.size) || 0
+  if (size > MULTIPART_UPLOAD_THRESHOLD_BYTES) return true
+  if (size <= 0) return false
+  if (typeof window.showSaveFilePicker === 'function' || typeof window.showDirectoryPicker === 'function') {
+    return false
+  }
+  const ua = String(navigator.userAgent || '')
+  const webkit = isIosWebKit() || (/AppleWebKit\//.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR/.test(ua))
+  return webkit
 }
 
 function defaultFilesState() {
@@ -928,6 +1323,11 @@ async function handleFrame(frame) {
        already in the voice call. */
     setPresence(frame.presence)
     setCallMembers(frame.call)
+    /* A hello is also a gating answer: the room object filters its seed to what
+       this member may see and counts the hidden rows. The open response normally
+       told us already; a reconnect hello re-confirms it (and a room that grew
+       new hidden history for a fresh member cannot drift). */
+    setHistoryGating(frame.historyGated === true, frame.hiddenCount)
     if (hadCursor && frame.hasMore === true) {
       /* The page was away long enough that more than one seed page arrived;
          re-read the history so the middle of the gap is not lost. */
@@ -980,6 +1380,93 @@ function removeLocal(remoteName) {
 }
 
 /**
+ * A deterministic signature of one message for the room-page cache.
+ *
+ * Used both on wire pages (open/state answers) and on the in-memory store, so it
+ * must read fields both shapes have: internalFromWire copies everything the
+ * renderer draws and drops server-only extras.
+ */
+function messageSignature(message) {
+  const attach = message && message.attach ? message.attach : null
+  /* A wire page (open/state answers) carries a message's id but not its remote
+     file name; the store adds the file name while ingesting. Use the same
+     derivation for both shapes or every cached page would look different. */
+  const remoteName = message
+    ? typeof message.remoteName === 'string' && message.remoteName !== ''
+      ? message.remoteName
+      : typeof message.id === 'string' && message.id !== ''
+        ? 'msg_' + message.id + '.json'
+        : ''
+    : ''
+  return [
+    remoteName,
+    message && typeof message.from === 'string' ? message.from : '',
+    message && typeof message.time === 'string' ? message.time : '',
+    message && typeof message.text === 'string' ? message.text : '',
+    message && typeof message.quote === 'string' ? message.quote : '',
+    attach
+      ? [
+          typeof attach.name === 'string' ? attach.name : '',
+          typeof attach.path === 'string' ? attach.path : '',
+          Number(attach.size) || 0,
+          Number(attach.kind) || 1,
+          /* A wire attachment names the voice duration `dur`; the in-memory
+             shape the shim draws uses durationMs. Both signatures must agree. */
+          Number(attach.durationMs) || Number(attach.dur) || 0,
+        ]
+      : null,
+  ]
+}
+
+/** A signature of one page (messages + hasMore + gating) for the switch-back skip. */
+function pageSignatureOf(page) {
+  const messages = Array.isArray(page && page.messages) ? page.messages : []
+  return JSON.stringify([
+    Boolean(page && page.hasMore === true),
+    Boolean(page && page.historyGated === true),
+    Number(page && page.hiddenCount) || 0,
+    messages.map(messageSignature),
+  ])
+}
+
+/** The signature of what the store is currently drawing. */
+function storeSignature() {
+  return pageSignatureOf({
+    messages: ordered,
+    hasMore,
+    historyGated,
+    hiddenCount: historyHidden,
+  })
+}
+
+/** Keep one room's drawn page for an instant paint when the user comes back. */
+function cacheRoomPage(roomId, signature) {
+  if (!roomId || botMode) return
+  roomPageCache.delete(roomId)
+  roomPageCache.set(roomId, {
+    messages: ordered.slice(),
+    hasMore,
+    serverTime: lastSync,
+    historySeq,
+    gated: historyGated,
+    hidden: historyHidden,
+    signature: typeof signature === 'string' ? signature : storeSignature(),
+  })
+  while (roomPageCache.size > ROOM_PAGE_CACHE_LIMIT) {
+    const oldest = roomPageCache.keys().next().value
+    if (oldest === undefined || oldest === activeRoom) break
+    roomPageCache.delete(oldest)
+  }
+}
+
+/** Snapshot the open room's page before the pane is handed to another room. */
+function rememberActiveRoom() {
+  if (!activeRoom || botMode) return
+  if (!session) return
+  cacheRoomPage(activeRoom, storeSignature())
+}
+
+/**
  * Replace the store with one history page and tell the renderer once.
  *
  * The page may come from GET /api/state or straight from the open that issued
@@ -991,6 +1478,7 @@ function removeLocal(remoteName) {
  * than the page and must not be dropped by the replacement.
  */
 function applyHistoryPage(payload) {
+  const signature = pageSignatureOf(payload)
   const inFlight = new Map(byRemoteName)
   byRemoteName.clear()
   /* ordered is derived state, and the only thing that rebuilds it is
@@ -1010,6 +1498,11 @@ function applyHistoryPage(payload) {
   sortAndStore()
   hasMore = Boolean(payload.hasMore)
   lastSync = payload.serverTime || new Date().toISOString()
+  /* The Worker's gating answer rides on whatever page came in: /api/state
+     carries historyGated/hiddenCount, an open/add answer carries the same
+     information as messagesHistoryGated/messagesHidden (normalised by
+     pageInOpenResponse). The hint is drawn from this, never from a second call. */
+  setHistoryGating(payload.historyGated === true, payload.hiddenCount)
   /* One event for the whole page: the renderer swaps its list in a single
      render. Replaying message-added per row would re-run Markdown, KaTeX and
      highlighting for every message of a 500-row page, which is exactly what a
@@ -1018,15 +1511,26 @@ function applyHistoryPage(payload) {
   emit('synced', lastSync)
   statusText = '已同步 ' + ordered.length + ' 条'
   emit('status', statusText)
+  cacheRoomPage(activeRoom, signature)
 }
 
-/** The page an open response carried, or null when the client must fetch it. */
+/**
+ * The page an open/add response carried, or null when the client must fetch it.
+ *
+ * The gating answer rides under different names on a page (`historyGated` /
+ * `hiddenCount`, as /api/state answers) than on an open/add response
+ * (`messagesHistoryGated` / `messagesHidden`, so an old client never mistakes
+ * them for message fields). Normalising here is what lets both pages go through
+ * applyHistoryPage and its one hint-updating path.
+ */
 function pageInOpenResponse(opened) {
   if (!opened || !Array.isArray(opened.messages)) return null
   return {
     messages: opened.messages,
     hasMore: opened.messagesHasMore === true,
     serverTime: typeof opened.serverTime === 'string' ? opened.serverTime : null,
+    historyGated: opened.messagesHistoryGated === true,
+    hiddenCount: Number(opened.messagesHidden) > 0 ? Number(opened.messagesHidden) : 0,
   }
 }
 
@@ -1051,7 +1555,22 @@ function newMessageId() {
   return Date.now() + '_' + randomHex(4)
 }
 
-async function postMessage(text, quote, attach) {
+/**
+ * POST one message into the open room and draw it locally.
+ *
+ * `options.expectedEpoch` is what keeps a send that started in one room from
+ * landing in the next: a room switch bumps roomEpoch, and a stale send is
+ * refused here even if its upload finished just before the switch.
+ *
+ * @param {string} text
+ * @param {string|null} quote
+ * @param {object|null} attach
+ * @param {{expectedEpoch?: number}} [options]
+ * @returns {Promise<{ok: boolean, message: object}>}
+ */
+async function postMessage(text, quote, attach, options) {
+  const opts = options || {}
+  if (Number.isFinite(opts.expectedEpoch) && opts.expectedEpoch !== roomEpoch) throw abortError()
   const id = newMessageId()
   const remoteName = 'msg_' + id + '.json'
   const time = new Date().toISOString()
@@ -1072,6 +1591,10 @@ async function postMessage(text, quote, attach) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ message: wire, remoteName }),
   })
+  /* The room can have gone away while the POST was in flight (a switch, a
+     dissolve); the row then belongs to the room that just closed, so drawing it
+     in the new one would be wrong. */
+  if (Number.isFinite(opts.expectedEpoch) && opts.expectedEpoch !== roomEpoch) throw abortError()
   /* Draw it now rather than waiting for the broadcast to come back. */
   const local = internalFromWire(wire, remoteName)
   local.text = text || ''
@@ -1082,10 +1605,27 @@ async function postMessage(text, quote, attach) {
   return { ok: true, message: local }
 }
 
-async function uploadAttachment(file, kind, durationMs, onProgress) {
+/**
+ * Upload one file and return its attachment descriptor.
+ *
+ * Two names, on purpose: `name` is the Unicode display name the chat shows and
+ * the browser saves, `remoteName` is the ASCII object key the Worker stores. The
+ * key only carries the extension, so 中文名.png becomes att_<epoch>_<hex>_png and
+ * nothing on the wire ever needs a non-key name.
+ *
+ * @param {File|Blob} file
+ * @param {number} kind
+ * @param {number} durationMs
+ * @param {(loaded: number, total: number, speed: number) => void} onProgress
+ * @param {object} [record] the currentUpload record (created by sendFiles)
+ * @returns {Promise<object>} { name, path, size, kind, durationMs, deduped }
+ */
+async function uploadAttachment(file, kind, durationMs, onProgress, record) {
   if (!(file instanceof Blob)) throw new Error('文件数据无效，请重新选择要发送的文件')
-  const name = sanitizeFileName(file.name || 'file')
-  const remoteName = 'att_' + Date.now() + '_' + randomHex(3) + '_' + name
+  const upload = record || beginUpload({ kind })
+  const signal = upload.controller.signal
+  const name = safeDisplayName(file.name || 'file')
+  const remoteName = 'att_' + Date.now() + '_' + randomHex(3) + '_' + objectKeyExtension(name, file.type)
 
   /*
    * Refuse an oversized file before reading a single byte. The check is local,
@@ -1112,28 +1652,43 @@ async function uploadAttachment(file, kind, durationMs, onProgress) {
   if (filesState.available && filesState.uploadEnabled === false) {
     throw new Error('文件发送已暂停：' + (filesState.reason || 'R2 免费额度接近上限'))
   }
+  if (uploadIsStale(upload)) throw abortError()
 
   /*
-   * Above Cloudflare's request-body ceiling (25 MiB) the whole file cannot go
-   * through one PUT: the edge rejects it with 413 before the Worker runs. Split
-   * it into chunks and let the Worker assemble a multipart object instead.
-   * Everything at or below the ceiling keeps the single-request, content-deduped
-   * path exactly as before.
+   * Big files, and WebKit (no File System Access API; its single-request path is
+   * what made big uploads look frozen), go as R2 multipart. Everything else
+   * keeps the one durable content-deduped PUT.
    */
-  if (Number.isFinite(file.size) && file.size > SINGLE_REQUEST_MAX_BYTES) {
-    return await uploadAttachmentChunked(file, kind, durationMs, remoteName, name, onProgress)
+  if (Number(file.size) > 0 && prefersMultipartUpload(file)) {
+    return await uploadAttachmentChunked(file, kind, durationMs, remoteName, name, onProgress, upload)
   }
 
   /*
    * Hand the File itself to XHR rather than fetch(): the browser streams it
    * from disk and XHR reports upload progress and speed.
    */
-  const response = await xhrPut(
-    '/api/files/' + encodeURIComponent(remoteName),
-    file,
-    authHeaders({ 'Content-Type': 'application/octet-stream' }),
-    onProgress,
-  )
+  const token = upload.token || sessionToken()
+  /* Remember the key before the PUT starts: a cancel/unload during the request
+     needs it to remove an object that may have been stored anyway. */
+  upload.path = remoteName
+  let response
+  try {
+    response = await xhrPut(
+      '/api/files/' + encodeURIComponent(remoteName),
+      file,
+      authHeaders({ 'Content-Type': 'application/octet-stream' }),
+      onProgress,
+      { signal, timeoutMs: UPLOAD_TIMEOUT_MS },
+    )
+  } catch (err) {
+    /* A PUT that was cancelled or timed out may still have stored the object
+       server-side; the invented key is ours alone, so removing it is safe (a
+       deduplicated upload would have answered another object's name). */
+    if (err && (err.name === 'AbortError' || err.timeout)) {
+      discardUploadedAttachment(remoteName, token)
+    }
+    throw err
+  }
   if (response.status !== 200) {
     /* A 413 can come from the Worker (JSON, the explicit 100 MB message) or from
        Cloudflare itself when the zone's plan caps the request body (HTML, no
@@ -1156,6 +1711,14 @@ async function uploadAttachment(file, kind, durationMs, onProgress) {
   const deduped = Boolean(body && body.deduped === true)
   const path = body && typeof body.name === 'string' && body.name !== '' ? body.name : remoteName
   const size = body && Number.isSafeInteger(body.size) ? body.size : file.size
+  if (uploadIsStale(upload)) {
+    /* The PUT landed, but the send was cancelled while it flew (or the room
+       changed): remove the object we stored so the ledger does not count bytes
+       no message references. A deduped answer's bytes belong to another message
+       and must never be deleted. */
+    if (!deduped) discardUploadedAttachment(path, token)
+    throw abortError()
+  }
   return {
     name,
     path,
@@ -1167,74 +1730,100 @@ async function uploadAttachment(file, kind, durationMs, onProgress) {
 }
 
 /**
- * Upload a file larger than the single-request body ceiling as R2 multipart.
+ * Upload one file as R2 multipart, parts in flight concurrently.
  *
- * Flow: init (the Worker opens the multipart upload), then one PUT per chunk,
- * then complete. The part PUTs are small enough to clear the edge's body limit;
- * the Worker reassembles them into one object under the same key a single
- * upload would have used. On any failure the upload is aborted so no partial
- * multipart state (or reserved bytes) is left behind.
+ * Flow: init (the Worker opens the multipart upload; `partCount` is what lets a
+ * short final part pass), then N part PUTs concurrently (3 at a time, 2 on
+ * iOS — the Worker's ledger serialises writes, so keeping the number small keeps
+ * the completes in order without queueing a phone's memory), then one complete.
+ * On cancellation or failure the upload is aborted so no partial multipart state
+ * or reserved bytes are left behind, and an object that was completed by a send
+ * that then turned stale is deleted.
+ *
+ * @param {File|Blob} file
+ * @param {number} kind
+ * @param {number} durationMs
+ * @param {string} remoteName ASCII object key
+ * @param {string} name Unicode display name
+ * @param {(loaded: number, total: number, speed: number) => void} onProgress
+ * @param {object} upload the currentUpload record
+ * @returns {Promise<object>}
  */
-async function uploadAttachmentChunked(file, kind, durationMs, remoteName, name, onProgress) {
+async function uploadAttachmentChunked(file, kind, durationMs, remoteName, name, onProgress, upload) {
+  const record = upload || beginUpload({ kind })
+  const signal = record.controller.signal
+  const token = record.token || sessionToken()
+  const total = Number.isFinite(file.size) ? file.size : 0
+  const parts = uploadPartsOf(total)
+  if (parts.length === 0) throw new Error('文件数据无效，请重新选择要发送的文件')
   let uploadId = ''
-  const parts = []
   try {
     const init = await apiJson('/api/files/upload/init', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: remoteName, size: file.size }),
+      body: JSON.stringify({ name: remoteName, size: total, partCount: parts.length }),
     })
     uploadId = init && typeof init.uploadId === 'string' ? init.uploadId : ''
     if (!uploadId) throw new Error('服务器开小差了，请重试')
+    record.uploadId = uploadId
+    record.mode = 'multipart'
+    record.path = remoteName
 
-    const total = Number.isFinite(file.size) ? file.size : 0
-    /* R2 requires every part except the last to be at least 5 MiB. With a fixed
-       10 MiB chunk the last part can fall below that for some file sizes, which
-       the server rejects. Shrink the chunk so the final part still reaches the
-       minimum, keeping every part at or above 5 MiB (and under the body limit). */
-    let chunkSize = UPLOAD_CHUNK_BYTES
-    if (total > MPU_MIN_PART_BYTES) {
-      const partCount = Math.ceil(total / UPLOAD_CHUNK_BYTES)
-      const lastSize = total - UPLOAD_CHUNK_BYTES * (partCount - 1)
-      if (lastSize > 0 && lastSize < MPU_MIN_PART_BYTES) {
-        const adjusted = Math.floor((total - MPU_MIN_PART_BYTES) / (partCount - 1))
-        if (adjusted >= MPU_MIN_PART_BYTES && adjusted <= UPLOAD_CHUNK_BYTES) {
-          chunkSize = adjusted
+    const completed = []
+    let nextPart = 0
+    const partWorker = async () => {
+      for (;;) {
+        if (uploadIsStale(record)) throw abortError()
+        const index = nextPart
+        nextPart += 1
+        if (index >= parts.length) return
+        const part = parts[index]
+        const partNumber = index + 1
+        const chunk = file.slice(part.start, part.end)
+        const partResponse = await xhrPut(
+          '/api/files/upload/part?uploadId=' + encodeURIComponent(uploadId) + '&partNumber=' + partNumber,
+          chunk,
+          authHeaders({ 'Content-Type': 'application/octet-stream' }),
+          (loaded, partTotal, speed) => {
+            if (onProgress) onProgress(part.start + loaded, total, speed)
+          },
+          { signal, timeoutMs: UPLOAD_TIMEOUT_MS },
+        )
+        if (partResponse.status !== 200) {
+          throw new Error((partResponse.body && partResponse.body.error) || '文件发送失败')
         }
+        completed.push({
+          partNumber,
+          etag: partResponse.body && typeof partResponse.body.etag === 'string' ? partResponse.body.etag : '',
+        })
       }
     }
-    let offset = 0
-    let partNumber = 1
-    let uploaded = 0
-    while (offset < total) {
-      const end = Math.min(offset + chunkSize, total)
-      const chunk = file.slice(offset, end)
-      const partResponse = await xhrPut(
-        '/api/files/upload/part?uploadId=' + encodeURIComponent(uploadId) + '&partNumber=' + partNumber,
-        chunk,
-        authHeaders({ 'Content-Type': 'application/octet-stream' }),
-        (loaded, partTotal, speed) => {
-          if (onProgress) onProgress(uploaded + loaded, total, speed)
-        },
-      )
-      if (partResponse.status !== 200) {
-        throw new Error((partResponse.body && partResponse.body.error) || '文件发送失败')
-      }
-      parts.push({ partNumber, etag: partResponse.body && typeof partResponse.body.etag === 'string' ? partResponse.body.etag : '' })
-      uploaded += chunk.size
-      offset = end
-      partNumber += 1
-    }
+    const workers = []
+    for (let i = 0; i < Math.min(uploadPartConcurrency(), parts.length); i += 1) workers.push(partWorker())
+    await Promise.all(workers)
+    if (uploadIsStale(record)) throw abortError()
+    if (onProgress) onProgress(total, total, 0)
 
     const done = await apiJson('/api/files/upload/complete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ uploadId, name: remoteName, parts }),
+      body: JSON.stringify({
+        uploadId,
+        name: remoteName,
+        parts: completed.slice().sort((left, right) => left.partNumber - right.partNumber),
+      }),
+      timeoutMs: UPLOAD_TIMEOUT_MS,
     })
+    if (uploadIsStale(record)) {
+      /* The object exists now but the send is cancelled/meant for another room:
+         remove it rather than leaking the bytes and their ledger row. */
+      discardUploadedAttachment(remoteName, token)
+      throw abortError()
+    }
     return {
       name,
       path: done && typeof done.name === 'string' && done.name !== '' ? done.name : remoteName,
-      size: done && Number.isSafeInteger(done.size) ? done.size : file.size,
+      size: done && Number.isSafeInteger(done.size) ? done.size : total,
       kind: resolveKind(kind, name, file.type),
       durationMs: Number(durationMs) || 0,
       deduped: false,
@@ -1247,25 +1836,57 @@ async function uploadAttachmentChunked(file, kind, durationMs, remoteName, name,
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ uploadId, name: remoteName }),
+          timeoutMs: JSON_TIMEOUT_MS,
         })
       } catch {
         /* The abort is best effort; the original error is what matters. */
       }
     }
     throw err
+  } finally {
+    record.uploadId = ''
   }
 }
 
+/**
+ * Upload a list of files, one at a time, posting one message per file.
+ *
+ * Every file gets its own cancellable upload record. Progress callbacks are
+ * throttled for the caller. A cancelled batch stops immediately and any object
+ * that was already stored for an unposted message is removed.
+ *
+ * @param {Array<File|Blob>} files
+ * @param {number} kind
+ * @param {number} durationMs
+ * @param {(loaded: number, total: number, speed: number) => void} onProgress
+ * @returns {Promise<{results: object[]}>}
+ */
 async function sendFiles(files, kind, durationMs, onProgress) {
   const list = Array.from(files || [])
   const results = []
   for (const file of list) {
+    const progress = throttledProgress(onProgress)
+    const record = beginUpload({ kind: Number(kind) || 1 })
     try {
-      const attach = await uploadAttachment(file, kind, durationMs, onProgress)
-      const sent = await postMessage('', null, attach)
+      const attach = await uploadAttachment(file, kind, durationMs, progress.report, record)
+      if (uploadIsStale(record)) {
+        if (attach && attach.path && attach.deduped !== true) discardUploadedAttachment(attach.path, record.token)
+        throw abortError()
+      }
+      const sent = await postMessage('', null, attach, { expectedEpoch: record.roomEpoch })
       results.push({ ok: true, remoteName: sent.message.remoteName, deduped: attach.deduped === true })
     } catch (err) {
+      if (err && err.name === 'AbortError') {
+        results.push({ ok: false, canceled: true, error: '已取消发送' })
+        progress.flush()
+        endUpload(record)
+        /* A cancel is for the batch: the remaining files must not upload. */
+        break
+      }
       results.push({ ok: false, error: err && err.message ? err.message : String(err) })
+    } finally {
+      progress.flush()
+      endUpload(record)
     }
     /* Uploads move the ledger (Class A + bytes), so the composer's state must
        follow immediately — including a refusal that just paused the feature. */
@@ -1286,11 +1907,31 @@ async function fetchAttachmentBytes(remoteName) {
   return new Uint8Array(response.arrayBuffer)
 }
 
+/**
+ * The display name of one attachment.
+ *
+ * New messages carry the Unicode display name explicitly (attach.name may be
+ * Chinese, contain spaces or parentheses); a message from before display names
+ * existed only has the object-key tail, which was its sanitised name at upload
+ * time, so the tail stays the fallback. The path is resolved through
+ * attachmentPath so a deduped message (whose path is the object holding the
+ * bytes, uploaded under another name) still names itself correctly.
+ *
+ * @param {string} remoteName message remote name, or an attachment key
+ * @returns {string}
+ */
 function attachmentName(remoteName) {
   const item = byRemoteName.get(remoteName)
-  if (item && item.attach && item.attach.name) return item.attach.name
-  const parts = String(remoteName).split('_')
-  return parts.length > 3 ? parts.slice(3).join('_') : remoteName
+  if (item && item.attach && typeof item.attach.name === 'string' && item.attach.name !== '') {
+    return item.attach.name
+  }
+  const path = attachmentPath(remoteName)
+  const key = typeof path === 'string' && path !== '' ? path : String(remoteName || '')
+  const tail = /^att_[0-9]+_[0-9a-f]+_(.+)$/.exec(key)
+  if (!tail) return key
+  /* A new object key ends with the extension alone ('…_png'), so a tail that is
+     only an extension still gets a readable stem instead of ".png". */
+  return /^\.[A-Za-z0-9]{1,10}$/.test(tail[1]) ? 'file' + tail[1] : tail[1]
 }
 
 /**
@@ -1314,6 +1955,38 @@ function attachmentPath(remoteName) {
 const attachmentUrls = new Map()
 
 /**
+ * The Worker's readable attachment-room cookie.
+ *
+ * On every room open/add the Worker sets a pair of cookies: an HttpOnly room
+ * token scoped to /api/files/, and this readable room id beside it. When this
+ * cookie names the room this page is showing, the viewer URL can leave the room
+ * token out and stay identical across room opens and reloads, which is what lets
+ * the browser's immutable cache serve a photo it already downloaded. If a second
+ * tab opens another room it rewrites that cookie, so a mismatch falls back to
+ * ?token= — the query wins on the Worker and the viewer still works.
+ */
+const FILES_ROOM_COOKIE = 'tcpchat_files_room'
+
+/** One cookie value from document.cookie, or ''. */
+function cookieValue(name) {
+  try {
+    for (const part of String(document.cookie || '').split(';')) {
+      const equals = part.indexOf('=')
+      if (equals === -1) continue
+      if (part.slice(0, equals).trim() === name) return part.slice(equals + 1).trim()
+    }
+  } catch {
+    /* A browser can make document.cookie throw; a token URL is the safe answer. */
+  }
+  return ''
+}
+
+/** Is the attachment-room cookie naming the room this page is showing? */
+function filesCookieMatchesRoom() {
+  return activeRoom !== '' && cookieValue(FILES_ROOM_COOKIE) === activeRoom
+}
+
+/**
  * Clear the per-session viewer URL cache. A new room session means a new room
  * token, so URLs that carry the old one would answer 401 from the Worker.
  */
@@ -1325,31 +1998,65 @@ function clearAttachmentUrls() {
 }
 
 /**
+ * One /api/files URL.
+ *
+ * `inline` asks the Worker for Content-Disposition: inline — the in-page
+ * <img>/<video>/<audio> viewers need it for Safari, which is much stricter than
+ * Chromium about media served as an attachment. `withToken` carries the room
+ * token in the query string; omitting it is only sound while the attachment-room
+ * cookie names this room (see filesCookieMatchesRoom), and the native download
+ * always keeps the token because a navigation cannot carry the cookies' own
+ * reasoning about which tab is current.
+ *
+ * @param {string} path object key (attach.path)
+ * @param {string} name display name for the saved file
+ * @param {boolean} inline viewer form instead of the download form
+ * @param {boolean} withToken include ?token=
+ * @returns {string}
+ */
+function attachmentFileUrl(path, name, inline, withToken) {
+  const query = new URLSearchParams()
+  if (withToken) query.set('token', sessionToken())
+  if (name) query.set('name', name)
+  if (inline) query.set('inline', '1')
+  const encoded = query.toString()
+  return '/api/files/' + encodeURIComponent(path) + (encoded === '' ? '' : '?' + encoded)
+}
+
+/**
  * The URL the in-page viewers (image, video, audio, voice and the lightbox)
- * should draw. It is the same Worker URL the browser's downloader uses —
- * room token and display name in the query string — so:
+ * should draw. It is the same Worker file URL the browser's downloader uses —
+ * room token and display name in the query string where needed — so:
  *
  *   - the browser streams the object instead of the page buffering the whole
  *     file in memory first: images paint as bytes arrive and a video can start
  *     playing (and seeking) after only a few KB;
  *   - byte ranges work, so seeking and resuming do not re-download the file;
  *   - the browser's HTTP cache (private, immutable) serves repeat views and the
- *     subsequent native download without another round trip.
+ *     subsequent native download without another round trip — and because the
+ *     URL is token-free while the room cookie matches, across reloads too.
  *
- * Chromium ignores Content-Disposition on subresources, so the attachment
- * response displays fine in <img>/<video>. Only when there is no room session
- * (a bare page or a test harness outside a room) does this fall back to fetching
- * the bytes and handing back a blob: URL.
+ * Chromium ignores Content-Disposition on subresources, but Safari does not, so
+ * ?inline=1 is always sent for these viewer URLs. Only when there is no room
+ * session (a bare page or a test harness outside a room) does this fall back to
+ * fetching the bytes and handing back a blob: URL.
  *
  * @param {string} remoteName message remote name, or an attachment key
  * @returns {Promise<string>}
  */
 async function attachmentUrl(remoteName) {
   const cached = attachmentUrls.get(remoteName)
-  if (cached) return cached
+  if (cached) {
+    /* A cached token-free URL stops working when another tab rewrites the
+       attachment-room cookie; recompute with a token instead of replaying it. */
+    if (cached.includes('token=') || filesCookieMatchesRoom()) return cached
+    attachmentUrls.delete(remoteName)
+  }
   const token = sessionToken()
   if (token) {
-    const url = attachmentDownloadUrl(attachmentPath(remoteName), attachmentName(remoteName))
+    const path = attachmentPath(remoteName)
+    const name = attachmentName(remoteName)
+    const url = attachmentFileUrl(path, name, true, !filesCookieMatchesRoom())
     attachmentUrls.set(remoteName, url)
     return url
   }
@@ -1380,10 +2087,7 @@ async function attachmentUrl(remoteName) {
  * @returns {string}
  */
 function attachmentDownloadUrl(path, name) {
-  const query = new URLSearchParams()
-  query.set('token', sessionToken())
-  if (name) query.set('name', name)
-  return '/api/files/' + encodeURIComponent(path) + '?' + query.toString()
+  return attachmentFileUrl(path, name, false, true)
 }
 
 /**
@@ -2008,9 +2712,35 @@ async function postJson(path, payload, token) {
   return body
 }
 
+/**
+ * The untrusted device facts the Worker's seewo_ gate reads.
+ *
+ * Reported alongside login/register, exactly what the server asks for (the
+ * Worker only enforces this for names starting with `seewo_`, and the payload is
+ * untrusted by design: a custom client can lie, the server also checks headers).
+ *
+ * @returns {{touch: boolean, dpr: number, screen: {width: number, height: number}, platform: string}}
+ */
+function deviceFingerprint() {
+  let width = 0
+  let height = 0
+  try {
+    width = Number(screen.width) || 0
+    height = Number(screen.height) || 0
+  } catch {
+    /* a browser refusing the screen API reports 0 and fails the gate */
+  }
+  return {
+    touch: Number(navigator.maxTouchPoints) > 0,
+    dpr: Number(window.devicePixelRatio) || 1,
+    screen: { width, height },
+    platform: typeof navigator.platform === 'string' ? navigator.platform : '',
+  }
+}
+
 /** POST /api/auth/<login|register>; resolves to the account session. */
 function authRequest(kind, name, password, turnstileToken) {
-  const payload = { name, password }
+  const payload = { name, password, device: deviceFingerprint() }
   /* Omitted entirely when the server has no Turnstile configured, so the
      request shape stays exactly the old one for local/dev deployments. */
   if (typeof turnstileToken === 'string' && turnstileToken !== '') {
@@ -2084,6 +2814,10 @@ async function previewRoomPassword(password, title) {
       member: payload.member === true,
       titleChecked: typeof payload.titleChecked === 'string' ? payload.titleChecked : '',
       titleTaken: payload.titleTaken === true,
+      /* Additive join-mode fields: an approval room tells the dialog it will need
+         the owner's approval, and an applicant already waiting sees that state. */
+      joinMode: payload.joinMode === 'approval' ? 'approval' : 'free',
+      requestState: typeof payload.requestState === 'string' ? payload.requestState : null,
     }
   } catch {
     return null
@@ -2142,6 +2876,61 @@ function roomTitle(roomId) {
   return entry ? displayTitleOf(entry) : ''
 }
 
+/* ---- session restore fallback ------------------------------------- */
+
+/*
+ * A second copy of the account token, in localStorage.
+ *
+ * The normal restore path is the Worker's HttpOnly browser-session cookie, and it
+ * stays the preferred one. It can be missing while the page still knows it is
+ * signed in: a browser that discards cookies for a Home Screen web app, an iOS
+ * WebView whose cookie jar was evicted, a cookie-clearing privacy setting. On
+ * those the user was asked to log in again after every reload even though the
+ * account session was still live server-side. This key is the fallback: when
+ * /api/auth/restore answers 401 the token is validated with GET /api/auth/me and
+ * the session is re-established; if /api/auth/me also rejects it, it is deleted.
+ * Signing out deletes it, so the next visit starts at the login gate.
+ */
+const ACCOUNT_TOKEN_KEY = 'tcpchat.web.account'
+
+/** The persisted { token, name, admin } session, or null. */
+function readPersistedAccount() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(ACCOUNT_TOKEN_KEY) || 'null')
+    if (!parsed || typeof parsed !== 'object') return null
+    if (typeof parsed.token !== 'string' || parsed.token === '') return null
+    return {
+      token: parsed.token,
+      name: typeof parsed.name === 'string' ? parsed.name : '',
+      admin: parsed.admin === true,
+    }
+  } catch {
+    return null
+  }
+}
+
+/** Remember one signed-in account session for the cookie-less fallback. */
+function persistAccount(next) {
+  if (!next || typeof next.token !== 'string' || next.token === '') return
+  try {
+    localStorage.setItem(
+      ACCOUNT_TOKEN_KEY,
+      JSON.stringify({ token: next.token, name: next.name || '', admin: Boolean(next.admin) }),
+    )
+  } catch {
+    /* Storage full or blocked: the cookie path still works, this is the fallback. */
+  }
+}
+
+/** Forget the fallback session (sign-out, or the server rejected the token). */
+function removePersistedAccount() {
+  try {
+    localStorage.removeItem(ACCOUNT_TOKEN_KEY)
+  } catch {
+    /* a browser refusing storage has nothing to forget */
+  }
+}
+
 /** Put the account name in the sidebar and bind the add/manage/sign-out buttons. */
 function mountRoomUI() {
   if (!account) return
@@ -2183,6 +2972,7 @@ function renderRooms() {
   node.textContent = title
   node.hidden = !title
   document.title = title ? 'TCP Chat · ' + title : 'TCP Chat'
+  renderHistoryHint()
 }
 
 /**
@@ -2479,6 +3269,10 @@ function leaveRoomForBot() {
   roomCanManage = false
   roomIsOwner = false
   roomOwnerName = ''
+  historyGated = false
+  historyHidden = 0
+  historyHintDismissed = false
+  renderHistoryHint()
 }
 
 /** Re-enable the room view after a stay in the friend's chat. */
@@ -2596,6 +3390,214 @@ function syncActivePermissions() {
   if (changed) emitPermissions()
 }
 
+/**
+ * Drop the open room's display-level powers.
+ *
+ * A room switch starts with this: 群管理 is shown only when the *open* room says
+ * canManage, and the open's answer is not here yet, so leaving the previous
+ * room's flag set would keep an owner-only control on screen while a normal
+ * member's room is opening (and a click would reach the dialog with the old
+ * room's powers). The server re-checks every mutation against the room session,
+ * so this is display state; clearing it eagerly and setting it only from the
+ * open answer closes the race.
+ */
+function clearRoomPowers() {
+  const changed = roomCanManage || roomIsOwner || roomOwnerName !== ''
+  roomCanManage = false
+  roomIsOwner = false
+  roomOwnerName = ''
+  setManageVisible(false)
+  if (changed) emitPermissions()
+  renderHistoryHint()
+}
+
+/* ------------------------------------------------------------------ */
+/* History gating — the hint that explains a new member's missing log   */
+/* ------------------------------------------------------------------ */
+
+/** The data the hint draws from; also exposed through chat.historyGating(). */
+function historyGatingSnapshot() {
+  return {
+    room: activeRoom,
+    gated: Boolean(historyGated && historyHidden > 0),
+    hiddenCount: historyGated ? historyHidden : 0,
+    dismissed: historyHintDismissed,
+  }
+}
+
+/**
+ * Adopt the Worker's gating answer for the open room.
+ *
+ * A page (state/open/add) and a socket hello both carry it; any of them may be
+ * the first to arrive for a room. The hint itself is only drawn for a plain
+ * member: an owner or global admin sees the whole log server-side, and the client
+ * hides it for them even if a stale count says otherwise.
+ *
+ * @param {boolean} gated
+ * @param {unknown} hidden
+ */
+function setHistoryGating(gated, hidden) {
+  const count = Math.max(0, Math.floor(Number(hidden) || 0))
+  historyGated = gated === true && count > 0
+  historyHidden = historyGated ? count : 0
+  renderHistoryHint()
+}
+
+/**
+ * Draw (or remove) the "you joined after these messages" hint.
+ *
+ * The element is created here rather than in index.html: the web UI files belong
+ * to another owner in this round, and the bar is one self-contained node with
+ * inline styles. It is inserted as a sibling directly before #msg-list so it sits
+ * above the messages without touching the list's scroll maths. Dismissal is per
+ * room entry (historyHintDismissed resets on every switch), not a setting.
+ */
+function renderHistoryHint() {
+  if (typeof document === 'undefined') return
+  const list = document.getElementById('msg-list')
+  if (!list || !list.parentElement) return
+  const existing = document.getElementById(HISTORY_HINT_ID)
+  const visible = Boolean(
+    activeRoom &&
+    !botMode &&
+    !roomCanManage &&
+    !roomIsOwner &&
+    historyGated &&
+    historyHidden > 0 &&
+    !historyHintDismissed,
+  )
+  if (!visible) {
+    if (existing) existing.remove()
+    return
+  }
+  let bar = existing
+  if (!bar) {
+    bar = document.createElement('div')
+    bar.id = HISTORY_HINT_ID
+    bar.setAttribute('role', 'status')
+    bar.style.cssText = [
+      'display:flex',
+      'align-items:center',
+      'justify-content:space-between',
+      'gap:10px',
+      'flex:0 0 auto',
+      'padding:6px 12px',
+      'font:12px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif',
+      'color:#7a5b00',
+      'background:#fff7e0',
+      'border-bottom:1px solid #f0dcae',
+    ].join(';')
+    const text = document.createElement('span')
+    text.dataset.role = 'history-hint-text'
+    text.style.cssText = 'min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'
+    const close = document.createElement('button')
+    close.type = 'button'
+    close.textContent = '×'
+    close.title = '收起提示'
+    close.setAttribute('aria-label', '收起提示')
+    close.style.cssText =
+      'border:0;background:transparent;color:#7a5b00;font-size:16px;line-height:1;' +
+      'cursor:pointer;padding:2px 8px;border-radius:6px;flex:0 0 auto'
+    close.addEventListener('click', () => {
+      historyHintDismissed = true
+      renderHistoryHint()
+    })
+    bar.append(text, close)
+    list.parentElement.insertBefore(bar, list)
+  }
+  const text = bar.querySelector('[data-role="history-hint-text"]')
+  if (text) text.textContent = '你加入前的消息已隐藏（' + historyHidden + ' 条）'
+}
+
+/* ------------------------------------------------------------------ */
+/* Instant room paint from the per-room page cache                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Paint one room from the cache while its open request is in flight.
+ *
+ * Only display state is adopted: activeRoom/activeRoomTitle, the cached message
+ * page, the sidebar selection and the gating hint. No room token is installed and
+ * no socket is opened — those still come from the server's open answer. If the
+ * open fails, restoreRoomAfterFailedSwitch() puts the previous room back.
+ *
+ * @param {string} roomId
+ * @returns {boolean} whether anything was painted
+ */
+function paintCachedRoom(roomId) {
+  const cached = roomPageCache.get(roomId)
+  if (!cached) return false
+  leaveBotMode()
+  activeRoom = roomId
+  activeRoomTitle = roomTitle(roomId)
+  byRemoteName.clear()
+  ordered = []
+  for (const message of cached.messages) byRemoteName.set(message.remoteName, message)
+  sortAndStore()
+  hasMore = cached.hasMore === true
+  lastSync = cached.serverTime || null
+  historySeq = Number(cached.historySeq) || 0
+  historyHintDismissed = false
+  historyGated = cached.gated === true && Number(cached.hidden) > 0
+  historyHidden = historyGated ? Number(cached.hidden) : 0
+  setNoRoomOverlay(false)
+  setPresence([])
+  setCallMembers([])
+  emit('room-changed', { room: activeRoom, title: activeRoomTitle })
+  emitPermissions()
+  emit('messages-loaded', ordered.slice())
+  renderHistoryHint()
+  renderRooms()
+  return true
+}
+
+/**
+ * Put the previous room back when an open failed after its cache was painted.
+ *
+ * The room token was never replaced (adoptRoom never ran), so the previous room's
+ * session is still usable: the store, powers, sidebar and socket are restored
+ * from the cached page and the room is reconnected. With no previous room the
+ * pane returns to its no-room state.
+ *
+ * @param {{room: string, title: string}|null} previous
+ */
+function restoreRoomAfterFailedSwitch(previous) {
+  if (!previous || !previous.room || !session) {
+    clearActiveRoom()
+    return
+  }
+  const cached = roomPageCache.get(previous.room)
+  activeRoom = previous.room
+  activeRoomTitle = previous.title || ''
+  byRemoteName.clear()
+  ordered = []
+  if (cached) {
+    for (const message of cached.messages) byRemoteName.set(message.remoteName, message)
+    sortAndStore()
+    hasMore = cached.hasMore === true
+    lastSync = cached.serverTime || null
+    historySeq = Number(cached.historySeq) || 0
+    historyGated = cached.gated === true && Number(cached.hidden) > 0
+    historyHidden = historyGated ? Number(cached.hidden) : 0
+  } else {
+    hasMore = false
+    historySeq = 0
+    historyGated = false
+    historyHidden = 0
+  }
+  syncActivePermissions()
+  setNoRoomOverlay(false)
+  setComposerEnabled(true)
+  setPresence([])
+  setCallMembers([])
+  emit('room-changed', { room: activeRoom, title: activeRoomTitle })
+  emitPermissions()
+  emit('messages-loaded', ordered.slice())
+  renderHistoryHint()
+  renderRooms()
+  connect()
+}
+
 /** Drop the open room and put the chat pane back into its no-room state. */
 function clearActiveRoom() {
   activeRoom = ''
@@ -2609,6 +3611,9 @@ function clearActiveRoom() {
   ordered = []
   hasMore = false
   historySeq = 0
+  historyGated = false
+  historyHidden = 0
+  historyHintDismissed = false
   /* The online list and the voice call belong to the room that is going away. */
   setPresence([])
   setCallMembers([])
@@ -2622,6 +3627,7 @@ function clearActiveRoom() {
   statusText = '还没有房间'
   emit('status', statusText)
   renderRooms()
+  renderHistoryHint()
 }
 
 /**
@@ -2634,6 +3640,11 @@ function clearActiveRoom() {
  */
 async function adoptRoom(opened, options) {
   const opts = options || {}
+  const previewed = opts.previewed === true && activeRoom === opened.room
+  /* A direct adopt (the add-room dialog, the boot path) leaves the previous room
+     without going through enterRoom's snapshot: remember it here so switching
+     back to it later can paint from the cache. */
+  if (!previewed && activeRoom && session && activeRoom !== opened.room) rememberActiveRoom()
   leaveBotMode()
   setSession(opened)
   activeRoom = opened.room
@@ -2641,6 +3652,9 @@ async function adoptRoom(opened, options) {
   roomCanManage = Boolean(opened.canManage)
   roomIsOwner = Boolean(opened.isOwner)
   roomOwnerName = typeof opened.owner === 'string' ? opened.owner : ''
+  /* Per room entry: a hint dismissed in the last room must not silence this
+     room's hint, and vice versa. */
+  historyHintDismissed = false
   writeLastRoom(account.name, activeRoom)
 
   /* Opening a room counts as activity, so it moves to the top of the sidebar
@@ -2662,27 +3676,38 @@ async function adoptRoom(opened, options) {
   /* A different room may have a different attachment picture (the ledger is
      global, but the composer should reflect the room we are actually in). */
   void refreshFilesState(true)
-  /* Drop the previous room's store before the fetch, not after it: if the fetch
-     fails, the socket's seed must land in an empty store rather than beside the
-     old room's rows. */
-  byRemoteName.clear()
-  ordered = []
-  hasMore = false
-  historySeq = 0
-  if (!opts.initial) emit('messages-reset', [])
   /* The open that bought this session answers with the room's newest page, so
      the common path draws it without a second request. A server that did not
      seed one (or an old Worker) falls back to GET /api/state. */
   const seeded = pageInOpenResponse(opened)
-  if (seeded) {
-    applyHistoryPage(seeded)
+  const painted = previewed ? roomPageCache.get(activeRoom) : null
+  if (seeded && painted && painted.signature === pageSignatureOf(seeded)) {
+    /* The cache already drew exactly this page a moment ago (the switch-back
+       preview): keep the DOM instead of rebuilding the whole list twice. */
+    hasMore = seeded.hasMore === true
+    lastSync = seeded.serverTime || lastSync
+    setHistoryGating(seeded.historyGated, seeded.hiddenCount)
+    emit('synced', lastSync)
+    cacheRoomPage(activeRoom, pageSignatureOf(seeded))
   } else {
-    try {
-      await loadHistory()
-    } catch (err) {
-      if (err && err.status === 401) throw err
-      emit('error', '加载消息失败：' + (err && err.message ? err.message : err))
-      emit('messages-loaded', [])
+    /* Drop the previous room's store before the fetch, not after it: if the
+       fetch fails, the socket's seed must land in an empty store rather than
+       beside the old room's rows. */
+    byRemoteName.clear()
+    ordered = []
+    hasMore = false
+    historySeq = 0
+    if (!opts.initial) emit('messages-reset', [])
+    if (seeded) {
+      applyHistoryPage(seeded)
+    } else {
+      try {
+        await loadHistory()
+      } catch (err) {
+        if (err && err.status === 401) throw err
+        emit('error', '加载消息失败：' + (err && err.message ? err.message : err))
+        emit('messages-loaded', [])
+      }
     }
   }
   connect()
@@ -2699,14 +3724,53 @@ async function enterRoom(roomId, options) {
     return
   }
   roomSwitching = true
+  let previewed = false
   /* The room being left may still have a history fetch in flight; its answer
      must not be applied after the click. */
   roomEpoch += 1
+  /* An upload still running for the room being left must stop: its message would
+     otherwise land in the room that is being opened. */
+  abortCurrentUpload()
+  /* Snapshot the room being left while its store is still intact: switching back
+     to it can then paint the room before its own open answers. */
+  if (activeRoom && session && !botMode) rememberActiveRoom()
+  const previous = activeRoom && session ? { room: activeRoom, title: activeRoomTitle } : null
+  /* 群管理 belongs to the room that is open. The room being opened has not
+     answered yet, so its powers are unknown: hide the control now instead of
+     leaving the previous room's owner flag on screen for a normal member's room
+     (the race that let a normal member open the dialog mid-switch). */
+  clearRoomPowers()
+  /* The gating hint belongs to the room that was open; the new room's open answer
+     (or its cached page) brings its own. */
+  historyGated = false
+  historyHidden = 0
+  historyHintDismissed = false
+  renderHistoryHint()
   try {
-    if (!opts.initial) setConnection({ ok: false, message: '正在进入房间…', connected: false })
+    if (!opts.initial) {
+      setConnection({ ok: false, message: '正在进入房间…', connected: false })
+      /* No message can be sent from the room that is on screen: its session is
+         about to be replaced by the open answer. */
+      setComposerEnabled(false)
+    }
     closeSocket()
+    /* Paint the target room from its own last page while the open is in flight.
+       This is display state only — the token/socket still come from the answer,
+       and a failure restores the previous room below. */
+    if (!opts.initial) previewed = paintCachedRoom(roomId)
     const opened = await accountPost('/api/rooms/open', { room: roomId })
-    await adoptRoom(opened, opts)
+    await adoptRoom(opened, Object.assign({}, opts, { previewed }))
+  } catch (err) {
+    if (previewed) {
+      /* The open failed after the preview; the previous room's session was never
+         replaced, so put that room back exactly as it was. */
+      restoreRoomAfterFailedSwitch(previous)
+    } else if (previous) {
+      /* The previous room is still on screen; only its socket was closed. */
+      connect()
+      setComposerEnabled(true)
+    }
+    throw err
   } finally {
     roomSwitching = false
     workspaceReady = true
@@ -2723,8 +3787,19 @@ async function enterRoom(roomId, options) {
  * than failing to boot.
  */
 async function startRoomWorkspace() {
+  const remembered = account ? readLastRoom(account.name) : ''
+  /* The remembered room can be opened while the account's list is still loading:
+     both requests need only the account token, and the list is not needed to
+     open a room by id. That removes one full round trip from every reload. */
+  const listPromise = refreshRooms()
+  const rememberedOpen = remembered
+    ? accountPost('/api/rooms/open', { room: remembered }).then(
+        (opened) => ({ opened }),
+        (error) => ({ error }),
+      )
+    : null
   try {
-    await refreshRooms()
+    await listPromise
   } catch (err) {
     if (err && err.status === 401) {
       await reauthenticate('登录已过期，请重新登录。')
@@ -2736,18 +3811,44 @@ async function startRoomWorkspace() {
     return
   }
 
+  /* A user action can finish while this boot is still awaiting the room list or
+     the remembered open (for example, creating a room from the add dialog right
+     after a refresh restored the session). That explicit choice wins: auto-open
+     must never replace a room the user already opened. */
+  if (activeRoom !== '') return
+
   if (rooms.length === 0) {
     clearActiveRoom()
     setConnection({ ok: false, message: '还没有房间', connected: false })
     return
   }
 
-  const remembered = readLastRoom(account.name)
+  if (rememberedOpen) {
+    const result = await rememberedOpen
+    if (activeRoom !== '') return
+    if (result.opened) {
+      try {
+        await adoptRoom(result.opened, { initial: true })
+        return
+      } catch (err) {
+        if (err && err.status === 401) {
+          await reauthenticate('登录已过期，请重新登录。')
+          return
+        }
+        /* No longer a member, or the room is gone: fall through to the list. */
+      }
+    } else if (result.error && result.error.status === 401) {
+      await reauthenticate('登录已过期，请重新登录。')
+      return
+    }
+  }
+
   const order = rooms.slice()
   const preferred = order.findIndex((room) => room.room === remembered)
   if (preferred > 0) order.unshift(order.splice(preferred, 1)[0])
 
   for (const room of order) {
+    if (activeRoom !== '') return
     try {
       await enterRoom(room.room, { initial: true, force: true })
       return
@@ -2771,6 +3872,9 @@ async function startRoomWorkspace() {
  */
 async function reauthenticate(reason) {
   account = null
+  /* The server just rejected the account session, so the fallback copy is dead
+     too; the user has to give the password again. */
+  removePersistedAccount()
   clearActiveRoom()
   setConnection({ ok: false, message: '登录已过期', connected: false })
   try {
@@ -2778,6 +3882,7 @@ async function reauthenticate(reason) {
   } catch {
     return
   }
+  persistAccount(account)
   mountRoomUI()
   await startRoomWorkspace()
 }
@@ -2807,6 +3912,33 @@ async function handleSelectRoom(roomId) {
 }
 
 /**
+ * Put a freshly opened/added room into the sidebar list immediately.
+ *
+ * A create/join answer already carries everything the row needs (room id, title,
+ * powers). Waiting for GET /api/rooms before the room is drawn put a whole round
+ * trip in front of the messages; the list refresh then runs beside the adopt and
+ * replaces this optimistic row with the server's ordered one.
+ *
+ * @param {object} opened the /api/rooms/add answer
+ */
+function adoptOpenedIntoRooms(opened) {
+  if (!opened || typeof opened.room !== 'string' || opened.room === '') return
+  if (rooms.some((room) => room && room.room === opened.room)) return
+  rooms = [
+    {
+      room: opened.room,
+      title: typeof opened.title === 'string' ? opened.title : '',
+      canManage: opened.canManage === true,
+      isOwner: opened.isOwner === true,
+      owner: typeof opened.owner === 'string' ? opened.owner : '',
+      lastSeen: new Date().toISOString(),
+    },
+    ...rooms,
+  ]
+  renderRooms()
+}
+
+/**
  * "New room or join one": one password, and a name that only creation uses.
  * A join that lands on an existing room keeps that room's title, which is what
  * the server answers with; the dialog closing is the signal it worked.
@@ -2818,17 +3950,38 @@ async function handleAddRoom() {
       onPreview: (password, title) => previewRoomPassword(password, title),
       onCheckName: (title) => checkRoomName(title),
       onSubmit: async (values) => {
-        const opened = await accountPost('/api/rooms/add', {
-          password: values.password,
-          title: values.title,
-        })
-        try {
-          await refreshRooms()
-        } catch {
-          /* adoptRoom redraws the list from whatever it just learned */
+        const payload = { password: values.password, title: values.title }
+        /* Approval join is a create-dialog choice for a new room; an existing
+           room keeps its owner-set mode and the server ignores this for it. */
+        if (values.joinMode === 'approval' || values.joinMode === 'free') {
+          payload.joinMode = values.joinMode
         }
+        const opened = await accountPost('/api/rooms/add', payload)
+        if (opened && opened.pending === true) {
+          /* An approval room does not hand out a room session: the application
+             is recorded server-side and a moderator decides. Nothing may be
+             adopted or refreshed here — there is no room to show yet. */
+          pendingJoins.set(opened.room, {
+            title: typeof opened.title === 'string' ? opened.title : '',
+            requestedAt: typeof opened.requestedAt === 'string' ? opened.requestedAt : new Date().toISOString(),
+          })
+          const pendingTitle = (opened.title || '该房间').trim()
+          const message = '已提交加入「' + pendingTitle + '」的申请，等待管理员批准'
+          emit('toast', message)
+          statusText = message
+          emit('status', statusText)
+          return opened
+        }
+        /* Draw the new room and its page first; the list refresh below learns the
+           server's lastSeen order in parallel instead of blocking the messages. */
+        adoptOpenedIntoRooms(opened)
+        const listRefresh = refreshRooms().catch(() => {})
         closeSocket()
-        await adoptRoom(opened, {})
+        try {
+          await adoptRoom(opened, {})
+        } finally {
+          await listRefresh
+        }
         const title = displayTitleOf({ title: opened.title })
         const created = opened.created === true
         /* What the user actually typed, which may differ from the name the
@@ -2947,6 +4100,9 @@ async function handleRoomGone(message) {
     roomCanManage = false
     roomIsOwner = false
     roomOwnerName = ''
+    historyGated = false
+    historyHidden = 0
+    historyHintDismissed = false
     byRemoteName.clear()
     ordered = []
     hasMore = false
@@ -3009,7 +4165,11 @@ function applyRoomTitle(title) {
 
 /** 群管理: open the manage dialog for the current room. */
 async function handleManageRoom() {
-  if (!account || !activeRoom || !roomCanManage) return
+  /* A room switch clears canManage and hides the button, but a queued click (or
+     a keyboard activation) can still land here after that: refuse unless the
+     room that is open right now is a real room this account can manage. The
+     server re-checks every mutation, so a stale client grants nothing. */
+  if (!account || !activeRoom || !roomCanManage || botMode) return
   try {
     openRoomManageDialog({
       title: roomTitle(activeRoom) || activeRoomTitle,
@@ -3123,9 +4283,15 @@ function bindFocusRefresh() {
 async function ensureAccount() {
   if (account) return
 
-  const restored = await restoreKeptSession()
+  let restored = await restoreKeptSession()
+  if (!restored) {
+    /* The keep cookie is gone but this browser may still hold the fallback copy
+       of the account token; validate it against the server before using it. */
+    restored = await restorePersistedAccount()
+  }
   if (restored) {
     account = restored
+    persistAccount(account)
     settings.keepSignedIn = true
     /* The renderer treats "no nickname" as first run and opens its settings
        dialog; the account name is the identity every message is compared against,
@@ -3137,6 +4303,7 @@ async function ensureAccount() {
   }
 
   account = await askForAccount('')
+  persistAccount(account)
   settings.keepSignedIn = true
   settings.nickname = account.name
   saveSettings()
@@ -3172,6 +4339,61 @@ async function restoreKeptSession() {
   }
 }
 
+/**
+ * Validate the localStorage copy of the account token.
+ *
+ * Only used when the keep cookie could not restore the session. GET
+ * /api/auth/me is the authoritative check — a 401 means the session was revoked
+ * or expired (a logout in another tab, a server-side expiry), and then the copy
+ * is deleted so the next visit starts cleanly at the gate. A network failure is
+ * not a rejection: the copy is kept and the gate is shown, exactly like a failed
+ * cookie restore.
+ *
+ * On success the Worker's keep cookie is re-installed (POST /api/auth/prefs does
+ * that for a live account token), so the next reload is back on the normal cookie
+ * path instead of this fallback.
+ *
+ * @returns {Promise<{token: string, name: string, admin: boolean, keepSignedIn: boolean}|null>}
+ */
+async function restorePersistedAccount() {
+  const stored = readPersistedAccount()
+  if (!stored) return null
+  let body = null
+  try {
+    const response = await fetch('/api/auth/me', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', Authorization: 'Bearer ' + stored.token },
+    })
+    if (response.ok) body = await response.json().catch(() => null)
+    else if (response.status === 401) {
+      removePersistedAccount()
+      return null
+    } else return null
+  } catch {
+    return null
+  }
+  if (!body || body.ok !== true || typeof body.name !== 'string' || body.name === '') {
+    removePersistedAccount()
+    return null
+  }
+  const restored = {
+    token: stored.token,
+    name: body.name,
+    admin: body.admin === true,
+    keepSignedIn: true,
+  }
+  /* Re-establish the cookie path in the background; a refusal is harmless because
+     this page already has a working token from the validated copy. */
+  void fetch('/api/auth/prefs', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + stored.token },
+    body: JSON.stringify({ keepSignedIn: true }),
+  }).catch(() => {})
+  return restored
+}
+
 /** True while a sign-out is in flight, so a double click cannot tear down twice. */
 let signingOut = false
 
@@ -3192,6 +4414,9 @@ async function signOut() {
       /* A dead session is the same as no session for this page. */
     }
   }
+  /* The fallback token must not resurrect the session the user just ended; the
+     Worker's logout revoked it server-side and this removes the client copy. */
+  removePersistedAccount()
   account = null
   clearSession()
   closeSocket()
@@ -3707,6 +4932,10 @@ function snapshot() {
     call: botMode ? [] : callMembers.slice(),
     hasMore: botMode ? false : hasMore,
     serverTime: lastSync,
+    /* Additive: the new-member history gating state of the open room, so a host
+       or a test can read it from the first snapshot without scraping the hint. */
+    historyGated: botMode ? false : Boolean(historyGated && historyHidden > 0),
+    hiddenCount: botMode ? 0 : historyGated ? historyHidden : 0,
   }
 }
 
@@ -3780,6 +5009,112 @@ const api = {
     },
   },
 
+  /**
+   * Room create/join and the approval-join surface.
+   *
+   * The account-token half (add / joinStatus / cancelJoin) is what a page without
+   * a room session can call; the room-token half (joinRequests / decideJoin /
+   * joinMode / setJoinMode) is moderator-only and is answered by the open room's
+   * session, exactly like the other 群管理 calls. An approval room's `add`
+   * answers { pending: true } instead of a session and nothing here adopts it.
+   */
+  rooms: {
+    /**
+     * Create or join a room by password.
+     * @param {{password: string, title?: string, joinMode?: 'free'|'approval'}} values
+     */
+    add: async (values) => {
+      if (!account) throw new Error('还没有登录')
+      const payload = {
+        password: String((values && values.password) || ''),
+        title: String((values && values.title) || ''),
+      }
+      if (values && (values.joinMode === 'approval' || values.joinMode === 'free')) {
+        payload.joinMode = values.joinMode
+      }
+      const answer = await accountPost('/api/rooms/add', payload)
+      if (answer && answer.pending === true) {
+        pendingJoins.set(answer.room, {
+          title: typeof answer.title === 'string' ? answer.title : '',
+          requestedAt: typeof answer.requestedAt === 'string' ? answer.requestedAt : new Date().toISOString(),
+        })
+      }
+      return answer
+    },
+    /** GET /api/rooms/join-status?room=…: this account's own application state. */
+    joinStatus: async (room) => {
+      if (!account) throw new Error('还没有登录')
+      if (typeof room !== 'string' || room === '') throw new Error('房间无效')
+      const answer = await accountJson('/api/rooms/join-status?room=' + encodeURIComponent(room), { method: 'GET' })
+      if (answer.member === true) pendingJoins.delete(room)
+      const request = answer.request && typeof answer.request === 'object' ? answer.request : null
+      if (request && request.state === 'pending') {
+        pendingJoins.set(room, {
+          title: typeof answer.title === 'string' ? answer.title : '',
+          requestedAt: typeof request.requestedAt === 'string' ? request.requestedAt : '',
+        })
+      } else if (!request) {
+        pendingJoins.delete(room)
+      }
+      return Object.assign({}, answer, { request })
+    },
+    /** POST /api/rooms/join-status/cancel: withdraw this account's application. */
+    cancelJoin: async (room) => {
+      if (!account) throw new Error('还没有登录')
+      if (typeof room !== 'string' || room === '') throw new Error('房间无效')
+      const answer = await accountPost('/api/rooms/join-status/cancel', { room })
+      pendingJoins.delete(room)
+      return answer
+    },
+    /**
+     * The applications this page knows about (submitted or fetched), for a UI
+     * that wants to show "waiting for approval" rows without a server call.
+     */
+    pending: async () => Array.from(pendingJoins, ([room, entry]) => Object.assign({ room }, entry)),
+    /**
+     * GET /api/room/join-requests: the open room's join applications.
+     * @param {{all?: boolean}} [options]
+     */
+    joinRequests: async (options) => {
+      const all = Boolean(options && options.all === true)
+      const answer = await apiJson('/api/room/join-requests' + (all ? '?state=all' : ''))
+      return Object.assign({}, answer, {
+        requests: Array.isArray(answer.requests) ? answer.requests : [],
+        joinMode: answer.joinMode === 'approval' ? 'approval' : 'free',
+      })
+    },
+    /** POST /api/room/join-requests/decide { name, approve }. */
+    decideJoin: async (name, approve) => {
+      const answer = await apiJson('/api/room/join-requests/decide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: String(name || ''), approve: approve === true }),
+      })
+      return Object.assign({}, answer, { request: answer.request || null })
+    },
+    /** GET /api/room/join-mode: the open room's join mode. */
+    joinMode: async () => {
+      const answer = await apiJson('/api/room/join-mode')
+      return Object.assign({}, answer, { joinMode: answer.joinMode === 'approval' ? 'approval' : 'free' })
+    },
+    /**
+     * POST /api/room/join-mode { mode }; switching to free admits every pending
+     * applicant, which the answer counts in approvedCount.
+     * @param {'free'|'approval'} mode
+     */
+    setJoinMode: async (mode) => {
+      const answer = await apiJson('/api/room/join-mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: mode === 'approval' ? 'approval' : 'free' }),
+      })
+      return Object.assign({}, answer, {
+        joinMode: answer.joinMode === 'approval' ? 'approval' : 'free',
+        approvedCount: Number(answer.approvedCount) || 0,
+      })
+    },
+  },
+
   chat: {
     state: async () => {
       if (!booted) booted = bootstrap()
@@ -3792,6 +5127,12 @@ const api = {
     },
     /** What the open room lets this account do; see permissionsSnapshot(). */
     permissions: async () => permissionsSnapshot(),
+    /**
+     * The open room's new-member history gating, as the Worker last reported it.
+     * Additive: the page draws its own hint from this state; a test or the admin
+     * surface can read it directly.
+     */
+    historyGating: async () => historyGatingSnapshot(),
     /**
      * The names of the open room's members, for the @mention picker.
      *
@@ -3861,15 +5202,38 @@ const api = {
       connect()
       return { ok: true }
     },
-    sendText: (text, quote) =>
-      botMode ? Promise.resolve({ ok: true, message: sendBotText(text, quote) }) : postMessage(text, quote, null),
+    sendText: async (text, quote) => {
+      if (botMode) return { ok: true, message: sendBotText(text, quote) }
+      try {
+        return await postMessage(text, quote, null, { expectedEpoch: roomEpoch })
+      } catch (err) {
+        /* The composer reads { ok, error } and shows the toast itself; a throw
+           here would only become an unhandled rejection with a dead button. */
+        if (err && err.name === 'AbortError') return { ok: false, canceled: true, error: '已取消发送' }
+        return { ok: false, error: err && err.message ? err.message : '发送失败' }
+      }
+    },
     sendFiles: (files, kind, durationMs, onProgress) =>
       botMode
         ? Promise.resolve({ results: [{ ok: false, error: BOT_ONLY_TEXT }] })
         : sendFiles(files, kind, durationMs, onProgress),
+    /**
+     * Cancel the file upload in flight (the composer's 取消 button calls this,
+     * directly or through its cancelSend hook). The upload flow aborts its
+     * request, aborts the multipart upload and deletes an object it had already
+     * stored for a message that will now never be posted.
+     */
+    cancelSendFiles: () => {
+      if (!currentUpload) return { ok: false, canceled: false, error: '没有正在发送的文件' }
+      abortCurrentUpload()
+      return { ok: true, canceled: true }
+    },
     sendVoice: async (bytes, seconds, durationMs) => {
       if (botMode) return { ok: false, error: BOT_ONLY_TEXT }
-      const name = sanitizeFileName('语音 ' + Math.round(Number(seconds) || 0) + '秒.webm')
+      /* The display name is the Unicode one the chat shows (语音 12秒.webm); the
+         object key gets only '.webm' from it, so nothing about the upload path is
+         lost to ASCII sanitising any more. */
+      const name = safeDisplayName('语音 ' + Math.round(Number(seconds) || 0) + '秒.webm')
       const file = new File([bytes], name, { type: 'audio/webm' })
       const result = await sendFiles([file], 5, durationMs)
       return result.results[0] || { ok: false, error: '录制失败' }
@@ -4408,6 +5772,34 @@ function installShim() {
   window.addEventListener('offline', () =>
     setConnection({ ok: false, message: '网络已断开', connected: false }),
   )
+  /*
+   * A reload or a closed tab must not leave an upload half-written, and the
+   * message it was going to post can never be sent. Abort the upload and issue
+   * the cleanup requests with keepalive: they outlive the document, so the
+   * multipart upload is aborted server-side and a stored object is removed
+   * instead of counting against the R2 ledger forever.
+   */
+  window.addEventListener('beforeunload', () => {
+    const record = currentUpload
+    if (!record) return
+    abortCurrentUpload()
+    const headers = { 'Content-Type': 'application/json' }
+    if (record.token) headers.Authorization = 'Bearer ' + record.token
+    try {
+      if (record.mode === 'multipart' && record.uploadId) {
+        void fetch('/api/files/upload/abort', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ uploadId: record.uploadId, name: record.path }),
+          keepalive: true,
+        }).catch(() => {})
+      } else if (record.path) {
+        discardUploadedAttachment(record.path, record.token, { keepalive: true })
+      }
+    } catch {
+      /* a browser that refuses keepalive still gets the normal cleanup path */
+    }
+  })
   /* Coming back to the tab is a cheap moment to re-read the ledger: a delete in
      another window may have re-enabled files. Throttled to a minute. */
   window.addEventListener('focus', () => {

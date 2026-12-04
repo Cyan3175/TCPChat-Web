@@ -35,6 +35,12 @@ let onFileLimit = () => 0
 let onCanMention = () => false
 /* The open room's member names, for the @mention picker. */
 let onMentionMembers = async () => []
+/**
+ * Optional host hook that stops an in-flight file send (the 取消 button on the
+ * upload progress toast). Null when the host offers no cancellation, in which
+ * case the toast keeps its old text-only form.
+ */
+let onCancelSend = null
 
 /**
  * Fallback ceiling when the host has not reported one yet. The web host puts the
@@ -341,6 +347,7 @@ export function configureComposer(handlers) {
   onFileLimit = handlers.fileLimit ?? onFileLimit
   onCanMention = handlers.canMention ?? onCanMention
   onMentionMembers = handlers.mentionMembers ?? onMentionMembers
+  onCancelSend = handlers.cancelSend ?? onCancelSend
 }
 
 /**
@@ -497,6 +504,22 @@ function paintFileButtons(busy) {
 }
 
 /**
+ * The host hook that stops an in-flight upload.
+ *
+ * Prefer the handler main.js registers. Until the host wires one, fall back to
+ * the web shim's own chat.cancelSendFiles() when it exists: the bridge may grow
+ * that call before the renderer is re-wired, and a visible 取消 that does
+ * nothing would be worse than not offering it at all. Null means "no cancel
+ * support" — the progress toast then keeps its old text-only form.
+ */
+function cancelSendHook() {
+  if (typeof onCancelSend === 'function') return onCancelSend
+  const chat = window.tcpchat && window.tcpchat.chat
+  if (chat && typeof chat.cancelSendFiles === 'function') return () => chat.cancelSendFiles()
+  return null
+}
+
+/**
  * Send a list of files as separate attachment messages.
  *
  * Shared by the three ways files can arrive — the 📎/🖼 picker, a clipboard
@@ -558,27 +581,99 @@ async function sendFileList(files, origin) {
     false,
     30 * 60 * 1000,
   )
+  /*
+   * The toast's text is rewritten on every progress callback, so a cancel button
+   * has to live beside a dedicated text node: setting textContent on the toast
+   * itself would delete the button on the first byte of progress. No host hook
+   * means no button — the toast then has exactly its old shape.
+   */
+  const cancelHook = progress ? cancelSendHook() : null
+  let progressText = progress
+  let cancelButton = null
+  let cancelRequested = false
+  if (progress && cancelHook) {
+    progressText = h('span')
+    progressText.textContent = progress.textContent
+    cancelButton = h('button', {
+      type: 'button',
+      class: 'toast-cancel',
+      text: '取消',
+      title: '取消发送文件',
+      'aria-label': '取消发送文件',
+      style: {
+        flex: 'none',
+        minWidth: '56px',
+        minHeight: '40px',
+        marginLeft: '12px',
+        padding: '0 14px',
+        border: '0',
+        borderRadius: '999px',
+        background: 'rgb(255 255 255 / 18%)',
+        color: 'inherit',
+        font: 'inherit',
+        cursor: 'pointer',
+        touchAction: 'manipulation',
+        WebkitTapHighlightColor: 'transparent',
+      },
+    })
+    cancelButton.addEventListener('click', (event) => {
+      event.preventDefault()
+      event.stopPropagation()
+      if (cancelRequested) return
+      cancelRequested = true
+      cancelButton.disabled = true
+      cancelButton.textContent = '取消中…'
+      Promise.resolve()
+        .then(() => cancelHook())
+        .then((result) => {
+          if (result && result.ok === false) showToast(result.error || '取消失败，请稍候', true)
+        })
+        .catch((err) => showToast((err && err.message) || '取消失败，请稍候', true))
+    })
+    clear(progress)
+    progress.style.display = 'flex'
+    progress.style.alignItems = 'center'
+    /* The toast container is pointer-events:none so it never steals clicks from
+       the page; the one toast that carries a real control has to re-enable them
+       on itself or the 取消 button can never be pressed. */
+    progress.style.pointerEvents = 'auto'
+    progress.append(progressText, cancelButton)
+  }
   const results = oversized.map(({ file, size }) => ({
     ok: false,
     error: `「${file.name || '文件'}」${fileSizeText(size)}，超过单个文件上限 ${humanSize(maxBytes)}，未发送`,
   }))
   try {
     for (let index = 0; index < queue.length; index += 1) {
+      /* A cancel already asked the host to abort; do not start another upload. */
+      if (cancelRequested) break
       const file = queue[index]
       /* The upload progress callback updates the same toast in place: a
          percentage and the current transfer speed. */
       const setProgress = (loaded, total, speed) => {
-        if (!progress) return
+        if (!progressText || cancelRequested) return
         const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0
         const speedText = Number.isFinite(speed) && speed > 0 ? ' · ' + humanSize(speed) + '/s' : ''
-        progress.textContent =
+        progressText.textContent =
           `正在发送 ${index + 1}/${queue.length}：${file.name || '文件'}… ${percent}%${speedText}`
       }
-      if (progress) setProgress(0, Number(file.size) || 0, 0)
-      const result = await onSendFiles([file], setProgress)
+      if (progressText) setProgress(0, Number(file.size) || 0, 0)
+      let result
+      try {
+        result = await onSendFiles([file], setProgress)
+      } catch (err) {
+        /* A cancelled upload may reject instead of answering a result; that is
+           the cancellation working, not a failure to report. Any other throw
+           keeps its old behaviour (the caller sees the rejection). */
+        if (!cancelRequested) throw err
+        result = { results: [{ ok: false, error: (err && err.message) || '已取消' }] }
+      }
       const fileResults = result?.results ?? []
       if (fileResults.length > 0) results.push(...fileResults)
       else results.push({ ok: false, error: '没有收到服务器的结果' })
+      /* The upload in flight may have finished before the abort landed; stop
+         moving on to the rest of the queue either way. */
+      if (cancelRequested) break
     }
   } finally {
     if (progress) progress.remove()
@@ -590,6 +685,12 @@ async function sendFileList(files, origin) {
   const sent = results.length - failures.length
   const deduped = results.filter((item) => item.ok && item.deduped === true).length
   const label = origin ? ' 个' + origin + '文件' : ' 个文件'
+  if (cancelRequested) {
+    const stopped = sent > 0 ? `已取消发送（已发出 ${sent}${label}）` : '已取消发送'
+    onStatus(stopped)
+    showToast(stopped, false, 4000)
+    return
+  }
   let summary
   if (failures.length === 0) {
     summary = `已发送 ${sent}${label}` + (deduped > 0 ? `（${deduped} 个相同文件已去重）` : '')

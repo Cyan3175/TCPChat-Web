@@ -82,8 +82,10 @@ copy(path.join(root, 'web', 'admin.html'), path.join(out, 'admin.html'))
 copyTree(path.join(root, 'web', 'bot'), path.join(out, 'bot'))
 /* Tab icons sit at the dist root next to the pages, so /favicon.svg is what a
    browser asks for when no <base> or sub-path is involved. The manifest and the
-   two installation icons are what a browser reads to install the page as an
-   app; icon-192/icon-512 are generated from the app icon by make-favicons.py. */
+   installation icons are what a browser reads to install the page as an app;
+   icon-192/icon-512/apple-touch-icon are generated from the app icon by
+   scripts/make-ios-icons.py (opaque full-bleed squares, as iOS wants) and the
+   icon-monochrome-* set is the manifest's purpose:"monochrome" artwork. */
 for (const file of [
   'favicon.svg',
   'favicon-32.png',
@@ -91,11 +93,14 @@ for (const file of [
   'apple-touch-icon.png',
   'icon-192.png',
   'icon-512.png',
+  'icon-monochrome.svg',
+  'icon-monochrome-192.png',
+  'icon-monochrome-512.png',
   'manifest.webmanifest',
 ]) {
   const from = path.join(root, 'web', file)
   if (fs.existsSync(from)) copy(from, path.join(out, file))
-  else console.warn('[web] missing ' + file + ' (run scripts/make-favicons.py)')
+  else console.warn('[web] missing ' + file + ' (run scripts/make-ios-icons.py or scripts/make-favicons.py)')
 }
 /* The notification service worker has to live at the site root: its default
    scope is its own directory, and the page registers it as ./sw.js. */

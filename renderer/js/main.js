@@ -587,6 +587,7 @@ function messageRenderKey(msg) {
     msg.remoteName ?? '',
     msg.text ?? '',
     msg.status ?? '',
+    msg.pending ? '1' : '',
     msg.quote?.text ?? '',
     msg.attach?.name ?? '',
     msg.attach?.size ?? '',
@@ -627,7 +628,10 @@ function upsertMessage(msg, { scroll = true } = {}) {
   const unchanged = existing && state.messages[index].renderKey === key
 
   if (existing) {
-    state.messages[index] = { ...state.messages[index], ...msg, renderKey: key }
+    /* `pending` is authoritative on every delivery: a message that arrives with
+       no pending flag (or pending:false) is no longer in flight, so a stale
+       "发送中…" from an earlier optimistic row must not survive the merge. */
+    state.messages[index] = { ...state.messages[index], ...msg, pending: msg.pending === true, renderKey: key }
   } else {
     msg.renderKey = key
     insertMessage(msg)

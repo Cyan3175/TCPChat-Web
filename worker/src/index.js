@@ -395,6 +395,28 @@ const ADMIN_COOKIE_MAX_AGE = 2592000;
  */
 const KEEP_COOKIE_NAME = 'tcpchat_keep';
 
+/**
+ * The attachment view cookies.
+ *
+ * The in-page viewers point <img>/<video>/<audio> at /api/files URLs. If those
+ * URLs carry the room token, every room open mints a new token and the URL
+ * changes, so the browser's immutable cache can never hit across reloads — every
+ * photo is re-downloaded. These cookies let the viewer URL stay stable:
+ *
+ *   tcpchat_files_token  HttpOnly, Path=/api/files/, the room token the
+ *                        attachment route accepts in place of ?token=.
+ *   tcpchat_files_room   readable by the page (the client compares it with the
+ *                        active room before omitting ?token=, so a second tab on
+ *                        another room still works through the query fallback).
+ *
+ * Path scoping keeps the token cookie off every other route; SameSite=Lax and
+ * Secure (on https) match the other session cookies. Native downloads keep
+ * using ?token= and are unaffected.
+ */
+const FILES_TOKEN_COOKIE_NAME = 'tcpchat_files_token';
+const FILES_ROOM_COOKIE_NAME = 'tcpchat_files_room';
+const FILES_COOKIE_MAX_AGE = 30 * 24 * 60 * 60;
+
 /** The path that is the dashboard page, which must be invisible without the cookie. */
 const ADMIN_ASSET_PATHS = ['/admin', '/admin/', '/admin.html'];
 
@@ -454,12 +476,22 @@ const CONTENT_TYPES = {
   '.gif': 'image/gif',
   '.bmp': 'image/bmp',
   '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.heic': 'image/heic',
   '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
   '.webm': 'video/webm',
+  '.ogv': 'video/ogg',
   '.mp3': 'audio/mpeg',
   '.wav': 'audio/wav',
   '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
   '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
+  '.opus': 'audio/ogg',
+  '.weba': 'audio/webm',
   '.pdf': 'application/pdf',
   '.zip': 'application/zip',
   '.txt': 'text/plain; charset=utf-8',
@@ -511,15 +543,33 @@ function contentTypeFor(name) {
 }
 
 /**
+ * Whether a string may be used as an attachment's *display* name.
+ *
+ * Display names are shown in chat and may be saved by a browser, so they may
+ * contain any printable Unicode (Chinese names are the point), but never a
+ * control character, a quote, a backslash or a path separator: those are either
+ * header-injection material or would turn a save dialog into a directory
+ * traversal. The object key stays restricted to the ASCII `isSafeKey` alphabet
+ * instead, and is generated independently of the display name.
+ *
+ * @param {unknown} name
+ * @returns {boolean}
+ */
+function isSafeDisplayName(name) {
+  if (typeof name !== 'string') return false;
+  const value = name.trim();
+  if (value.length === 0 || value.length > 200) return false;
+  if (value === '.' || value === '..') return false;
+  return !/[\u0000-\u001F\u007F"\\/]/.test(value);
+}
+
+/**
  * The file name a browser should save an attachment under.
  *
- * The object key is `att_<epochMs>_<hex>_<sanitized name>`: the prefix exists so
- * two uploads of the same name never collide. The message knows the display
- * name the chat showed, so the client passes it as `?name=`; the header is
- * always built from the API's own narrow key alphabet (quotes, semicolons and
- * control characters cannot appear in it), and anything that is not a name this
- * API would store falls back to the object key's tail so the saved file is never
- * the whole internal key.
+ * The message knows the display name the chat showed (Chinese included), so the
+ * client passes it as `?name=`. Anything that is not a safe display name falls
+ * back to the object key's tail so the saved file is never the whole internal
+ * key.
  *
  * @param {URL} url
  * @param {string} key the object key named in the path
@@ -527,10 +577,62 @@ function contentTypeFor(name) {
  */
 function downloadNameFor(url, key) {
   const requested = url.searchParams.get('name');
-  if (isSafeKey(requested)) return requested;
+  if (isSafeDisplayName(requested)) return requested.trim();
   const tail = /^att_[0-9]+_[0-9a-f]+_(.+)$/.exec(key);
   const derived = tail ? tail[1] : key;
-  return isSafeKey(derived) ? derived : 'attachment';
+  if (isSafeDisplayName(derived)) return derived.trim();
+  return 'attachment';
+}
+
+/** A pure-ASCII name a Content-Disposition quoted-string can carry. */
+function asciiFallbackName(name) {
+  const cleaned = String(name || '')
+    .replace(/[^\x20-\x7E]+/g, '_')
+    .replace(/["\\/<>:|?*\u0000-\u001F\u007F]/g, '_')
+    .replace(/^[.]+/, '');
+  const capped = cleaned.length > 120 ? cleaned.slice(cleaned.length - 120) : cleaned;
+  return capped === '' ? 'attachment' : capped;
+}
+
+/** Percent-encode for RFC 5987's filename* parameter. */
+function encodeRfc5987(value) {
+  return encodeURIComponent(String(value)).replace(
+    /['()*]/g,
+    (character) => '%' + character.charCodeAt(0).toString(16).toUpperCase(),
+  );
+}
+
+/**
+ * Build the Content-Disposition for one file answer.
+ *
+ * ASCII names keep the classic `filename="…"` form. A Unicode name adds an
+ * RFC 5987 `filename*=UTF-8''…` parameter plus an ASCII fallback, which is what
+ * lets Safari and every other browser save 中文名.png with the name the chat
+ * showed. `?inline=1` (the in-page <img>/<video>/<audio> viewers) asks for
+ * `inline`; without it a direct navigation is a download. Safari is noticeably
+ * better-behaved with inline media subresources, while Chromium ignores the
+ * header for subresources either way.
+ *
+ * @param {URL} url
+ * @param {string} key
+ * @returns {string}
+ */
+function contentDispositionFor(url, key, request) {
+  const name = downloadNameFor(url, key);
+  const destination = request && typeof request.headers.get === 'function'
+    ? String(request.headers.get('Sec-Fetch-Dest') || '').toLowerCase()
+    : '';
+  const inline =
+    url.searchParams.get('inline') === '1' ||
+    destination === 'image' ||
+    destination === 'video' ||
+    destination === 'audio' ||
+    destination === 'track';
+  const type = inline ? 'inline' : 'attachment';
+  if (/^[\x20-\x7E]+$/.test(name) && !/["\\]/.test(name)) {
+    return type + '; filename="' + name + '"';
+  }
+  return type + '; filename="' + asciiFallbackName(name) + '"; filename*=UTF-8\'\'' + encodeRfc5987(name);
 }
 
 /**
@@ -739,6 +841,13 @@ function validateMessage(value) {
     const path = value.attach.path;
     if (path !== undefined && !isSafeKey(path)) {
       return { error: 'message.attach.path must be an attachment key (letters, digits, dot, underscore, hyphen)' };
+    }
+    /* The display name is what the chat shows and the browser saves; it may be
+       Chinese, but never control characters/quotes/path separators. It is not
+       the object key (that stays isSafeKey), so this is display-only hardening. */
+    const name = value.attach.name;
+    if (name !== undefined && !isSafeDisplayName(name)) {
+      return { error: 'message.attach.name must be a display name without control characters, quotes or slashes' };
     }
   }
   const payload = JSON.stringify(value);
@@ -1150,7 +1259,14 @@ function roomTokenFor(request, url) {
   const bearer = bearerToken(request);
   if (bearer) return bearer;
   if ((request.method === 'GET' || request.method === 'HEAD') && url.pathname.startsWith('/api/files/')) {
-    return url.searchParams.get('token');
+    /* Viewer URLs are stable, token-free URLs: the room token rides in the
+       HttpOnly cookie set when the room was opened, so the browser's immutable
+       cache can be reused across reloads. The query form remains for native
+       downloads, tests and the multi-tab fallback. */
+    const query = url.searchParams.get('token');
+    if (query) return query;
+    const cookie = cookieValue(request.headers.get('Cookie'), FILES_TOKEN_COOKIE_NAME);
+    if (cookie) return cookie;
   }
   return null;
 }
@@ -1201,6 +1317,42 @@ function sessionCookieHeader(request, name, token, maxAge) {
   if (maxAge !== null) parts.push('Max-Age=' + maxAge);
   if (new URL(request.url).protocol === 'https:') parts.push('Secure');
   return parts.join('; ');
+}
+
+/**
+ * The two Set-Cookie values that let attachment viewer URLs stay token-free.
+ *
+ * The token cookie is scoped to the attachment path (so it is never sent to the
+ * API), the room cookie is readable by the page so the client can tell whether
+ * the stable URL belongs to the room it is showing. Both are refreshed on every
+ * room open/add, which is also a token rotation (the current one wins; another
+ * tab falls back to ?token=).
+ *
+ * @param {Request} request
+ * @param {string} token room session token
+ * @param {string} room room id
+ * @returns {string[]}
+ */
+function filesCookieHeaders(request, token, room) {
+  const secure = new URL(request.url).protocol === 'https:' ? '; Secure' : '';
+  const maxAge = '; Max-Age=' + FILES_COOKIE_MAX_AGE;
+  return [
+    FILES_TOKEN_COOKIE_NAME + '=' + token + '; Path=/api/files/; HttpOnly; SameSite=Lax' + maxAge + secure,
+    FILES_ROOM_COOKIE_NAME + '=' + room + '; Path=/; SameSite=Lax' + maxAge + secure,
+  ];
+}
+
+/**
+ * JSON answer that also installs the attachment view cookies.
+ *
+ * @param {object} body
+ * @param {Request} request
+ * @param {string} token room session token
+ * @param {string} room room id
+ * @returns {Response}
+ */
+function jsonWithFilesCookies(body, request, token, room) {
+  return withSetCookies(json(body), filesCookieHeaders(request, token, room));
 }
 
 /**
@@ -1447,6 +1599,114 @@ function isRoomId(value) {
 function sameName(left, right) {
   return typeof left === 'string' && typeof right === 'string'
     && left.toLowerCase() === right.toLowerCase();
+}
+
+/* ------------------------------------------------------------------ */
+/* seewo_ environment restriction                                      */
+/* ------------------------------------------------------------------ */
+
+/** Accounts whose names start with this prefix are classroom devices only. */
+const SEEWO_PREFIX = 'seewo_';
+
+/** The physical screen sizes the classroom devices report (W×H, either orientation). */
+const SEEWO_SCREENS = [
+  [3840, 2160],
+  [2880, 1920],
+];
+
+/** One message for every refused environment, so the reason is always complete. */
+const SEEWO_BLOCK_MESSAGE =
+  '该账号仅允许在指定环境登录：Windows 10/11、Chrome 浏览器、触摸屏设备、' +
+  '学校网络（10.24.* 或部署方配置的 IP）、分辨率 3840×2160 或 2880×1920';
+
+/**
+ * The client IP Cloudflare saw, or the loopback address under local dev.
+ * CF-Connecting-IP is authoritative behind Cloudflare; X-Forwarded-For is
+ * deliberately not trusted (a client can set it on a direct request).
+ *
+ * @param {Request} request
+ * @returns {string}
+ */
+function clientIpOf(request) {
+  const connecting = request.headers.get('CF-Connecting-IP');
+  if (typeof connecting === 'string' && connecting.trim() !== '') return connecting.trim();
+  const real = request.headers.get('X-Real-IP');
+  if (typeof real === 'string' && real.trim() !== '') return real.trim();
+  return '127.0.0.1';
+}
+
+/**
+ * Whether one IP is inside the seewo_ allowlist.
+ *
+ * Loopback and 10.24.0.0/16 are always allowed (development and the documented
+ * private classroom network); SEEWO_ALLOWED_IPS adds the deployment's public
+ * egress addresses, because Cloudflare sees the public IP, not the LAN one.
+ *
+ * @param {Record<string, any>} env
+ * @param {string} ip
+ * @returns {boolean}
+ */
+function seewoAllowedIp(env, ip) {
+  if (ip === '127.0.0.1' || ip === '::1' || ip === 'localhost') return true;
+  if (/^10\.24\./.test(ip)) return true;
+  const list = String(env.SEEWO_ALLOWED_IPS || '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '');
+  for (const entry of list) {
+    if (entry === ip) return true;
+    const cidr = /^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\/(\d{1,2})$/.exec(entry);
+    if (!cidr) continue;
+    const prefix = Number(cidr[2]);
+    if (!Number.isSafeInteger(prefix) || prefix < 0 || prefix > 32) continue;
+    const toInt = (value) => value.split('.').reduce((acc, part) => (acc * 256 + Number(part)) >>> 0, 0);
+    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+    if ((toInt(ip) & mask) === (toInt(cidr[1]) & mask)) return true;
+  }
+  return false;
+}
+
+/**
+ * Check the environment for an account that needs the seewo_ restriction.
+ *
+ * The rules are enforced server-side from headers (UA/IP) plus the device facts
+ * the client reports. The device payload is untrusted — a custom client can
+ * forge screen size and touch — but the IP and UA checks are real, and this is
+ * a deployment policy rather than an authentication boundary.
+ *
+ * @param {Request} request
+ * @param {Record<string, any>} env
+ * @param {string} name account name
+ * @param {unknown} device client-reported { touch, dpr, screen:{width,height}, platform }
+ * @returns {string|null} a refusal message, or null when allowed
+ */
+function seewoDeviceProblem(request, env, name, device) {
+  if (typeof name !== 'string' || !name.toLowerCase().startsWith(SEEWO_PREFIX)) return null;
+  const ua = String(request.headers.get('User-Agent') || '');
+  if (!/Windows NT 10\.0/.test(ua)) return SEEWO_BLOCK_MESSAGE;
+  const chrome = /Chrome\//.test(ua) && !/Edg\//.test(ua) && !/OPR\//.test(ua) && !/Firefox\//.test(ua);
+  if (!chrome || /Android|iPhone|iPad|Mobile/i.test(ua)) return SEEWO_BLOCK_MESSAGE;
+  if (!seewoAllowedIp(env, clientIpOf(request))) return SEEWO_BLOCK_MESSAGE;
+  const facts = device && typeof device === 'object' && !Array.isArray(device) ? device : null;
+  if (!facts || facts.touch !== true) return SEEWO_BLOCK_MESSAGE;
+  const screen = facts.screen && typeof facts.screen === 'object' ? facts.screen : null;
+  const dpr = Number(facts.dpr);
+  const width = Number(screen && screen.width);
+  const height = Number(screen && screen.height);
+  if (!Number.isFinite(dpr) || dpr <= 0 || !Number.isFinite(width) || !Number.isFinite(height)) {
+    return SEEWO_BLOCK_MESSAGE;
+  }
+  // CSS pixels × devicePixelRatio reconstructs the physical panel. Allow both
+  // orientations and a ±2 px rounding tolerance.
+  const physicalWidth = Math.round(width * dpr);
+  const physicalHeight = Math.round(height * dpr);
+  const matchesScreen = SEEWO_SCREENS.some(([needWidth, needHeight]) => {
+    const direct = Math.abs(physicalWidth - needWidth) <= 2 && Math.abs(physicalHeight - needHeight) <= 2;
+    const swapped = Math.abs(physicalWidth - needHeight) <= 2 && Math.abs(physicalHeight - needWidth) <= 2;
+    return direct || swapped;
+  });
+  if (!matchesScreen) return SEEWO_BLOCK_MESSAGE;
+  return null;
 }
 
 /**
@@ -1797,7 +2057,15 @@ async function createSessionWithState(env, room, name, admin, owner, limit) {
   if (!response.ok) throw new Error('could not create a session');
   const state = await readInternalJson(response);
   if (!state || !Array.isArray(state.messages)) {
-    return { token, messages: [], hasMore: false, serverTime: now.toISOString(), seeded: false };
+    return {
+      token,
+      messages: [],
+      hasMore: false,
+      serverTime: now.toISOString(),
+      seeded: false,
+      historyGated: false,
+      hiddenCount: 0,
+    };
   }
   return {
     token,
@@ -1805,7 +2073,37 @@ async function createSessionWithState(env, room, name, admin, owner, limit) {
     hasMore: state.hasMore === true,
     serverTime: typeof state.serverTime === 'string' ? state.serverTime : now.toISOString(),
     seeded: true,
+    historyGated: state.historyGated === true,
+    hiddenCount:
+      Number.isSafeInteger(state.hiddenCount) && Number(state.hiddenCount) > 0 ? Number(state.hiddenCount) : 0,
   };
+}
+
+/**
+ * Write the history watermark for a newly created room membership.
+ *
+ * The room object owns the log, so it owns the seq; this call is what turns
+ * "joined now" into "may read messages with seq > this". Must succeed before a
+ * gated member gets a token, otherwise a failed stamp would leave the joiner
+ * with full history (a silent privacy hole) instead of an error.
+ *
+ * @param {Record<string, any>} env
+ * @param {string} room
+ * @param {string} name
+ * @returns {Promise<boolean>}
+ */
+async function stampRoomJoin(env, room, name) {
+  try {
+    const response = await callRoom(env, room, '/internal/join', {
+      name,
+      joinedAt: new Date().toISOString(),
+    });
+    if (!response.ok) return false;
+    const body = await readInternalJson(response);
+    return Boolean(body && body.ok === true);
+  } catch {
+    return false;
+  }
 }
 
 /** Drop one session by its hash. A token already gone is not an error. */
@@ -2330,7 +2628,7 @@ async function handleApi(request, env, url, cors, ctx) {
     return fail('未登录或登录已过期', 401);
   }
 
-  const response = await routeApi(request, env, url, identity);
+  const response = await routeApi(request, env, url, identity, ctx);
   return withCors(response, cors);
 }
 
@@ -2376,6 +2674,10 @@ async function handleRegister(request, env) {
   const name = accountNameOf(body.name);
   if (!name) return fail('昵称需为 1-32 个字符且不含控制字符', 400);
   if (!validAccountPassword(body.password)) return fail('密码需为 6-200 个字符', 400);
+  /* seewo_ accounts are classroom devices only: refuse to create one elsewhere
+     before Turnstile costs the caller a challenge. */
+  const restricted = seewoDeviceProblem(request, env, name, body.device);
+  if (restricted) return json({ ok: false, error: restricted, code: 'seewo_device' }, 403);
   // Human verification before any account or session row exists: a refused
   // challenge must leave no trace in the auth object.
   const turnstile = await verifyTurnstile(request, env, body.turnstileToken);
@@ -2409,6 +2711,10 @@ async function handleLogin(request, env) {
   if (!body) return fail('body must be a JSON object', 400);
   const name = accountNameOf(body.name);
   if (!name || typeof body.password !== 'string') return fail('昵称或密码不对', 401);
+  /* The seewo_ device gate is checked before Turnstile and before the password:
+     a disallowed environment is refused whatever the credentials are. */
+  const restricted = seewoDeviceProblem(request, env, name, body.device);
+  if (restricted) return json({ ok: false, error: restricted, code: 'seewo_device' }, 403);
   // Both the chat account gate and the /admin dashboard form come through here, so
   // this one check covers both. It runs before the auth object is called: no
   // session row and no cookie exists for a refused challenge.
@@ -2758,6 +3064,14 @@ async function handleRooms(request, env, url, ctx) {
     if (request.method !== 'POST') return fail('method not allowed', 405);
     return handleRoomPreview(request, env, token);
   }
+  if (url.pathname === '/api/rooms/join-status') {
+    if (request.method !== 'GET') return fail('method not allowed', 405);
+    return handleRoomJoinStatus(request, env, token, url);
+  }
+  if (url.pathname === '/api/rooms/join-status/cancel') {
+    if (request.method !== 'POST') return fail('method not allowed', 405);
+    return handleRoomJoinCancel(request, env, token);
+  }
   if (url.pathname === '/api/rooms/name-check') {
     if (request.method !== 'POST') return fail('method not allowed', 405);
     return handleRoomNameCheck(request, env);
@@ -3007,9 +3321,17 @@ async function handleRoomAdd(request, env, token, account) {
   // legacy row) may be filled by the caller who is naming it now.
   const existingTitle = entry && typeof entry.title === 'string' ? entry.title : '';
   const title = existingTitle !== '' ? existingTitle : checked.title;
+  /* A new room takes the mode chosen in the create dialog; an existing room
+     keeps whatever its owner set. Rooms from before this feature read free. */
+  const joinMode = entry === null
+    ? (body.joinMode === 'approval' ? 'approval' : 'free')
+    : (entry.joinMode === 'approval' ? 'approval' : 'free');
 
   const seenBody = { room, at: new Date().toISOString(), title };
-  if (entry === null) seenBody.creator = account.name;
+  if (entry === null) {
+    seenBody.creator = account.name;
+    seenBody.joinMode = joinMode;
+  }
   const seen = await readInternalJson(await callIndex(env, '/index/seen', seenBody));
   if (!seen) return fail('服务器开小差了，请重试', 500);
   if (seen.ok !== true) {
@@ -3017,6 +3339,36 @@ async function handleRoomAdd(request, env, token, account) {
        one the dialog should show. Anything else is an internal failure. */
     if (typeof seen.error === 'string' && seen.error !== '') return fail(seen.error, 400);
     return fail('服务器开小差了，请重试', 500);
+  }
+
+  /* Approval rooms do not hand a non-member a token: record the application and
+     answer pending. The owner and global admins may still join directly, and a
+     member re-opening the room keeps the normal path. */
+  if (entry !== null && joinMode === 'approval') {
+    const member = await readInternalJson(await callAuth(env, '/auth/account/rooms/member', { token, room }));
+    if (!member) return fail('服务器开小差了，请重试', 500);
+    if (member.ok !== true) return fail('未登录或登录已过期', 401);
+    if (member.member !== true && account.admin !== true) {
+      const request = await readInternalJson(await callIndex(env, '/index/join-request/add', {
+        room,
+        name: account.name,
+      }));
+      if (!request) return fail('服务器开小差了，请重试', 500);
+      if (request.ok !== true) {
+        if (request.code === 'room_missing') return fail('房间不存在', 404);
+        return fail('服务器开小差了，请重试', 500);
+      }
+      return json({
+        ok: true,
+        pending: true,
+        room,
+        title,
+        joinMode: 'approval',
+        requestedAt: request.request && request.request.requestedAt
+          ? request.request.requestedAt
+          : new Date().toISOString(),
+      });
+    }
   }
 
   const added = await readInternalJson(await callAuth(env, '/auth/account/rooms/add', { token, room }));
@@ -3047,6 +3399,23 @@ async function handleRoomAdd(request, env, token, account) {
   // it was already there (creator unchanged, possibly null for a legacy room).
   const ownerName = entry === null ? account.name : ownerNameOf(entry);
   const isOwner = sameName(ownerName, account.name);
+  /* A newly created membership starts the history gate: stamp the log's current
+     seq before the session (and its first page) is created. Existing memberships
+     answer added:false and are not re-stamped — that is what keeps a legacy
+     member's full history intact across ordinary opens. */
+  if (added.added === true) {
+    const stamped = await stampRoomJoin(env, room, account.name);
+    if (!stamped) {
+      // Best effort rollback so a failed stamp cannot leave a membership without
+      // a watermark; the account then sees the error instead of full history.
+      try {
+        await callAuth(env, '/auth/account/rooms/remove', { token, room });
+      } catch {
+        /* the 500 below is the answer that matters */
+      }
+      return fail('服务器开小差了，请重试', 500);
+    }
+  }
   /* The add dialog opens the room as soon as this answers, so the first page
      rides back with the session exactly as it does on open-by-id. */
   const opened = await createSessionWithState(
@@ -3068,13 +3437,18 @@ async function handleRoomAdd(request, env, token, account) {
     owner: ownerName,
     isOwner,
     canManage: account.admin || isOwner,
+    joinMode,
   };
   if (opened.seeded) {
     answer.messages = opened.messages;
     answer.messagesHasMore = opened.hasMore;
     answer.serverTime = opened.serverTime;
   }
-  return json(answer);
+  if (opened.historyGated && opened.hiddenCount > 0) {
+    answer.messagesHistoryGated = true;
+    answer.messagesHidden = opened.hiddenCount;
+  }
+  return jsonWithFilesCookies(answer, request, opened.token, room);
 }
 
 /**
@@ -3111,18 +3485,18 @@ async function handleRoomOpenById(request, env, token, ctx) {
   if (!body) return fail('body must be a JSON object', 400);
   if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
 
-  const member = await readInternalJson(await callAuth(env, '/auth/account/rooms/member', {
-    token,
-    room: body.room,
-  }));
+  /* Membership (auth object) and the index row are independent reads; running
+     them together removes one full round trip from every room open. */
+  const [member, entry] = await Promise.all([
+    callAuth(env, '/auth/account/rooms/member', { token, room: body.room }).then(readInternalJson),
+    findIndexedRoom(env, body.room),
+  ]);
   if (!member) return fail('服务器开小差了，请重试', 500);
   if (member.ok !== true || typeof member.name !== 'string' || member.name === '') {
     return fail('未登录或登录已过期', 401);
   }
   if (member.member !== true) return fail('房间不在你的列表里', 403);
-
   const account = { name: member.name, admin: member.admin === true };
-  const entry = await findIndexedRoom(env, body.room);
   if (entry === undefined) return fail('服务器开小差了，请重试', 500);
   if (entry === null) return fail('房间不存在', 404);
 
@@ -3154,13 +3528,18 @@ async function handleRoomOpenById(request, env, token, ctx) {
     owner: ownerName,
     isOwner,
     canManage: account.admin || isOwner,
+    joinMode: entry.joinMode === 'approval' ? 'approval' : 'free',
   };
   if (opened.seeded) {
     answer.messages = opened.messages;
     answer.messagesHasMore = opened.hasMore;
     answer.serverTime = opened.serverTime;
   }
-  return json(answer);
+  if (opened.historyGated && opened.hiddenCount > 0) {
+    answer.messagesHistoryGated = true;
+    answer.messagesHidden = opened.hiddenCount;
+  }
+  return jsonWithFilesCookies(answer, request, opened.token, body.room);
 }
 
 /**
@@ -3241,6 +3620,18 @@ async function handleRoomPreview(request, env, token) {
     );
   }
 
+  /* An existing approval room needs the mode before the user commits, and its
+     applicant needs the state of their own pending request. */
+  const joinMode = entry !== null && entry.joinMode === 'approval' ? 'approval' : 'free';
+  let requestState = null;
+  if (entry !== null && joinMode === 'approval' && member.member !== true) {
+    const status = await readInternalJson(await callIndex(env, '/index/join-status', {
+      room,
+      name: member.name,
+    }));
+    if (status && status.ok === true && status.request) requestState = status.request.state;
+  }
+
   return json({
     ok: true,
     room,
@@ -3249,6 +3640,8 @@ async function handleRoomPreview(request, env, token) {
     member: member.member === true,
     titleChecked: checkedTitle.title,
     titleTaken,
+    joinMode,
+    requestState,
   });
 }
 
@@ -3328,6 +3721,170 @@ async function handleRoomMemberRemove(request, env, identity) {
   return json({ ok: true });
 }
 
+/* ------------------------------------------------------------------ */
+/* Join modes and approval requests                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * GET /api/rooms/join-status?room=<id>: one applicant's own state.
+ *
+ * The account token is the only credential; the answer never exposes another
+ * account's application. `request` is the newest one (pending/approved/
+ * rejected), or null when the account never asked.
+ */
+async function handleRoomJoinStatus(request, env, token, url) {
+  const account = await verifyAccountSession(env, token);
+  if (!account) return fail('未登录或登录已过期', 401);
+  const room = url.searchParams.get('room');
+  if (!isRoomId(room)) return fail('room must be 32 lowercase hex characters', 400);
+  const entry = await findIndexedRoom(env, room);
+  if (entry === undefined) return fail('服务器开小差了，请重试', 500);
+  if (entry === null) return fail('房间不存在', 404);
+  const member = await readInternalJson(await callAuth(env, '/auth/account/rooms/member', { token, room }));
+  if (!member || member.ok !== true) return fail('服务器开小差了，请重试', 500);
+  const status = await readInternalJson(await callIndex(env, '/index/join-status', { room, name: account.name }));
+  if (!status) return fail('服务器开小差了，请重试', 500);
+  return json({
+    ok: true,
+    room,
+    title: typeof entry.title === 'string' ? entry.title : '',
+    joinMode: status.joinMode === 'approval' ? 'approval' : 'free',
+    member: member.member === true,
+    request: status.request || null,
+  });
+}
+
+/** POST /api/rooms/join-status/cancel { room }: drop the caller's own application. */
+async function handleRoomJoinCancel(request, env, token) {
+  const account = await verifyAccountSession(env, token);
+  if (!account) return fail('未登录或登录已过期', 401);
+  const body = await readJsonBody(request);
+  if (!body) return fail('body must be a JSON object', 400);
+  if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
+  const cancelled = await readInternalJson(await callIndex(env, '/index/join-request/cancel', {
+    room: body.room,
+    name: account.name,
+  }));
+  if (!cancelled || cancelled.ok !== true) return fail('服务器开小差了，请重试', 500);
+  return json({ ok: true });
+}
+
+/**
+ * Make one account a member of a room and stamp the history watermark.
+ * Shared by an approval and by switching an approval room back to free.
+ */
+async function approveJoinMember(env, room, name) {
+  const added = await readInternalJson(await callAuth(env, '/auth/room/add-member', { room, name }));
+  if (!added) return { ok: false, error: '服务器开小差了，请重试' };
+  if (added.ok !== true) {
+    return { ok: false, error: typeof added.error === 'string' && added.error !== '' ? added.error : '服务器开小差了，请重试' };
+  }
+  const addedName = typeof added.name === 'string' && added.name !== '' ? added.name : name;
+  if (added.added === true) {
+    const stamped = await stampRoomJoin(env, room, addedName);
+    if (!stamped) return { ok: false, error: '服务器开小差了，请重试' };
+  }
+  return { ok: true, added: added.added === true, name: addedName };
+}
+
+/** GET /api/room/join-requests: pending (or all) applications, moderator only. */
+async function handleRoomJoinRequests(env, identity, url) {
+  if (!canModerate(identity)) return fail('没有权限', 403);
+  const entry = await findIndexedRoom(env, identity.room);
+  if (entry === undefined) return fail('服务器开小差了，请重试', 500);
+  if (entry === null) return fail('房间不存在', 404);
+  const status = await readInternalJson(await callIndex(env, '/index/join-requests', {
+    room: identity.room,
+    all: url.searchParams.get('state') === 'all',
+  }));
+  if (!status || status.ok !== true) return fail('服务器开小差了，请重试', 500);
+  return json({
+    ok: true,
+    room: identity.room,
+    title: typeof entry.title === 'string' ? entry.title : '',
+    joinMode: entry.joinMode === 'approval' ? 'approval' : 'free',
+    requests: Array.isArray(status.requests) ? status.requests : [],
+  });
+}
+
+/** POST /api/room/join-requests/decide { name, approve }: settle one application. */
+async function handleRoomJoinRequestDecide(request, env, identity) {
+  if (!canModerate(identity)) return fail('没有权限', 403);
+  const body = await readJsonBody(request);
+  if (!body) return fail('body must be a JSON object', 400);
+  const name = accountNameOf(body.name);
+  if (!name) return fail('昵称需为 1-32 个字符且不含控制字符', 400);
+  if (typeof body.approve !== 'boolean') return fail('approve must be a boolean', 400);
+  const entry = await findIndexedRoom(env, identity.room);
+  if (entry === undefined) return fail('服务器开小差了，请重试', 500);
+  if (entry === null) return fail('房间不存在', 404);
+  /* Membership first, decision second: add-member is idempotent, so two
+     moderators approving at once still create exactly one membership, and the
+     conditional request update decides which of them "won". */
+  if (body.approve) {
+    const approved = await approveJoinMember(env, identity.room, name);
+    if (!approved.ok) return fail(approved.error, 500);
+  }
+  const decided = await readInternalJson(await callIndex(env, '/index/join-request/decide', {
+    room: identity.room,
+    name,
+    approve: body.approve,
+    decidedBy: identity.name,
+  }));
+  if (!decided) return fail('服务器开小差了，请重试', 500);
+  if (decided.ok !== true) {
+    if (decided.code === 'already') return fail('该申请已被处理', 409);
+    if (decided.code === 'not_found') return fail('申请不存在', 404);
+    return fail('服务器开小差了，请重试', 500);
+  }
+  return json({ ok: true, name, approved: body.approve, request: decided.request || null });
+}
+
+/** GET/POST /api/room/join-mode: read or switch free/approval, moderator only. */
+async function handleRoomJoinMode(request, env, identity) {
+  if (!canModerate(identity)) return fail('没有权限', 403);
+  const entry = await findIndexedRoom(env, identity.room);
+  if (entry === undefined) return fail('服务器开小差了，请重试', 500);
+  if (entry === null) return fail('房间不存在', 404);
+  const currentMode = entry.joinMode === 'approval' ? 'approval' : 'free';
+  if (request.method === 'GET') {
+    return json({ ok: true, joinMode: currentMode });
+  }
+  const body = await readJsonBody(request);
+  if (!body) return fail('body must be a JSON object', 400);
+  if (body.mode !== 'free' && body.mode !== 'approval') return fail('加入方式不正确', 400);
+  const updated = await readInternalJson(await callIndex(env, '/index/join-mode', {
+    room: identity.room,
+    mode: body.mode,
+  }));
+  if (!updated || updated.ok !== true) return fail('服务器开小差了，请重试', 500);
+  let approvedCount = 0;
+  if (body.mode === 'free') {
+    /* Turning approval off must not strand applicants: everybody who was
+       waiting is admitted now (each membership write is the normal add path, so
+       the history watermark is still stamped). */
+    const listed = await readInternalJson(await callIndex(env, '/index/join-requests', {
+      room: identity.room,
+      all: false,
+    }));
+    const requests = listed && listed.ok === true && Array.isArray(listed.requests) ? listed.requests : [];
+    for (const pendingRequest of requests.slice(0, 100)) {
+      const name = accountNameOf(pendingRequest && pendingRequest.name);
+      if (!name || name.toLowerCase() === String(identity.name).toLowerCase()) continue;
+      const approved = await approveJoinMember(env, identity.room, name);
+      if (!approved.ok) continue;
+      const decided = await readInternalJson(await callIndex(env, '/index/join-request/decide', {
+        room: identity.room,
+        name,
+        approve: true,
+        decidedBy: identity.name,
+      }));
+      if (decided && decided.ok === true) approvedCount += 1;
+    }
+  }
+  return json({ ok: true, joinMode: body.mode, approvedCount });
+}
+
 /**
  * POST /api/room/members/add { name }: add an existing account to this room.
  *
@@ -3374,9 +3931,24 @@ async function handleRoomMemberAdd(request, env, identity) {
     if (typeof added.error === 'string' && added.error !== '') return fail(added.error, 400);
     return fail('服务器开小差了，请重试', 500);
   }
+  const addedName = typeof added.name === 'string' && added.name !== '' ? added.name : name;
+  /* A member added from 群管理 is a new member: stamp the history watermark. An
+     account that was already in the room (added:false, a legacy membership) is
+     not re-stamped. */
+  if (added.added === true) {
+    const stamped = await stampRoomJoin(env, identity.room, addedName);
+    if (!stamped) {
+      try {
+        await callAuth(env, '/auth/room/remove-member', { room: identity.room, name: addedName });
+      } catch {
+        /* the 500 below is the answer that matters */
+      }
+      return fail('服务器开小差了，请重试', 500);
+    }
+  }
   return json({
     ok: true,
-    name: typeof added.name === 'string' && added.name !== '' ? added.name : name,
+    name: addedName,
     added: added.added === true,
   });
 }
@@ -4061,19 +4633,19 @@ async function readJsonBodyCapped(request, cap) {
  * @param {{ name: string, admin: boolean, owner: boolean, room: string }} identity
  * @returns {Promise<Response>}
  */
-async function routeApi(request, env, url, identity) {
+async function routeApi(request, env, url, identity, ctx) {
   // The quota view is checked before the /api/files/ prefix: it is a status
   // route, not an object route, and it must never be mistaken for a file name.
   if (url.pathname === '/api/files-status') {
     if (request.method !== 'GET') return fail('method not allowed', 405);
-    return handleFilesStatus(env);
+    return handleFilesStatus(env, ctx);
   }
   // Chunked uploads for files above the single-request body ceiling. These are
   // checked before the /api/files/<name> object route so the word "upload" in
   // the path is never treated as a file name.
   if (url.pathname === '/api/files/upload/init') {
     if (request.method !== 'POST') return fail('method not allowed', 405);
-    return await handleFileUploadInit(request, env, identity);
+    return await handleFileUploadInit(request, env, identity, ctx);
   }
   if (url.pathname === '/api/files/upload/part') {
     if (request.method !== 'PUT') return fail('method not allowed', 405);
@@ -4089,6 +4661,18 @@ async function routeApi(request, env, url, identity) {
   }
   if (url.pathname.startsWith('/api/files/')) return handleFile(request, env, url, identity);
 
+  if (url.pathname === '/api/room/join-requests') {
+    if (request.method !== 'GET') return fail('method not allowed', 405);
+    return handleRoomJoinRequests(env, identity, url);
+  }
+  if (url.pathname === '/api/room/join-requests/decide') {
+    if (request.method !== 'POST') return fail('method not allowed', 405);
+    return handleRoomJoinRequestDecide(request, env, identity);
+  }
+  if (url.pathname === '/api/room/join-mode') {
+    if (request.method !== 'GET' && request.method !== 'POST') return fail('method not allowed', 405);
+    return handleRoomJoinMode(request, env, identity);
+  }
   if (url.pathname === '/api/room/members') {
     if (request.method !== 'GET') return fail('method not allowed', 405);
     return handleRoomMembers(env, identity);
@@ -4427,7 +5011,7 @@ async function handleFile(request, env, url, identity) {
      */
     const downloadHeaders = (size, etag) => ({
       'Content-Type': contentType,
-      'Content-Disposition': 'attachment; filename="' + downloadNameFor(url, name) + '"',
+      'Content-Disposition': contentDispositionFor(url, name, request),
       'Cache-Control': 'private, max-age=31536000, immutable',
       'Accept-Ranges': 'bytes',
       'Content-Length': String(size),
@@ -4529,7 +5113,7 @@ async function handleFile(request, env, url, identity) {
  * @param {{ name: string, admin: boolean, owner: boolean, room: string }} identity
  * @returns {Promise<Response>}
  */
-async function handleFileUploadInit(request, env, identity) {
+async function handleFileUploadInit(request, env, identity, ctx) {
   if (request.method !== 'POST') return fail('method not allowed', 405);
   const body = await readJsonBody(request);
   if (!body) return fail('body must be a JSON object', 400);
@@ -4541,6 +5125,7 @@ async function handleFileUploadInit(request, env, identity) {
     return fail('file size must be between 0 and ' + MAX_UPLOAD_BYTES + ' bytes', 400);
   }
   if (!env.FILES) return fail('server misconfigured: the FILES bucket is not bound', 500);
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(sweepStaleMultipart(env));
   const contentType = contentTypeFor(name);
   const objectKey = room + '/' + name;
   // Rolling storage: make room for this file before reserving it.
@@ -4559,6 +5144,7 @@ async function handleFileUploadInit(request, env, identity) {
     room,
     name,
     size,
+    partCount: Number(body.partCount) || 0,
     contentType,
     uploader: identity.name,
   }));
@@ -4627,6 +5213,8 @@ async function handleFileUploadPart(request, env, url, identity) {
     if (upload.code === 'not_found') return fail('上传已失效，请重新上传', 404);
     return fail('分块大小无效', 400);
   }
+  /* An upload id alone must not let another room append to this room's MPU. */
+  if (upload.room !== identity.room) return fail('上传已失效，请重新上传', 404);
   const objectKey = upload.room + '/' + upload.name;
   let etag = '';
   try {
@@ -4659,10 +5247,14 @@ async function handleFileUploadComplete(request, env, identity) {
   const body = await readJsonBody(request);
   if (!body) return fail('body must be a JSON object', 400);
   const uploadId = typeof body.uploadId === 'string' ? body.uploadId : '';
-  const name = typeof body.name === 'string' ? body.name : '';
-  if (uploadId === '' || !isSafeKey(name)) return fail('uploadId and file name are required', 400);
+  if (uploadId === '') return fail('uploadId is required', 400);
   if (!env.FILES) return fail('server misconfigured: the FILES bucket is not bound', 500);
-  const objectKey = identity.room + '/' + name;
+  /* The ledger decides which object this upload id belongs to; a request body
+     cannot redirect the completion into another room. */
+  const info = await readInternalJson(await callIndex(env, '/index/files/mpu-lookup', { uploadId }));
+  if (!info || info.ok !== true) return fail('上传已失效，请重新上传', 404);
+  if (info.room !== identity.room || info.status !== 'open') return fail('上传已失效，请重新上传', 404);
+  const objectKey = info.room + '/' + info.name;
   const listed = await readInternalJson(await callIndex(env, '/index/files/mpu-parts', { uploadId }));
   if (!listed || listed.ok !== true || !Array.isArray(listed.parts)) return fail('上传已失效，请重新上传', 404);
   const parts = listed.parts.map((part) => ({
@@ -4698,10 +5290,20 @@ async function handleFileUploadAbort(request, env, identity) {
   const body = await readJsonBody(request);
   if (!body) return fail('body must be a JSON object', 400);
   const uploadId = typeof body.uploadId === 'string' ? body.uploadId : '';
-  const name = typeof body.name === 'string' ? body.name : '';
   if (uploadId === '') return json({ ok: true });
-  if (name && isSafeKey(name) && env.FILES) {
-    await abortMultipartUpload(env, identity.room + '/' + name, uploadId).catch(() => {});
+  const info = await readInternalJson(await callIndex(env, '/index/files/mpu-lookup', { uploadId }));
+  if (info && info.ok === true) {
+    /* Only the room that owns the upload may abort it (a stale tab on another
+       room must not kill somebody else's multipart upload). */
+    if (info.room !== identity.room) return fail('上传已失效，请重新上传', 404);
+    if (isRoomId(info.room) && isSafeKey(info.name) && env.FILES) {
+      await abortMultipartUpload(env, info.room + '/' + info.name, uploadId).catch(() => {});
+    }
+  } else {
+    const name = typeof body.name === 'string' ? body.name : '';
+    if (name && isSafeKey(name) && env.FILES) {
+      await abortMultipartUpload(env, identity.room + '/' + name, uploadId).catch(() => {});
+    }
   }
   const aborted = await readInternalJson(await callIndex(env, '/index/files/mpu-abort', { uploadId }));
   if (!aborted) return fail('服务器开小差了，请重试', 500);
@@ -4715,6 +5317,46 @@ async function abortMultipartUpload(env, objectKey, uploadId) {
   if (!env.FILES) return;
   const mpu = await env.FILES.resumeMultipartUpload(objectKey, uploadId);
   await mpu.abort();
+}
+
+/**
+ * Reap chunked uploads that a closed tab or a page refresh abandoned.
+ *
+ * A multipart upload keeps an `open` ledger row and its reserved bytes until
+ * complete or abort. Neither request ever comes when the page dies, so without
+ * this sweep the reservation leaks forever. The index lists the old rows; the
+ * Worker owns the bucket, so it aborts each R2 multipart upload and then frees
+ * the ledger row. Bounded (5 per sweep) and always best effort: the next wake-up
+ * will try the rest, and a failure never turns a normal request into an error.
+ *
+ * @param {Record<string, any>} env
+ * @returns {Promise<void>}
+ */
+async function sweepStaleMultipart(env) {
+  let listed = null;
+  try {
+    listed = await readInternalJson(await callIndex(env, '/index/files/mpu-stale', {
+      olderThanMs: 60 * 60 * 1000,
+      limit: 5,
+    }));
+  } catch {
+    return;
+  }
+  if (!listed || listed.ok !== true || !Array.isArray(listed.uploads) || listed.uploads.length === 0) return;
+  for (const upload of listed.uploads) {
+    if (!upload || typeof upload.uploadId !== 'string' || upload.uploadId === '') continue;
+    if (!isRoomId(upload.room) || !isSafeKey(upload.name)) continue;
+    try {
+      await abortMultipartUpload(env, upload.room + '/' + upload.name, upload.uploadId);
+    } catch {
+      /* R2 may already have dropped it; freeing the ledger below still matters. */
+    }
+    try {
+      await callIndex(env, '/index/files/mpu-abort', { uploadId: upload.uploadId });
+    } catch {
+      /* next sweep retries */
+    }
+  }
 }
 
 /**
@@ -4772,7 +5414,8 @@ async function fileStats(env) {
  * @param {Record<string, any>} env
  * @returns {Promise<Response>}
  */
-async function handleFilesStatus(env) {
+async function handleFilesStatus(env, ctx) {
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(sweepStaleMultipart(env));
   const stats = await fileStats(env);
   if (!stats || stats.ok !== true) return fail('服务器开小差了，请重试', 500);
   return json(stats);
@@ -5008,6 +5651,20 @@ export class Room {
         created_at TEXT NOT NULL,
         expires_at TEXT NOT NULL
       )`);
+    // The history watermark of one room: the seq in the log at the moment this
+    // account's membership was created. A member whose name is here and who is
+    // not the room owner or a global admin reads only rows newer than join_seq.
+    // A name with no row here is a membership that existed before this feature
+    // (or a legacy password-only session), and keeps the whole log. INSERT OR
+    // REPLACE through /internal/join is what a rejoin writes, so a fresh
+    // watermark replaces the old one without a delete step. A production object
+    // that once ran a build with this table already has the same shape; CREATE
+    // IF NOT EXISTS is a no-op then.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS member_joins (
+        name TEXT PRIMARY KEY COLLATE NOCASE,
+        joined_at TEXT NOT NULL,
+        join_seq INTEGER NOT NULL
+      )`);
     // The room's ephemeral voice call: one row per account currently in it.
     // This object is evicted between frames, so the membership cannot live in a
     // field; SQLite survives hibernation. Rows are deleted when the account
@@ -5101,6 +5758,33 @@ export class Room {
         created_at TEXT NOT NULL,
         last_seen TEXT NOT NULL
       )`);
+    // Free password join (the original behaviour) or approval join: the owner
+    // or a global admin decides later, and the mode can change at any time.
+    try {
+      this.sql.exec("ALTER TABLE rooms ADD COLUMN join_mode TEXT NOT NULL DEFAULT 'free'");
+    } catch {
+      // Already present, which is the normal case after the first wake-up.
+    }
+    // Pending join applications for approval rooms. One live pending request
+    // per (room, account); a rejected account may apply again. The table lives
+    // in the index object because that is the only object that owns rooms.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS join_requests (
+        id TEXT PRIMARY KEY,
+        room TEXT NOT NULL,
+        name TEXT NOT NULL COLLATE NOCASE,
+        state TEXT NOT NULL,
+        requested_at TEXT NOT NULL,
+        decided_at TEXT,
+        decided_by TEXT
+      )`);
+    this.sql.exec('CREATE INDEX IF NOT EXISTS idx_join_requests_room ON join_requests(room, state, requested_at)');
+    try {
+      this.sql.exec(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_join_requests_pending ON join_requests(room, name) WHERE state = 'pending'",
+      );
+    } catch {
+      // A database from an older build cannot have it; the duplicate is harmless.
+    }
     // The R2 file index and the free-tier quota ledger. Every object creates the
     // tables because this is one class and one constructor, but only the
     // instance named 'index' reads or writes them. One row per object key
@@ -5181,6 +5865,15 @@ export class Room {
         status TEXT
       )`);
     this.sql.exec('CREATE INDEX IF NOT EXISTS idx_mpu_room ON multipart_uploads(room)');
+    // How many parts the client announced at init. R2 requires every part but
+    // the last to be at least 5 MiB, so knowing the final part number is what
+    // lets a short remainder through. A row from before this column keeps 0,
+    // which takes the old "all parts but the first must be big" rule.
+    try {
+      this.sql.exec('ALTER TABLE multipart_uploads ADD COLUMN part_count INTEGER NOT NULL DEFAULT 0');
+    } catch {
+      // Already present, which is the normal case after the first wake-up.
+    }
     this.sql.exec(`CREATE TABLE IF NOT EXISTS multipart_parts (
         upload_id TEXT,
         part_number INTEGER,
@@ -5254,11 +5947,25 @@ export class Room {
       if (url.pathname.startsWith('/auth/')) return await this._auth(request, url);
       if (url.pathname === '/api/health') {
         if (request.method !== 'GET') return fail('method not allowed', 405);
-        return json({ ok: true, messages: this._count(), serverTime: new Date().toISOString() });
+        /* A gated member's health line counts what that member can see, not the
+           room total; the hidden count rides along additively. */
+        const identity = this._requestIdentity(request);
+        const cutoff = this._historyCutoff(identity);
+        const hidden = this._hiddenCount(cutoff);
+        const answer = {
+          ok: true,
+          messages: Math.max(0, this._count() - hidden),
+          serverTime: new Date().toISOString(),
+        };
+        if (hidden > 0) {
+          answer.historyGated = true;
+          answer.hiddenCount = hidden;
+        }
+        return json(answer);
       }
       if (url.pathname === '/api/state') {
         if (request.method !== 'GET') return fail('method not allowed', 405);
-        return this._state(url);
+        return this._state(url, request);
       }
       if (url.pathname === '/api/messages') {
         if (request.method !== 'POST') return fail('method not allowed', 405);
@@ -5359,13 +6066,28 @@ export class Room {
        and the session describe the same instant. */
     if (body.includeState === true) {
       const limit = pageSize(body.stateLimit);
-      const page = this._page(limit, null);
-      return json({
+      /* The first page rides on session creation, so it must apply the same
+         history cutoff /api/state and the socket hello will: use the identity
+         of the session being created (the watermark was written before this
+         call by the Worker). */
+      const cutoff = this._historyCutoff({
+        name: typeof body.name === 'string' ? body.name : '',
+        admin: body.admin === true,
+        owner: body.owner === true,
+      });
+      const page = this._page(limit, null, cutoff);
+      const answer = {
         ok: true,
         messages: page.messages,
         hasMore: page.hasMore,
         serverTime: new Date().toISOString(),
-      });
+      };
+      const hidden = this._hiddenCount(cutoff);
+      if (hidden > 0) {
+        answer.historyGated = true;
+        answer.hiddenCount = hidden;
+      }
+      return json(answer);
     }
     return json({ ok: true });
   }
@@ -6245,6 +6967,10 @@ export class Room {
       if (request.method !== 'GET') return fail('method not allowed', 405);
       return this._internalRecent(url);
     }
+    if (url.pathname === '/internal/join') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._internalJoin(request);
+    }
     if (url.pathname === '/internal/revoke') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
       return await this._internalRevoke(request);
@@ -6287,6 +7013,30 @@ export class Room {
     if (url.pathname === '/index/rename') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
       return await this._indexRename(request);
+    }
+    if (url.pathname === '/index/join-mode') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexJoinMode(request);
+    }
+    if (url.pathname === '/index/join-request/add') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexJoinRequestAdd(request);
+    }
+    if (url.pathname === '/index/join-request/decide') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexJoinRequestDecide(request);
+    }
+    if (url.pathname === '/index/join-request/cancel') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexJoinRequestCancel(request);
+    }
+    if (url.pathname === '/index/join-requests') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexJoinRequests(request);
+    }
+    if (url.pathname === '/index/join-status') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexJoinStatus(request);
     }
     if (url.pathname === '/index/files/reserve') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
@@ -6347,6 +7097,14 @@ export class Room {
     if (url.pathname === '/index/files/mpu-abort-room') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
       return await this._indexFilesMpuAbortRoom(request);
+    }
+    if (url.pathname === '/index/files/mpu-lookup') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexFilesMpuLookup(request);
+    }
+    if (url.pathname === '/index/files/mpu-stale') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexFilesMpuStale(request);
     }
     if (url.pathname === '/index/files/roll-evict') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
@@ -6415,7 +7173,7 @@ export class Room {
       }
     }
     this.sql.exec(
-      'INSERT INTO rooms (room, created_at, last_seen, title, creator) VALUES (?, ?, ?, ?, ?) ' +
+      'INSERT INTO rooms (room, created_at, last_seen, title, creator, join_mode) VALUES (?, ?, ?, ?, ?, ?) ' +
         'ON CONFLICT(room) DO UPDATE SET last_seen = excluded.last_seen, ' +
         "title = CASE WHEN (title IS NULL OR title = '') AND excluded.title IS NOT NULL " +
         'THEN excluded.title ELSE title END, ' +
@@ -6426,7 +7184,14 @@ export class Room {
       at,
       title,
       creator,
+      body.joinMode === 'approval' ? 'approval' : 'free',
     );
+    // A brand-new room row means a fresh room (the same password can create a
+    // new room after a dissolve); stale requests from the old room id must not
+    // apply to it.
+    if (existingTitleRows.length === 0) {
+      this.sql.exec('DELETE FROM join_requests WHERE room = ?', body.room);
+    }
     return json({ ok: true });
   }
 
@@ -6471,7 +7236,7 @@ export class Room {
     const room = url.searchParams.get('room');
     if (!isRoomId(room)) return fail('room must be 32 lowercase hex characters', 400);
     const rows = [...this.sql.exec(
-      'SELECT room, created_at, last_seen, title, creator FROM rooms WHERE room = ?',
+      'SELECT room, created_at, last_seen, title, creator, join_mode FROM rooms WHERE room = ?',
       room,
     )];
     if (rows.length === 0) return json({ ok: true, room: null });
@@ -6483,6 +7248,7 @@ export class Room {
         lastSeen: String(rows[0].last_seen),
         title: rows[0].title != null ? String(rows[0].title) : null,
         creator: rows[0].creator != null ? String(rows[0].creator) : null,
+        joinMode: rows[0].join_mode === 'approval' ? 'approval' : 'free',
       },
     });
   }
@@ -6504,6 +7270,9 @@ export class Room {
     if (!body) return fail('body must be a JSON object', 400);
     if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
     this.sql.exec('DELETE FROM rooms WHERE room = ?', body.room);
+    // The room id is derived from its password, so a later room with the same
+    // password reuses this id: old applications must not leak into it.
+    this.sql.exec('DELETE FROM join_requests WHERE room = ?', body.room);
     return json({ ok: true });
   }
 
@@ -6543,6 +7312,174 @@ export class Room {
     }
     this.sql.exec('UPDATE rooms SET title = ? WHERE room = ?', checked.title, body.room);
     return json({ ok: true, updated: true });
+  }
+
+  // -------------------------------------------------------------------------
+  // Join modes and approval requests (index instance only)
+  // -------------------------------------------------------------------------
+
+  /**
+   * /index/join-mode: read or set one room's join mode.
+   *
+   * POST { room, mode } sets it; mode must be 'free' or 'approval'. The
+   * Worker checks that the caller may manage the room before calling this; the
+   * index object only owns the value.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _indexJoinMode(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
+    if (body.mode !== 'free' && body.mode !== 'approval') return fail('加入方式不正确', 400);
+    this.sql.exec('UPDATE rooms SET join_mode = ? WHERE room = ?', body.mode, body.room);
+    const rows = [...this.sql.exec('SELECT join_mode FROM rooms WHERE room = ?', body.room)];
+    if (rows.length === 0) return json({ ok: true, updated: false, joinMode: 'free' });
+    return json({ ok: true, updated: true, joinMode: String(rows[0].join_mode) === 'approval' ? 'approval' : 'free' });
+  }
+
+  /** Map one join_requests row to the public shape. */
+  _joinRequestOf(row) {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      state: String(row.state),
+      requestedAt: String(row.requested_at),
+      decidedAt: row.decided_at != null ? String(row.decided_at) : null,
+      decidedBy: row.decided_by != null ? String(row.decided_by) : null,
+    };
+  }
+
+  /**
+   * /index/join-request/add: record one pending application.
+   *
+   * Idempotent for a duplicate live request: the existing pending row is
+   * returned rather than a second row inserted (the partial unique index also
+   * refuses it). The room must still exist.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _indexJoinRequestAdd(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
+    const name = accountNameOf(body.name);
+    if (!name) return fail('name is required', 400);
+    const roomRows = [...this.sql.exec('SELECT join_mode FROM rooms WHERE room = ?', body.room)];
+    if (roomRows.length === 0) return json({ ok: false, code: 'room_missing' });
+    const existing = [...this.sql.exec(
+      "SELECT * FROM join_requests WHERE room = ? AND name = ? AND state = 'pending'",
+      body.room,
+      name,
+    )];
+    if (existing.length > 0) return json({ ok: true, duplicate: true, request: this._joinRequestOf(existing[0]) });
+    const at = new Date().toISOString();
+    const id = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : String(Date.now()) + Math.random().toString(16).slice(2);
+    this.sql.exec(
+      "INSERT INTO join_requests (id, room, name, state, requested_at) VALUES (?, ?, ?, 'pending', ?)",
+      id,
+      body.room,
+      name,
+      at,
+    );
+    const rows = [...this.sql.exec('SELECT * FROM join_requests WHERE id = ?', id)];
+    return json({ ok: true, duplicate: false, request: this._joinRequestOf(rows[0]) });
+  }
+
+  /** /index/join-requests: pending applications for one room (or all states). */
+  async _indexJoinRequests(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
+    const all = body.all === true;
+    const rows = all
+      ? [...this.sql.exec(
+        'SELECT * FROM join_requests WHERE room = ? ORDER BY requested_at DESC, name ASC LIMIT 200',
+        body.room,
+      )]
+      : [...this.sql.exec(
+        "SELECT * FROM join_requests WHERE room = ? AND state = 'pending' ORDER BY requested_at ASC, name ASC LIMIT 200",
+        body.room,
+      )];
+    return json({ ok: true, requests: rows.map((row) => this._joinRequestOf(row)) });
+  }
+
+  /**
+   * /index/join-request/decide: settle one pending application atomically.
+   *
+   * The conditional UPDATE is the whole concurrency control: two moderators who
+   * click at the same time produce one changed row and one `already` answer, so
+   * the approval can never add a second membership.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _indexJoinRequestDecide(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
+    const name = accountNameOf(body.name);
+    if (!name) return fail('name is required', 400);
+    if (typeof body.approve !== 'boolean') return fail('approve must be a boolean', 400);
+    const state = body.approve ? 'approved' : 'rejected';
+    const decidedBy = accountNameOf(body.decidedBy) || '';
+    const at = new Date().toISOString();
+    this.sql.exec(
+      "UPDATE join_requests SET state = ?, decided_at = ?, decided_by = ? " +
+        "WHERE room = ? AND name = ? AND state = 'pending'",
+      state,
+      at,
+      decidedBy,
+      body.room,
+      name,
+    );
+    const rows = [...this.sql.exec(
+      'SELECT * FROM join_requests WHERE room = ? AND name = ? ORDER BY requested_at DESC, rowid DESC LIMIT 1',
+      body.room,
+      name,
+    )];
+    if (rows.length === 0) return json({ ok: false, code: 'not_found' });
+    const row = rows[0];
+    if (String(row.state) !== state || String(row.decided_at || '') !== at) {
+      return json({ ok: false, code: 'already', request: this._joinRequestOf(row) });
+    }
+    return json({ ok: true, request: this._joinRequestOf(row) });
+  }
+
+  /** /index/join-request/cancel: drop the caller's own pending application. */
+  async _indexJoinRequestCancel(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
+    const name = accountNameOf(body.name);
+    if (!name) return fail('name is required', 400);
+    this.sql.exec("DELETE FROM join_requests WHERE room = ? AND name = ? AND state = 'pending'", body.room, name);
+    return json({ ok: true });
+  }
+
+  /** /index/join-status: the newest application of one account for one room. */
+  async _indexJoinStatus(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
+    const name = accountNameOf(body.name);
+    if (!name) return fail('name is required', 400);
+    const roomRows = [...this.sql.exec('SELECT join_mode FROM rooms WHERE room = ?', body.room)];
+    const requests = [...this.sql.exec(
+      'SELECT * FROM join_requests WHERE room = ? AND name = ? ORDER BY requested_at DESC, rowid DESC LIMIT 1',
+      body.room,
+      name,
+    )];
+    return json({
+      ok: true,
+      roomExists: roomRows.length > 0,
+      joinMode: roomRows.length > 0 && String(roomRows[0].join_mode) === 'approval' ? 'approval' : 'free',
+      request: requests.length > 0 ? this._joinRequestOf(requests[0]) : null,
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -6662,14 +7599,16 @@ export class Room {
         fileCounts[status] = Number(row.n);
       }
     }
-    const storagePercent = percentOf(usage.storageBytes, FILE_ROLL_BYTES);
+    const storagePercent = percentOf(usage.storageBytes, limits.storageCap);
     const classAPercent = percentOf(usage.classA, limits.classACap);
     const classBPercent = percentOf(usage.classB, limits.classBCap);
     const uploadsEnabled = !usage.uploadPaused
+      && usage.storageBytes < limits.storageCap
       && usage.storageBytes < FILE_ROLL_BYTES
       && usage.classA < limits.classACap;
     const downloadsEnabled = usage.classB < limits.classBCap;
     const reasons = [];
+    if (usage.storageBytes >= limits.storageCap) reasons.push('存储空间即将用尽，请删除旧文件后重试');
     if (usage.storageBytes >= FILE_ROLL_BYTES) reasons.push('存储空间已满');
     if (usage.classA >= limits.classACap) reasons.push('R2 写入操作额度即将用尽');
     if (usage.uploadPaused && usage.uploadPausedReason !== '' && !reasons.includes(usage.uploadPausedReason)) {
@@ -6794,6 +7733,18 @@ export class Room {
         ok: false,
         code: 'roll_full',
         reason: '存储空间已满，请清理旧文件后重试',
+        stats: this._fileStats(limits),
+      });
+    }
+    /* The account quota is the deployment's real R2 allowance: crossing it
+       pauses uploads (deletes still work, so the user can free space). The
+       rolling cap above only prevents growing past the bucket's own 10 GB. */
+    if (usage.storageBytes + size > limits.storageCap) {
+      this._filePauseUploads('存储空间即将用尽，请删除旧文件后重试');
+      return json({
+        ok: false,
+        code: 'files_disabled',
+        reason: '存储空间即将用尽，请删除旧文件后重试',
         stats: this._fileStats(limits),
       });
     }
@@ -7064,6 +8015,11 @@ export class Room {
     if (uploadId === '') return json({ ok: false, code: 'invalid' });
     const contentType = typeof body.contentType === 'string' ? body.contentType.slice(0, 200) : '';
     const uploader = typeof body.uploader === 'string' ? body.uploader.slice(0, 200) : '';
+    /* How many parts this upload will have. R2 only requires non-final parts to
+       be >=5 MiB, so the count is what lets a short remainder through; a client
+       that does not send it keeps the old rule. */
+    const rawPartCount = Number(body.partCount);
+    const partCount = Number.isSafeInteger(rawPartCount) && rawPartCount > 0 && rawPartCount <= 10_000 ? rawPartCount : 0;
     const limits = r2Limits(this.env);
     const usage = this._fileUsage();
     if (usage.storageBytes + size > FILE_ROLL_BYTES) {
@@ -7078,8 +8034,8 @@ export class Room {
     const existing = [...this.sql.exec('SELECT 1 AS hit FROM multipart_uploads WHERE upload_id = ?', uploadId)];
     if (existing.length > 0) return json({ ok: false, code: 'file_exists', stats: this._fileStats(limits) });
     this.sql.exec(
-      'INSERT INTO multipart_uploads (upload_id, room, name, size, content_type, uploader, created_at, status) ' +
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO multipart_uploads (upload_id, room, name, size, content_type, uploader, created_at, status, part_count) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       uploadId,
       body.room,
       body.name,
@@ -7088,6 +8044,7 @@ export class Room {
       uploader,
       now,
       'open',
+      partCount,
     );
     this.sql.exec('UPDATE file_usage SET storage_bytes = storage_bytes + ? WHERE id = 1', size);
     return json({ ok: true, uploadId, name: body.name, size, stats: this._fileStats(limits) });
@@ -7112,9 +8069,15 @@ export class Room {
     const size = Number(body.size);
     if (uploadId === '' || !Number.isSafeInteger(partNumber) || partNumber < 1) return json({ ok: false, code: 'invalid' });
     if (!Number.isSafeInteger(size) || size < 0 || size > MAX_UPLOAD_BYTES) return json({ ok: false, code: 'invalid' });
-    const upload = [...this.sql.exec('SELECT status, room, name FROM multipart_uploads WHERE upload_id = ?', uploadId)];
+    const upload = [...this.sql.exec('SELECT status, room, name, part_count FROM multipart_uploads WHERE upload_id = ?', uploadId)];
     if (upload.length === 0 || String(upload[0].status) !== 'open') return json({ ok: false, code: 'not_found' });
-    if (partNumber > 1 && size < MPU_MIN_PART_BYTES) return json({ ok: false, code: 'invalid' });
+    const partCount = Number(upload[0].part_count) || 0;
+    /* R2 rejects any non-final part under 5 MiB. A client that announces its
+       part count may send a short final part; without the count, keep the old
+       rule (only part 1 may be short, which is safe for the 10 MiB client). */
+    if (size < MPU_MIN_PART_BYTES && !(partCount > 0 && partNumber === partCount)) {
+      return json({ ok: false, code: 'invalid' });
+    }
     const limits = r2Limits(this.env);
     const usage = this._fileUsage();
     if (usage.classA + 1 > limits.classACap) {
@@ -7253,6 +8216,77 @@ export class Room {
     this.sql.exec('UPDATE file_usage SET storage_bytes = MAX(0, storage_bytes - ?), class_a = class_a + 1 WHERE id = 1', size);
     this._fileRefreshUploadsPause();
     return json({ ok: true });
+  }
+
+  /**
+   * /index/files/mpu-lookup: the ledger row of one chunked upload.
+   *
+   * The Worker uses it to verify that the caller's room owns the upload and to
+   * build the R2 object key from the ledger instead of from the request body:
+   * an upload id alone must never let a second room append parts to, complete
+   * or abort a first room's multipart upload.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _indexFilesMpuLookup(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    const uploadId = typeof body.uploadId === 'string' ? body.uploadId : '';
+    if (uploadId === '') return json({ ok: false, code: 'not_found' });
+    const rows = [...this.sql.exec(
+      'SELECT upload_id, room, name, size, content_type, status FROM multipart_uploads WHERE upload_id = ?',
+      uploadId,
+    )];
+    if (rows.length === 0) return json({ ok: false, code: 'not_found' });
+    const row = rows[0];
+    return json({
+      ok: true,
+      uploadId: String(row.upload_id),
+      room: String(row.room || ''),
+      name: String(row.name || ''),
+      size: Number.isFinite(Number(row.size)) ? Number(row.size) : 0,
+      contentType: String(row.content_type || ''),
+      status: String(row.status || ''),
+    });
+  }
+
+  /**
+   * /index/files/mpu-stale: chunked uploads abandoned long enough to reap.
+   *
+   * A page refresh or a killed tab leaves an `open` row and its reserved bytes
+   * forever: the stale sweep for the plain PUT path only touches `files`. The
+   * Worker asks for these rows, aborts the R2 multipart uploads it owns, and
+   * then calls /index/files/mpu-abort to free the ledger bytes. Rows are
+   * returned oldest-first with a small cap so one sweep stays bounded.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _indexFilesMpuStale(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    const olderThanMs = Number(body.olderThanMs);
+    const ttl = Number.isSafeInteger(olderThanMs) && olderThanMs > 60_000 ? olderThanMs : 60 * 60 * 1000;
+    const limit = Math.min(20, Math.max(1, Number(body.limit) || 5));
+    const cutoff = new Date(Date.now() - ttl).toISOString();
+    const rows = [...this.sql.exec(
+      'SELECT upload_id, room, name, size, created_at FROM multipart_uploads ' +
+        'WHERE status = ? AND created_at < ? ORDER BY created_at ASC LIMIT ?',
+      'open',
+      cutoff,
+      limit,
+    )];
+    return json({
+      ok: true,
+      uploads: rows.map((row) => ({
+        uploadId: String(row.upload_id),
+        room: String(row.room || ''),
+        name: String(row.name || ''),
+        size: Number.isFinite(Number(row.size)) ? Number(row.size) : 0,
+        createdAt: String(row.created_at || ''),
+      })),
+    });
   }
 
   /**
@@ -7429,6 +8463,42 @@ export class Room {
   }
 
   /**
+   * /internal/join: write the history watermark for one newly joined member.
+   *
+   * Called by the Worker only after a membership row was created (account list
+   * add, password join, moderator member add, or an approval). The watermark is
+   * the log's current newest seq, so every row at or below it belongs to before
+   * this membership and is skipped when that member reads. A rejoin overwrites
+   * the row with a fresh, higher seq; a room clear keeps the row (messages.seq
+   * is AUTOINCREMENT so the watermark stays meaningful); a dissolve deletes it
+   * with the rest of the room.
+   *
+   * This route is private in the same way every /internal route is: the public
+   * table never forwards /internal/*, and the object has no address of its own.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _internalJoin(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    const name = accountNameOf(body.name);
+    if (!name) return fail('name is required', 400);
+    const joinedAt = typeof body.joinedAt === 'string' && !Number.isNaN(Date.parse(body.joinedAt))
+      ? body.joinedAt
+      : new Date().toISOString();
+    this.sql.exec(
+      'INSERT OR REPLACE INTO member_joins (name, joined_at, join_seq) ' +
+        'SELECT ?, ?, COALESCE(MAX(seq), 0) FROM messages',
+      name,
+      joinedAt,
+    );
+    const rows = [...this.sql.exec('SELECT join_seq FROM member_joins WHERE name = ?', name)];
+    const joinSeq = rows.length > 0 ? Number(rows[0].join_seq) : 0;
+    return json({ ok: true, joinSeq: Number.isSafeInteger(joinSeq) && joinSeq > 0 ? joinSeq : 0 });
+  }
+
+  /**
    * /internal/dissolve: end the room.
    *
    * Everything the room owns goes in one step: the log, the tombstones, every
@@ -7446,6 +8516,10 @@ export class Room {
     this.sql.exec('DELETE FROM messages');
     this.sql.exec('DELETE FROM deleted');
     this.sql.exec('DELETE FROM sessions');
+    /* The room id is derived from the password, so the same password creates a
+       brand-new room after a dissolve: the old members' watermarks must not
+       gate the new room's members. */
+    this.sql.exec('DELETE FROM member_joins');
     this._broadcast({ type: 'messages-reset' });
     for (const ws of this.ctx.getWebSockets(ROOM_TAG)) {
       try {
@@ -7479,20 +8553,67 @@ export class Room {
   }
 
   /**
+   * The exclusive lower seq this caller may read, or 0 for "no cutoff".
+   *
+   * A room owner and a global admin always see the whole log; so does any name
+   * with no member_joins row (a member from before this feature, or a legacy
+   * password-only session). Everybody else reads only rows newer than the
+   * watermark written when their membership was created. The watermark is a
+   * seq, so a cleared log cannot move it backwards: messages.seq is
+   * AUTOINCREMENT and survives a clear.
+   *
+   * @param {{ name: string, admin: boolean, owner: boolean }|null} identity
+   * @returns {number}
+   */
+  _historyCutoff(identity) {
+    if (!identity) return 0;
+    if (identity.admin === true || identity.owner === true) return 0;
+    const rows = [...this.sql.exec('SELECT join_seq FROM member_joins WHERE name = ?', identity.name)];
+    if (rows.length === 0) return 0;
+    const seq = Number(rows[0].join_seq);
+    return Number.isSafeInteger(seq) && seq > 0 ? seq : 0;
+  }
+
+  /** How many rows sit at or below a cutoff (i.e. are hidden from this member). */
+  _hiddenCount(cutoff) {
+    if (!Number.isSafeInteger(cutoff) || cutoff <= 0) return 0;
+    const rows = [...this.sql.exec('SELECT COUNT(*) AS n FROM messages WHERE seq <= ?', cutoff)];
+    return rows.length > 0 ? Number(rows[0].n) || 0 : 0;
+  }
+
+  /** The identity fields the Worker forwards on every request, or null. */
+  _requestIdentity(request) {
+    try {
+      return identityOf(request);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * One page of the log, oldest first, plus whether older rows remain.
    *
    * The page is read newest-first with one row over the page size — the
    * cheapest possible "is there more" test — and then reversed, so a client
-   * always appends what it receives.
+   * always appends what it receives. `cutoff` is the history watermark of a
+   * gated member; rows at or below it are invisible to that caller.
    *
    * @param {number} limit
    * @param {number|null} before exclusive upper seq, or null for the newest page
+   * @param {number} [cutoff] exclusive lower seq bound; 0 means none
    * @returns {{ messages: object[], hasMore: boolean }}
    */
-  _page(limit, before) {
+  _page(limit, before, cutoff = 0) {
+    const floor = Number.isSafeInteger(cutoff) && cutoff > 0 ? cutoff : 0;
+    if (before !== null && floor > 0 && before <= floor) return { messages: [], hasMore: false };
     const rows = before === null
-      ? [...this.sql.exec(SELECT_MESSAGES + ' ORDER BY seq DESC LIMIT ?', limit + 1)]
-      : [...this.sql.exec(SELECT_MESSAGES + ' WHERE seq < ? ORDER BY seq DESC LIMIT ?', before, limit + 1)];
+      ? [...this.sql.exec(SELECT_MESSAGES + ' WHERE seq > ? ORDER BY seq DESC LIMIT ?', floor, limit + 1)]
+      : [...this.sql.exec(
+        SELECT_MESSAGES + ' WHERE seq < ? AND seq > ? ORDER BY seq DESC LIMIT ?',
+        before,
+        floor,
+        limit + 1,
+      )];
     const hasMore = rows.length > limit;
     const page = (hasMore ? rows.slice(0, limit) : rows).reverse();
     return { messages: page.map(messageOf), hasMore };
@@ -7506,16 +8627,20 @@ export class Room {
    * behind than a page, the newest DEFAULT_PAGE rows are sent (the same set a
    * cursor-less hello has always sent) and hasMore says it is not contiguous.
    * Normally the gap is zero or a handful of frames, so the hello stays tiny.
+   * The history cutoff is folded into the lower bound so a gated member can
+   * never use an old cursor to read past their join.
    *
    * @param {number} after exclusive lower seq
+   * @param {number} [cutoff] exclusive lower seq bound; 0 means none
    * @returns {{ messages: object[], hasMore: boolean }}
    */
-  _seedAfter(after) {
+  _seedAfter(after, cutoff = 0) {
+    const floor = Number.isSafeInteger(cutoff) && cutoff > 0 ? Math.max(after, cutoff) : after;
     /* Read newest-first so the cap keeps the newest rows, then reverse for the
        oldest-first order every other page uses. */
     const rows = [...this.sql.exec(
       SELECT_MESSAGES + ' WHERE seq > ? ORDER BY seq DESC LIMIT ?',
-      after,
+      floor,
       DEFAULT_PAGE + 1,
     )];
     const hasMore = rows.length > DEFAULT_PAGE;
@@ -7523,21 +8648,41 @@ export class Room {
     return { messages: page.reverse().map(messageOf), hasMore };
   }
 
-  /** GET /api/state */
-  _state(url) {
+  /**
+   * GET /api/state
+   *
+   * The caller's identity is read from the private Worker headers; a gated
+   * member's page starts after their join watermark and the answer says how
+   * many older messages were withheld (additive fields only — every existing
+   * key is byte-for-byte unchanged).
+   */
+  _state(url, request) {
+    const identity = request ? this._requestIdentity(request) : null;
+    const cutoff = this._historyCutoff(identity);
     const limit = pageSize(url.searchParams.get('limit'));
     const raw = url.searchParams.get('before');
     let page;
     if (raw === null || raw === '') {
-      page = this._page(limit, null);
+      page = this._page(limit, null, cutoff);
     } else {
       const before = Number(raw);
       // A cursor that cannot be read is refused rather than ignored: silently
       // answering with the newest page would leave a client paging in circles.
       if (!Number.isSafeInteger(before) || before < 0) return fail('before must be a sequence number', 400);
-      page = this._page(limit, before);
+      page = this._page(limit, before, cutoff);
     }
-    return json({ ok: true, messages: page.messages, hasMore: page.hasMore, serverTime: new Date().toISOString() });
+    const answer = {
+      ok: true,
+      messages: page.messages,
+      hasMore: page.hasMore,
+      serverTime: new Date().toISOString(),
+    };
+    const hidden = this._hiddenCount(cutoff);
+    if (hidden > 0) {
+      answer.historyGated = true;
+      answer.hiddenCount = hidden;
+    }
+    return json(answer);
   }
 
   /** POST /api/messages */
@@ -7677,11 +8822,14 @@ export class Room {
   }
 
   /**
-   * Remove a message and remember its name. Admin or owner only.
+   * Remove a message and remember its name.
    *
-   * Moderation belongs to the room, not only to the site: the session records
-   * both flags, and either one may withdraw anything in the room. A member's
-   * attempt stops before any row is touched, so a 403 is not a partial delete.
+   * A moderator (room owner or global admin) may withdraw anything in the room.
+   * A normal member may withdraw only messages they themselves sent: the row's
+   * stored `sender` column is compared with the session name, so the client's
+   * "撤回消息" entry works for own messages while a member still cannot delete
+   * somebody else's. A member's attempt against another sender stops before any
+   * row is touched, so a 403 is not a partial delete.
    * For a moderator, the tombstone is written whether or not a row matched: a
    * client saying this name is gone is telling us a fact worth keeping, and the
    * row may already have been removed by that same client on an earlier attempt.
@@ -7691,7 +8839,12 @@ export class Room {
    * @returns {Promise<boolean>} false when the caller may not withdraw it
    */
   async _withdraw(remoteName, identity) {
-    if (!identity || (!identity.admin && !identity.owner)) return false;
+    if (!identity) return false;
+    const moderator = Boolean(identity.admin || identity.owner);
+    if (!moderator) {
+      const rows = [...this.sql.exec('SELECT sender FROM messages WHERE remote_name = ?', remoteName)];
+      if (rows.length === 0 || String(rows[0].sender) !== String(identity.name)) return false;
+    }
     const attachment = this._attachmentOf(remoteName);
     this.sql.exec('DELETE FROM messages WHERE remote_name = ?', remoteName);
     this.sql.exec(
@@ -7831,17 +8984,22 @@ export class Room {
     // already in the room's voice call, so a fresh page can draw both without a
     // second round trip.
     const after = seedCursor(new URL(request.url).searchParams.get('after'));
-    const seed = after === null ? this._page(DEFAULT_PAGE, null) : this._seedAfter(after);
-    server.send(
-      JSON.stringify({
-        type: 'hello',
-        serverTime: new Date().toISOString(),
-        messages: seed.messages,
-        hasMore: seed.hasMore,
-        presence: this._presence(),
-        call: this._callState(),
-      }),
-    );
+    const cutoff = this._historyCutoff(identity);
+    const seed = after === null ? this._page(DEFAULT_PAGE, null, cutoff) : this._seedAfter(after, cutoff);
+    const hello = {
+      type: 'hello',
+      serverTime: new Date().toISOString(),
+      messages: seed.messages,
+      hasMore: seed.hasMore,
+      presence: this._presence(),
+      call: this._callState(),
+    };
+    const hidden = this._hiddenCount(cutoff);
+    if (hidden > 0) {
+      hello.historyGated = true;
+      hello.hiddenCount = hidden;
+    }
+    server.send(JSON.stringify(hello));
     // Everyone else learns about the new socket now; the new socket is included,
     // so a client that ignored the hello's copy still ends up with a live list.
     this._broadcastPresence();
