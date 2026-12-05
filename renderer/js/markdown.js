@@ -748,7 +748,11 @@ function renderPlainText(text) {
     /\b(https?:\/\/[^\s<>"']+)/g,
     (url) => `<a href="${url}" target="_blank" rel="noreferrer noopener">${url}</a>`,
   )
-  return `<p>${linked.replace(/\n/g, '<br>\n')}</p>`
+  /* One <br> per source newline, with NO literal newline after it: `.md p` uses
+     white-space: pre-wrap (to keep runs of spaces), so a "\n" left in the HTML
+     after the <br> would be painted as a second, empty line. That is the extra
+     blank line non-Markdown messages showed between every two lines. */
+  return `<p>${linked.replace(/\n/g, '<br>')}</p>`
 }
 
 // ---------------------------------------------------------------------------
@@ -783,6 +787,13 @@ md.inline.ruler.after('escape', 'math_inline', mathInlineRule)
 md.inline.ruler.before('text', 'mention', mentionRule)
 
 md.renderer.rules.fence = renderFence
+
+/* Same double-line bug as renderPlainText, for real Markdown messages:
+   markdown-it's default hardbreak/softbreak renderers emit <br>\n, and the
+   pre-wrap paragraph then paints the leftover "\n" as an extra empty line.
+   Return the break alone; an intentional blank line is still two <br> tokens. */
+md.renderer.rules.hardbreak = () => '<br>'
+md.renderer.rules.softbreak = () => '<br>'
 
 /** The everyone-mention token the composer's picker inserts for owners/admins. */
 const MENTION_ALL = '@所有人'
@@ -838,7 +849,7 @@ md.renderer.rules.image = (tokens, idx, options, env, self) => {
  * @returns {{html: string, plain: boolean}}
  */
 export function renderMarkdown(text) {
-  const source = String(text ?? '')
+  const source = String(text ?? '').replace(/\r\n?/g, '\n')
   if (source.length === 0) return { html: '', plain: true }
 
   // Long messages skip parsing entirely so the list stays responsive.
@@ -847,7 +858,10 @@ export function renderMarkdown(text) {
   }
 
   try {
-    return { html: md.render(source), plain: false }
+    /* The renderer overrides above already return <br> without a newline; this
+       final replace also covers a plugin emitting markdown-it's default
+       <br>\n form, because pre-wrap would paint that newline as an empty line. */
+    return { html: md.render(source).replace(/<br>\n/g, '<br>'), plain: false }
   } catch {
     // A parser fault must never blank a message.
     return { html: renderPlainText(source), plain: true }
