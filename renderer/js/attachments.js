@@ -112,25 +112,6 @@ export function isWebHost() {
   return window.tcpchat?.files?.pasteSupported === true
 }
 
-function attachMenuItems(remoteName, attach, extra = []) {
-  const items = []
-  /* Large files on the web: one browser download stream can crawl on a long or
-     rate-shaped route, so offer the parallel byte-range downloader next to the
-     normal entries. Small files do not need it, and browsers without the File
-     System Access API hide it (the normal download is still there). */
-  if (canAccelerateDownload(attach)) {
-    items.push({ label: '加速下载（多段）', action: () => downloadAcceleratedWithToast(remoteName) })
-  }
-  items.push(
-    { label: isWebHost() ? '下载附件' : '打开附件', action: () => openAttachmentWithToast(remoteName) },
-    { label: '另存为…', action: () => saveAttachmentWithToast(remoteName) },
-    ...extra,
-    { separator: true },
-    { label: `大小 ${humanSize(attach.size)}`, disabled: true },
-  )
-  return items
-}
-
 /* ------------------------------------------------------------------ */
 /* The per-attachment ⋮ menu                                           */
 /* ------------------------------------------------------------------ */
@@ -202,7 +183,7 @@ function attachMenuButton(remoteName, attach, openMenu, style = {}) {
     if (now - lastOpened < 400) return
     lastOpened = now
     const rect = button.getBoundingClientRect()
-    openMenu(attachMenuItems(remoteName, attach), {
+    openMenu([], {
       clientX: rect.left + rect.width / 2,
       clientY: rect.bottom + 2,
     })
@@ -351,7 +332,7 @@ export function renderAttachment(attach, remoteName, openMenu) {
           // propagation this menu opens and is instantly replaced by the message
           // menu, so "打开附件" is never reachable from the card.
           event.stopPropagation()
-          openMenu(attachMenuItems(remoteName, attach), event)
+          openMenu([], event)
         },
         onerror: () => {
           invalidateAttachment(remoteName)
@@ -381,7 +362,7 @@ export function renderAttachment(attach, remoteName, openMenu) {
           // propagation this menu opens and is instantly replaced by the message
           // menu, so "打开附件" is never reachable from the card.
           event.stopPropagation()
-          openMenu(attachMenuItems(remoteName, attach), event)
+          openMenu([], event)
         },
       })
       const badge = h('div', {
@@ -464,7 +445,7 @@ export function renderAttachment(attach, remoteName, openMenu) {
             // The bubble underneath listens for contextmenu too: without this the
             // attachment menu opens and is instantly replaced by the message menu.
             event.stopPropagation()
-            openMenu(attachMenuItems(remoteName, attach), event)
+            openMenu([], event)
           },
         })
         el.addEventListener('error', () => fail('音频无法播放，点此重试'))
@@ -542,7 +523,7 @@ export function renderAttachment(attach, remoteName, openMenu) {
           // The bubble underneath listens for contextmenu too: without this the
           // attachment menu opens and is instantly replaced by the message menu.
           event.stopPropagation()
-        openMenu(attachMenuItems(remoteName, attach), event)
+        openMenu([], event)
       },
     },
     [
@@ -734,7 +715,7 @@ function renderVoice(attach, remoteName, openMenu) {
           // The bubble underneath listens for contextmenu too: without this the
           // attachment menu opens and is instantly replaced by the message menu.
           event.stopPropagation()
-        openMenu(attachMenuItems(remoteName, attach), event)
+        openMenu([], event)
       },
     },
     [button, bars, h('span', { class: 'dur', text: formatDuration(attach.durationMs) }), menu],

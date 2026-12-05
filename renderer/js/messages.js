@@ -185,7 +185,16 @@ export function renderMessage(msg, nickname) {
   if (hasText || !msg.attach) bubble.append(md)
 
   if (msg.attach) {
-    bubble.append(renderAttachment(msg.attach, msg.remoteName, (items, event) => openMenu(items, event)))
+    /* The ⋮ button / attachment right-click opens the SAME message context
+       menu as the bubble: 引用回复, 复制文本, attachment download entries and
+       the permission-gated 撤回/删除. The attachment module passes its event
+       coordinates (sometimes a plain {clientX, clientY} for the ⋮ tap), so this
+       callback only delegates to openMenu; it does not assume preventDefault. */
+    bubble.append(
+      renderAttachment(msg.attach, msg.remoteName, (_items, event) => {
+        openMenu(buildMenuItems(msg, nickname), event)
+      }),
+    )
   }
 
   body.append(bubble)

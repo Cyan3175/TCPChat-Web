@@ -99,6 +99,7 @@ const CONTENT_TYPES = {
   bmp: 'image/bmp', svg: 'image/svg+xml', avif: 'image/avif',
   mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
   mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4',
+  flac: 'audio/flac', aac: 'audio/aac', opus: 'audio/ogg',
   pdf: 'application/pdf', txt: 'text/plain', json: 'application/json',
   zip: 'application/zip', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -108,6 +109,21 @@ const CONTENT_TYPES = {
 const extensionOf = (name) => {
   const hit = /\.([A-Za-z0-9]+)$/.exec(String(name || ''))
   return hit ? hit[1].toLowerCase() : ''
+}
+
+/**
+ * Is this an iPhone/iPad browser/web app?
+ *
+ * Audio is the one attachment kind where Safari is picky about a streamed
+ * response while a same-origin blob with the declared type always decodes.
+ * See attachmentUrl for the iOS-only blob path.
+ */
+const isIOSDevice = () => {
+  const ua = String((typeof navigator !== 'undefined' && navigator.userAgent) || '')
+  if (/iPad|iPhone|iPod/.test(ua)) return true
+  // iPadOS 13+ reports MacIntel with touch points; a real Mac has 0.
+  const platform = String((typeof navigator !== 'undefined' && navigator.platform) || '')
+  return platform === 'MacIntel' && Number(navigator.maxTouchPoints) > 1
 }
 
 const guessKind = (name) => {
@@ -2056,6 +2072,29 @@ async function attachmentUrl(remoteName) {
   if (token) {
     const path = attachmentPath(remoteName)
     const name = attachmentName(remoteName)
+    const ext = extensionOf(name)
+    const attach = byRemoteName.get(remoteName)?.attach
+    const isVoice = Boolean(attach && Number(attach.kind) === 5)
+    /* iOS Safari can refuse to start a streamed <audio> from this endpoint even
+       though the bytes and the MIME type are right (the player fires error and
+       the renderer shows 音频无法播放), while the identical bytes play from a
+       same-origin blob. Audio/voice is small enough to materialise, so iOS gets
+       a typed blob URL; every other platform keeps the streaming URL (range,
+       cache and fast images/video). If the blob fetch fails, the streaming URL
+       is still returned so the normal retry path can try it.
+       Voice notes are .webm, which is also a video container, so their kind is
+       what separates them from a real video attachment here. */
+    if (isIOSDevice() && (AUDIO_EXT.has(ext) || isVoice)) {
+      try {
+        const bytes = await fetchAttachmentBytes(path)
+        const type = isVoice ? 'audio/webm' : CONTENT_TYPES[ext] || 'audio/mpeg'
+        const blobUrl = URL.createObjectURL(new Blob([bytes], { type }))
+        attachmentUrls.set(remoteName, blobUrl)
+        return blobUrl
+      } catch {
+        /* fall through to the streaming URL */
+      }
+    }
     const url = attachmentFileUrl(path, name, true, !filesCookieMatchesRoom())
     attachmentUrls.set(remoteName, url)
     return url
@@ -5757,6 +5796,12 @@ function notifyIncoming(message) {
   const own = self && from.toLowerCase() === self.toLowerCase()
   const mentions = mentionsIn(message.text, self)
   const preview = notificationPreview(message)
+
+  /* Your own message (including your own uploads) never needs to be announced
+     to you. The visible branch below already ignored it, but the system
+     notification branch ran first and only checked document.hidden — so an own
+     message sent while the tab was in the background produced a notification. */
+  if (own) return
 
   if (document.hidden) {
     if (!('Notification' in window) || Notification.permission !== 'granted') return

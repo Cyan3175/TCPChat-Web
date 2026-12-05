@@ -24,15 +24,15 @@
     <!--
       Browser/OS chrome colour and theme.
 
-      Safari 26 stopped honouring theme-color for its bars and instead samples
-      the page's own html/body background (web.css paints it with the title bar
-      colour); Chrome, Android and older Safari still read this tag, and the
-      dark variant keeps their bars dark in dark mode. color-scheme lets the
+      One theme-color tag, kept in sync with the app's own light/dark setting by
+      the renderer (a static media pair followed the SYSTEM theme instead, so a
+      user who chose 日间 on a dark system got a black strip above a light app —
+      and the opposite in dark mode). Chrome/Android and older Safari read the
+      tag; Safari 26 samples the page's own opaque canvas. color-scheme lets the
       system controls (scrollbars, form widgets, and the status bar's text
       colour on iOS) follow the page rather than guessing.
     -->
     <meta name="theme-color" content="#ffffff" />
-    <meta name="theme-color" content="#2c2c2e" media="(prefers-color-scheme: dark)" />
     <meta name="color-scheme" content="light dark" />
     <!-- Tab icon. The SVG is crisp at any size; the PNG/ICO are fallbacks for
          browsers and platforms that do not take SVG favicons. -->

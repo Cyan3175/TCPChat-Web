@@ -32,32 +32,29 @@ body {
  * That is what put a black strip along the top on iPadOS: iOS 26 Safari no
  * longer reads <meta name="theme-color"> for its status/tool bars and samples
  * the page's own background instead, falling back to the system default (black
- * in dark mode) when the page paints none. Painting the canvas with the title
- * bar's own colour fixes that in both themes, and it also gives the safe-area
- * band behind the status bar and any overscroll area an app-coloured fill
- * instead of black or white.
+ * in dark mode) when the page paints none.
  *
- * --surface-chrome is the title bar's token, so the canvas follows the app
- * theme and the UI-set palette. The renderer signals dark mode with
- * data-ds-dark-theme on <body>; :has() carries that to <html> as well, and the
- * prefers-color-scheme rule covers the first paint before app.js has run.
+ * The canvas must follow the APP theme, not the system theme. It used to have a
+ * @media (prefers-color-scheme: dark) fallback, which meant a user who picked
+ * 日间 on a dark phone got a black strip above a light app (and 深色 on a light
+ * phone got a white strip): exactly the inverted band this rule prevents. The
+ * renderer now mirrors data-ds-dark-theme onto <html>, keeps the single
+ * theme-color meta in sync and sets the root color-scheme; :has() is the
+ * no-JS-safe duplicate for the first frame.
  */
 html {
   background-color: #ffffff;
+  color-scheme: light;
+}
+
+html[data-ds-dark-theme],
+html:has(body[data-ds-dark-theme]) {
+  background-color: #2c2c2e;
+  color-scheme: dark;
 }
 
 body {
   background-color: var(--surface-chrome, #ffffff);
-}
-
-html:has(body[data-ds-dark-theme]) {
-  background-color: #2c2c2e;
-}
-
-@media (prefers-color-scheme: dark) {
-  html {
-    background-color: #2c2c2e;
-  }
 }
 
 body {
@@ -2146,14 +2143,25 @@ body.in-call #btn-call {
   .web-gate {
     padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
       max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+    /* A tall card must scroll the overlay too, not just the card: the bottom
+       action row was landing under the home indicator / off-screen. Auto
+       margins keep a short card centred and let a tall one start at the top. */
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
   }
 
   .web-gate-card {
     width: 100%;
     max-height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 24px);
     overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
     padding: 20px;
     border-radius: 16px;
+    margin: auto;
   }
 
   .web-gate-card input {
@@ -2172,6 +2180,23 @@ body.in-call #btn-call {
 
   .web-manage-card {
     max-height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 24px);
+    /* The management dialog has more sections than the gate (rename, add
+       member, join mode, applications, member list, dissolve): let it scroll
+       as one column so the bottom buttons are always reachable. */
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    padding-bottom: calc(20px + env(safe-area-inset-bottom));
+    scroll-padding-bottom: calc(20px + env(safe-area-inset-bottom));
+  }
+
+  .web-manage-card .web-manage-footer {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    margin-top: auto;
+    padding: 10px 0 calc(8px + env(safe-area-inset-bottom));
+    background: var(--dsw-alias-bg-layer-2, #fff);
   }
 
   .modal-mask {

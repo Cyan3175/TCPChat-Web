@@ -260,11 +260,47 @@ function prefersDark() {
   return window.matchMedia('(prefers-color-scheme: dark)').matches
 }
 
+/**
+ * Keep the browser/OS chrome colour on the APP's theme, not the system's.
+ *
+ * iOS standalone web apps (and Safari 26's bar sampling) take the strip above
+ * the page from the page's own canvas / theme-color. The static
+ * media="(prefers-color-scheme: dark)" meta made that strip follow the SYSTEM
+ * theme, so choosing 日间 on a dark phone produced a black band and choosing
+ * 深色 on a light phone produced a white one. Mirror the dark flag onto <html>,
+ * paint the root canvas with the same opaque chrome colour and update the one
+ * theme-color tag; color-scheme tells the status bar which text colour to use.
+ */
+function syncSystemChrome() {
+  const dark = document.body.hasAttribute('data-ds-dark-theme')
+  const root = document.documentElement
+  root.toggleAttribute('data-ds-dark-theme', dark)
+  root.style.colorScheme = dark ? 'dark' : 'light'
+  const fallback = dark ? '#2c2c2e' : '#ffffff'
+  let canvas = fallback
+  try {
+    const computed = window.getComputedStyle(document.body).backgroundColor
+    const match = /^rgba?\(([^)]+)\)$/.exec(String(computed || ''))
+    if (match) {
+      const parts = match[1].split(/[,/\s]+/).filter(Boolean).map(Number)
+      /* Translucent glass must not become the opaque strip above the page; the
+         palette fallback is the safe band colour there. */
+      if (parts.length >= 3 && (parts.length < 4 || !(parts[3] < 1))) canvas = String(computed)
+    }
+  } catch {
+    /* no computed style: the palette fallback is still correct */
+  }
+  root.style.backgroundColor = canvas
+  const meta = document.querySelector('meta[name="theme-color"]')
+  if (meta) meta.setAttribute('content', /^#/.test(canvas) ? canvas : fallback)
+}
+
 /** DSH's own convention: dark mode is the `data-ds-dark-theme` attribute on body. */
 function applyTheme() {
   const preference = state.settings?.theme ?? 0
   const dark = preference === 2 || (preference === 0 && prefersDark())
   document.body.toggleAttribute('data-ds-dark-theme', dark)
+  syncSystemChrome()
 }
 
 /**
@@ -280,6 +316,9 @@ function applyUiStyle() {
   const style = UI_STYLES.includes(chosen) ? chosen : 'default'
   if (style === 'default') delete document.documentElement.dataset.ui
   else document.documentElement.dataset.ui = style
+  /* A UI set can change the opaque chrome token; keep the sampled strip in
+     step with it as well as with the light/dark palette. */
+  syncSystemChrome()
 }
 
 function applyFont() {
@@ -562,6 +601,9 @@ function applyGlassMode() {
   else clearBubblePanels()
   // The backdrop belongs to the plain theme, so the mode change decides it.
   applyPlainBackground()
+  /* Glass can make the body translucent; the status-bar strip keeps the
+     palette's opaque fallback instead of sampling the window again. */
+  syncSystemChrome()
 }
 
 // ---------------------------------------------------------------------------
