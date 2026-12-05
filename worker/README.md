@@ -757,15 +757,15 @@ password:
 - `User-Agent` contains `Windows NT 10.0` and a Chrome token, and is not
   Edge/Opera/Firefox/mobile;
 - the client-reported device has `touch: true` and a physical screen
-  (`screen.width × dpr`, either orientation, ±2 px) of 3840×2160 or 2880×1920;
-- the authoritative client IP (`CF-Connecting-IP`; `X-Forwarded-For` is not
-  trusted) is `10.24.0.0/16`, loopback, or one of `SEEWO_ALLOWED_IPS` (comma
-  separated IPs / IPv4 CIDRs) — Cloudflare sees the public IP, so a deployment
-  behind the classroom NAT must list its egress address.
+  (`screen.width × dpr`, either orientation, ±2 px) of 3840×2160 or 2880×1920.
+
+There is no network/IP component: the same Windows/Chrome/touch/screen
+environment is accepted from any address (the previous `10.24.0.0/16` /
+`SEEWO_ALLOWED_IPS` allowlist was removed).
 
 Refusals are `403 { ok: false, code: "seewo_device", error: "该账号仅允许在指定环境登录：…" }`.
-Only names with the prefix are affected; this is a deployment policy, the IP
-check is the real barrier.
+Only names with the prefix are affected; this is a deployment policy on the
+client-reported device facts, not an authentication boundary.
 
 The only anonymous ways into this API are `POST /api/auth/register` and
 `POST /api/auth/login`; the chat account gate and the `/admin` dashboard login

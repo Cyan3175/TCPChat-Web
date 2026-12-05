@@ -122,15 +122,12 @@ TURNSTILE_HOSTNAMES = "tcpchat.dpdns.org"
 # match exactly.
 TURNSTILE_SKIP_IPS = ""
 
-# seewo_ accounts (classroom interactive whiteboards) may only log in from an
-# allowed environment: Windows 10/11 + Chrome + a touchscreen + one of the
-# approved networks + a 3840x2160 or 2880x1920 panel. The 10.24.0.0/16 private
-# range and loopback are always accepted; Cloudflare sees the PUBLIC IP, so a
-# deployment behind the classroom's NAT must list that public egress address
-# here (plain IPs or IPv4 CIDRs, comma separated). Empty means only 10.24.* and
-# loopback are accepted. This is a deployment policy, not an auth boundary: the
-# client-reported touch/screen facts are checked but cannot be fully trusted.
-SEEWO_ALLOWED_IPS = ""
+# seewo_ accounts (classroom interactive whiteboards) may only log in from a
+# Windows 10/11 + Chrome + touchscreen environment with a 3840x2160 or
+# 2880x1920 panel. There is no network/IP allowlist any more: the same device
+# environment is accepted from any address. This is a deployment policy, not an
+# auth boundary: the client-reported touch/screen facts are checked but cannot be
+# fully trusted.
 
 # R2 free-tier limits, enforced by the quota guard in the index Durable Object.
 # The free tier is per ACCOUNT, not per bucket: if any other bucket or Worker on

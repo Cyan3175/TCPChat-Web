@@ -1668,76 +1668,27 @@ const SEEWO_SCREENS = [
 /** One message for every refused environment, so the reason is always complete. */
 const SEEWO_BLOCK_MESSAGE =
   '该账号仅允许在指定环境登录：Windows 10/11、Chrome 浏览器、触摸屏设备、' +
-  '学校网络（10.24.* 或部署方配置的 IP）、分辨率 3840×2160 或 2880×1920';
-
-/**
- * The client IP Cloudflare saw, or the loopback address under local dev.
- * CF-Connecting-IP is authoritative behind Cloudflare; X-Forwarded-For is
- * deliberately not trusted (a client can set it on a direct request).
- *
- * @param {Request} request
- * @returns {string}
- */
-function clientIpOf(request) {
-  const connecting = request.headers.get('CF-Connecting-IP');
-  if (typeof connecting === 'string' && connecting.trim() !== '') return connecting.trim();
-  const real = request.headers.get('X-Real-IP');
-  if (typeof real === 'string' && real.trim() !== '') return real.trim();
-  return '127.0.0.1';
-}
-
-/**
- * Whether one IP is inside the seewo_ allowlist.
- *
- * Loopback and 10.24.0.0/16 are always allowed (development and the documented
- * private classroom network); SEEWO_ALLOWED_IPS adds the deployment's public
- * egress addresses, because Cloudflare sees the public IP, not the LAN one.
- *
- * @param {Record<string, any>} env
- * @param {string} ip
- * @returns {boolean}
- */
-function seewoAllowedIp(env, ip) {
-  if (ip === '127.0.0.1' || ip === '::1' || ip === 'localhost') return true;
-  if (/^10\.24\./.test(ip)) return true;
-  const list = String(env.SEEWO_ALLOWED_IPS || '')
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter((entry) => entry !== '');
-  for (const entry of list) {
-    if (entry === ip) return true;
-    const cidr = /^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\/(\d{1,2})$/.exec(entry);
-    if (!cidr) continue;
-    const prefix = Number(cidr[2]);
-    if (!Number.isSafeInteger(prefix) || prefix < 0 || prefix > 32) continue;
-    const toInt = (value) => value.split('.').reduce((acc, part) => (acc * 256 + Number(part)) >>> 0, 0);
-    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
-    if ((toInt(ip) & mask) === (toInt(cidr[1]) & mask)) return true;
-  }
-  return false;
-}
+  '分辨率 3840×2160 或 2880×1920';
 
 /**
  * Check the environment for an account that needs the seewo_ restriction.
  *
- * The rules are enforced server-side from headers (UA/IP) plus the device facts
+ * The rules are enforced server-side from headers (UA) plus the device facts
  * the client reports. The device payload is untrusted — a custom client can
- * forge screen size and touch — but the IP and UA checks are real, and this is
- * a deployment policy rather than an authentication boundary.
+ * forge screen size and touch — but this is a deployment policy rather than an
+ * authentication boundary, and there is no network/IP component any more.
  *
  * @param {Request} request
- * @param {Record<string, any>} env
  * @param {string} name account name
  * @param {unknown} device client-reported { touch, dpr, screen:{width,height}, platform }
  * @returns {string|null} a refusal message, or null when allowed
  */
-function seewoDeviceProblem(request, env, name, device) {
+function seewoDeviceProblem(request, name, device) {
   if (typeof name !== 'string' || !name.toLowerCase().startsWith(SEEWO_PREFIX)) return null;
   const ua = String(request.headers.get('User-Agent') || '');
   if (!/Windows NT 10\.0/.test(ua)) return SEEWO_BLOCK_MESSAGE;
   const chrome = /Chrome\//.test(ua) && !/Edg\//.test(ua) && !/OPR\//.test(ua) && !/Firefox\//.test(ua);
   if (!chrome || /Android|iPhone|iPad|Mobile/i.test(ua)) return SEEWO_BLOCK_MESSAGE;
-  if (!seewoAllowedIp(env, clientIpOf(request))) return SEEWO_BLOCK_MESSAGE;
   const facts = device && typeof device === 'object' && !Array.isArray(device) ? device : null;
   if (!facts || facts.touch !== true) return SEEWO_BLOCK_MESSAGE;
   const screen = facts.screen && typeof facts.screen === 'object' ? facts.screen : null;
@@ -2727,7 +2678,7 @@ async function handleRegister(request, env) {
   if (!validAccountPassword(body.password)) return fail('密码需为 6-200 个字符', 400);
   /* seewo_ accounts are classroom devices only: refuse to create one elsewhere
      before Turnstile costs the caller a challenge. */
-  const restricted = seewoDeviceProblem(request, env, name, body.device);
+  const restricted = seewoDeviceProblem(request, name, body.device);
   if (restricted) return json({ ok: false, error: restricted, code: 'seewo_device' }, 403);
   // Human verification before any account or session row exists: a refused
   // challenge must leave no trace in the auth object.
@@ -2764,7 +2715,7 @@ async function handleLogin(request, env) {
   if (!name || typeof body.password !== 'string') return fail('昵称或密码不对', 401);
   /* The seewo_ device gate is checked before Turnstile and before the password:
      a disallowed environment is refused whatever the credentials are. */
-  const restricted = seewoDeviceProblem(request, env, name, body.device);
+  const restricted = seewoDeviceProblem(request, name, body.device);
   if (restricted) return json({ ok: false, error: restricted, code: 'seewo_device' }, 403);
   // Both the chat account gate and the /admin dashboard form come through here, so
   // this one check covers both. It runs before the auth object is called: no
