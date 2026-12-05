@@ -713,12 +713,17 @@ body {
   color: var(--dsw-alias-label-secondary);
 }
 
-/* The management dialog: same card as the gate, but its own width/height so a
-   member list can scroll inside it. */
+/* The management dialog: same card as the gate, but its own width/height so the
+   whole panel can scroll. The desktop window can be short too (and an approval
+   room adds sections), so the scrollable column and the sticky footer are not a
+   phone-only behaviour. */
 .web-manage-card {
   width: min(560px, 100%);
   max-height: min(700px, calc(100dvh - 48px));
-  overflow: hidden;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  scroll-padding-bottom: 16px;
   gap: 10px;
 }
 
@@ -843,6 +848,13 @@ body {
   justify-content: flex-end;
   padding-top: 10px;
   border-top: 1px solid var(--dsw-alias-border-l2);
+  /* The management card is the scroll container; keep the close/confirmation
+     row reachable at the bottom on desktop as well as on a phone. */
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin-top: auto;
+  background: var(--dsw-alias-bg-layer-2, #fff);
 }
 
 /* Inline error next to a management hint. */
