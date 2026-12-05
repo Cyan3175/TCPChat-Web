@@ -3746,6 +3746,30 @@ async function handleRoomMembers(env, identity) {
 }
 
 /**
+ * GET /api/room/mention-members: names only, for the @mention picker.
+ *
+ * Every room member may mention every other member (and 所有人), so this route
+ * is not moderator-only like /api/room/members. It deliberately returns names
+ * and nothing else: no owner/admin badges, join times or account flags.
+ *
+ * @param {Record<string, any>} env
+ * @param {{ name: string, admin: boolean, owner: boolean, room: string }} identity
+ * @returns {Promise<Response>}
+ */
+async function handleRoomMentionMembers(env, identity) {
+  const entry = await findIndexedRoom(env, identity.room);
+  if (entry === undefined) return fail('服务器开小差了，请重试', 500);
+  if (entry === null) return fail('房间不存在', 404);
+  const members = await readRoomMembers(env, identity.room, ownerNameOf(entry));
+  if (!members) return fail('服务器开小差了，请重试', 500);
+  return json({
+    ok: true,
+    room: identity.room,
+    members: members.map((member) => String(member.name)),
+  });
+}
+
+/**
  * POST /api/room/members/remove { name }: remove one member from this room.
  *
  * The target loses the membership row and every way back in: their room
@@ -4758,6 +4782,10 @@ async function routeApi(request, env, url, identity, ctx) {
   if (url.pathname === '/api/room/join-mode') {
     if (request.method !== 'GET' && request.method !== 'POST') return fail('method not allowed', 405);
     return handleRoomJoinMode(request, env, identity);
+  }
+  if (url.pathname === '/api/room/mention-members') {
+    if (request.method !== 'GET') return fail('method not allowed', 405);
+    return handleRoomMentionMembers(env, identity);
   }
   if (url.pathname === '/api/room/members') {
     if (request.method !== 'GET') return fail('method not allowed', 405);

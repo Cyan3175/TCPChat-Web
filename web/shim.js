@@ -5224,15 +5224,15 @@ const api = {
     /**
      * The names of the open room's members, for the @mention picker.
      *
-     * /api/room/members is a moderator route, and only owners/admins may
-     * mention, so a failed fetch (or a room with no power) yields an empty list
-     * and the composer simply does not open a picker.
+     * Every member may mention every other member (and 所有人), so this uses
+     * the names-only /api/room/mention-members route. The full
+     * /api/room/members payload stays a moderator route for 群管理.
      */
     members: async () => {
       if (!activeRoom) return []
       try {
-        const payload = await apiJson('/api/room/members')
-        return Array.isArray(payload?.members) ? payload.members.map((m) => String(m.name)) : []
+        const payload = await apiJson('/api/room/mention-members')
+        return Array.isArray(payload?.members) ? payload.members.map((name) => String(name)) : []
       } catch {
         return []
       }

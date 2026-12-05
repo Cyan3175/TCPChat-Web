@@ -31,7 +31,7 @@ let onStatus = () => {}
 let onCanSendFiles = () => true
 /* The host's largest attachment in bytes; 0 until the host reports one. */
 let onFileLimit = () => 0
-/* Whether this account may @mention (room owner or global admin). */
+/* Whether this account may @mention (every room member). */
 let onCanMention = () => false
 /* The open room's member names, for the @mention picker. */
 let onMentionMembers = async () => []
@@ -114,26 +114,25 @@ function updatePreview() {
 }
 
 /* ------------------------------------------------------------------ */
-/* @mention picker (owners and admins)                                */
+/* @mention picker (every room member)                                */
 /* ------------------------------------------------------------------ */
 
 /**
  * The one mention that addresses the whole room. Unlike a member name it is
  * fixed and always available, which matters because the member list comes from
- * a moderator-only API that can fail.
+ * a network API that can fail.
  */
 const MENTION_ALL = '所有人'
 
 /**
  * The @mention dropdown state and helpers.
  *
- * The picker opens when an owner or admin types `@` at a token boundary and
+ * The picker opens when any room member types `@` at a token boundary and
  * lists 所有人 first, then the room's members whose name matches what follows.
- * Arrow keys move, Enter/Tab selects (inserting `@name `) and Escape closes. It
- * is only ever shown when the account may mention.
+ * Arrow keys move, Enter/Tab selects (inserting `@name `) and Escape closes.
  *
  * `loaded` means the member list has been answered, empty answer included: the
- * moderator-only fetch can legitimately return nothing, and that must not be
+ * names-only fetch can legitimately return nothing, and that must not be
  * mistaken for "not fetched yet" and retried on every keystroke. `loading` is
  * the single in-flight request, shared by the keystrokes that open the picker,
  * and `generation` discards an answer that belongs to a room the user already
@@ -190,7 +189,7 @@ async function openMention(query) {
   mention.query = query
   mention.open = true
   /* 所有人 is fixed, so the picker opens on it immediately — the member list is a
-     moderator-only network round trip and must never delay (or, if it fails,
+     network round trip and must never delay (or, if it fails,
      hide) the row the feature exists for. */
   renderMentionFromState()
   void ensureMentionMembers()

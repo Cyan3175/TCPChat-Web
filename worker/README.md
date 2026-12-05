@@ -482,11 +482,13 @@ release keeps `0`, so an old room token is a plain member (or an admin if its
 account was one) exactly as before; opening the room again issues a session with
 the owner flag the index implies.
 
-The room-token management routes are moderator-only; a member gets
+Except `GET /api/room/mention-members` (any member; names only, for the @
+picker), the room-token management routes are moderator-only; a member gets
 `403 { "ok": false, "error": "没有权限" }` and a missing or expired room token is
 401.
 
 ```
+GET  /api/room/mention-members -> { ok, room, members: ["name", ...] }
 GET  /api/room/members         -> { ok, room, title, owner, isOwner, globalAdmin,
                                      members: [{ name, joinedAt, admin, owner, avatar }] }
 POST /api/room/members/add     { "name": "..." } -> { ok, name, added }
@@ -495,7 +497,10 @@ POST /api/room/rename          { "title": "..." } -> { ok, title }
 POST /api/room/delete                             -> { ok, removed }
 ```
 
-`GET /api/room/members` lists the room's account memberships (oldest join first)
+`GET /api/room/mention-members` is **not moderator-only**: every room member
+needs it for the @mention picker, and it returns names only (no owner/admin
+badges, join times or account flags). `GET /api/room/members` lists the room's
+account memberships (oldest join first)
 with each member's live account admin flag, whether that member is the room's
 owner, and their avatar (or `null`). `POST /api/room/members/add { name }` adds one *existing* account to the room by
 nickname: the auth object writes the same membership row joining with the password
@@ -589,6 +594,8 @@ POST   /api/room/join-requests/decide { "name": "...", "approve": true|false }
 GET    /api/room/join-mode     (Bearer room token, admin or owner) -> { ok, joinMode }
 POST   /api/room/join-mode     { "mode": "free"|"approval" }
                                                                 -> { ok, joinMode, approvedCount }
+GET    /api/room/mention-members (Bearer room token; any member)
+                                                                -> { ok, room, members: ["name", ...] }
 GET    /api/room/members  (Bearer room token, admin or owner)
                                                                 -> { ok, room, title, owner, isOwner, globalAdmin, members }
 POST   /api/room/members/add (Bearer room token, admin or owner) { "name": "..." }

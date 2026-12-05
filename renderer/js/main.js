@@ -1144,8 +1144,8 @@ async function boot() {
        object; the composer checks a picked/pasted/dropped file against it
        before starting an upload. */
     fileLimit: () => state.files?.maxUploadBytes,
-    /* The @mention picker is for the room owner and global admins. */
-    canMention: () => Boolean(state.permissions?.canManage),
+    /* Every room member may mention every other member and 所有人. */
+    canMention: () => true,
     mentionMembers: () => window.tcpchat.chat.members(),
     onStatus: (text) => {
       state.stats = { ...(state.stats ?? {}), statusText: text }
