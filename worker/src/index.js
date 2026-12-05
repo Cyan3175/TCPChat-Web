@@ -1074,6 +1074,57 @@ async function roomIdFor(password) {
   return (await sha256Hex(ROOM_PREFIX + password)).slice(0, ROOM_ID_LENGTH);
 }
 
+/**
+ * A fresh room id for the name-first scheme.
+ *
+ * A room is now identified by its globally unique name, not by its password
+ * (the same password may be reused by many rooms), so the id only has to be
+ * unique. A random 128-bit id cannot collide with a legacy password-derived id
+ * by accident and does not let a dissolved room's old object be reused when a
+ * new room is created with the same name.
+ *
+ * @returns {string} 32 lowercase hex characters
+ */
+function randomRoomId() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * The stored password verifier of a name-first room.
+ *
+ * It is deliberately a hash of the password alone: two rooms may share a
+ * password, so the room name must not be part of the verifier (renaming a room
+ * would otherwise break joining it). A legacy room has no verifier; its id is
+ * the old `hash(password)` and roomsJoinPassword falls back to that.
+ *
+ * @param {string} password
+ * @returns {Promise<string>}
+ */
+async function roomJoinHash(password) {
+  return sha256Hex('tcpchat-room-join-v1\n' + password);
+}
+
+/**
+ * Does this password open an existing room?
+ *
+ * Legacy rooms (created before the name-first scheme) answer by recomputing
+ * their id from the password; every later room stores a verifier and answers by
+ * comparing it.
+ *
+ * @param {{ room: string, joinHash?: string|null }} entry
+ * @param {string} password
+ * @returns {Promise<boolean>}
+ */
+async function roomsJoinPassword(entry, password) {
+  if (!entry || typeof entry.room !== 'string') return false;
+  if (typeof entry.joinHash === 'string' && entry.joinHash !== '') {
+    return (await roomJoinHash(password)) === entry.joinHash;
+  }
+  return (await roomIdFor(password)) === entry.room;
+}
+
 /** Is this a password the gate accepts? One field, non-empty, bounded. */
 function validRoomPassword(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_PASSWORD_LENGTH;
@@ -3276,138 +3327,178 @@ async function handleContacts(env, token) {
 }
 
 /**
- * POST /api/rooms/add { password, title }: create a room, or join one by its
- * password, and return a room session either way.
+ * POST /api/rooms/add { title, password, joinMode? }: enter a room by its name.
  *
- * The password is still the room id, exactly as /api/room/open has always made
- * it; only the bookkeeping is new. A room already in the index keeps its own
- * title: joining must not rename somebody else's sidebar entry, and only a room
- * whose title is still empty takes the supplied one. A room that has never been
- * opened is a creation and needs a title, because a sidebar entry named after a
- * hash is not a name.
+ * The dialog is name-first now: both fields are required. The name is the
+ * globally unique identity, the password is the per-room key and may be reused
+ * by many rooms. A name that does not exist creates a room with a fresh random
+ * id and the submitted join mode; a name that exists is a join, and the
+ * password must match the room's stored verifier (legacy rooms fall back to
+ * their password-derived id). A wrong password is exactly 密码错误.
  *
- * The index row is written before the membership on purpose: everything that
- * decides what a room is called and who owns it lives in the index, so a
- * membership row must never point at a room the index has not seen. creator is
- * written only when this call inserts the row: a room from before ownership
- * existed stays ownerless (only a global admin may manage it), and joining
- * somebody's room must never make the joiner its owner. A failed index or
- * membership write answers 500 rather than leaving the client with a token for
- * a room the sidebar cannot show. The membership cap is the account object's
- * rule and its message is passed through as a 400.
- *
- * The answer carries the same owner/isOwner/canManage trio the list answers, so
- * the client knows before the first request whether this session may moderate.
+ * An account that is already a member performs no membership change, no
+ * history stamp and no index write and answers alreadyMember:true; the client
+ * only closes the dialog in that case. A session still rides back because the
+ * approval-waiting path re-submits through this route and needs to open the
+ * room it was just approved for.
  *
  * @param {Request} request
  * @param {Record<string, any>} env
- * @param {string} token
+ * @param {string} token account token, verified by handleRooms
  * @param {{ name: string, admin: boolean }} account
  * @returns {Promise<Response>}
  */
 async function handleRoomAdd(request, env, token, account) {
   const body = await readJsonBody(request);
   if (!body) return fail('body must be a JSON object', 400);
-  if (!validRoomPassword(body.password)) return fail('密码需为 1-200 个字符', 400);
   const checked = checkedRoomTitle(body.title);
   if (checked.error) return fail(checked.error, 400);
-
-  const room = await roomIdFor(body.password);
-  const entry = await findIndexedRoom(env, room);
-  if (entry === undefined) return fail('服务器开小差了，请重试', 500);
-  if (entry === null && checked.title === '') return fail('新建房间需要填写房间名称', 400);
-
-  // An existing non-empty title wins; an indexed room that never had one (a
-  // legacy row) may be filled by the caller who is naming it now.
-  const existingTitle = entry && typeof entry.title === 'string' ? entry.title : '';
-  const title = existingTitle !== '' ? existingTitle : checked.title;
-  /* A new room takes the mode chosen in the create dialog; an existing room
-     keeps whatever its owner set. Rooms from before this feature read free. */
-  const joinMode = entry === null
-    ? (body.joinMode === 'approval' ? 'approval' : 'free')
-    : (entry.joinMode === 'approval' ? 'approval' : 'free');
-
-  const seenBody = { room, at: new Date().toISOString(), title };
-  if (entry === null) {
-    seenBody.creator = account.name;
-    seenBody.joinMode = joinMode;
+  if (checked.title === '' || !validRoomPassword(body.password)) {
+    return fail('请填写群名和密码', 400);
   }
-  const seen = await readInternalJson(await callIndex(env, '/index/seen', seenBody));
+  const typedTitle = checked.title;
+
+  const entry = await findIndexedRoomByTitle(env, typedTitle);
+  if (entry === undefined) return fail('服务器开小差了，请重试', 500);
+  if (entry !== null) {
+    const title = typeof entry.title === 'string' && entry.title.trim() !== ''
+      ? entry.title.trim()
+      : typedTitle;
+    if (!(await roomsJoinPassword(entry, body.password))) return fail('密码错误', 400);
+    return await joinExistingRoom(request, env, token, account, entry, title);
+  }
+
+  /* Create: the name is free. /index/seen performs the title uniqueness check
+     atomically; if another creator wins the race, fall back to joining that
+     room instead of reporting a confusing duplicate. */
+  const room = randomRoomId();
+  const joinMode = body.joinMode === 'approval' ? 'approval' : 'free';
+  const joinHash = await roomJoinHash(body.password);
+  const seen = await readInternalJson(await callIndex(env, '/index/seen', {
+    room,
+    at: new Date().toISOString(),
+    title: typedTitle,
+    creator: account.name,
+    joinMode,
+    joinHash,
+  }));
   if (!seen) return fail('服务器开小差了，请重试', 500);
   if (seen.ok !== true) {
-    /* The index refuses a title another room already has; its sentence is the
-       one the dialog should show. Anything else is an internal failure. */
-    if (typeof seen.error === 'string' && seen.error !== '') return fail(seen.error, 400);
-    return fail('服务器开小差了，请重试', 500);
-  }
-
-  /* Approval rooms do not hand a non-member a token: record the application and
-     answer pending. The owner and global admins may still join directly, and a
-     member re-opening the room keeps the normal path. */
-  if (entry !== null && joinMode === 'approval') {
-    const member = await readInternalJson(await callAuth(env, '/auth/account/rooms/member', { token, room }));
-    if (!member) return fail('服务器开小差了，请重试', 500);
-    if (member.ok !== true) return fail('未登录或登录已过期', 401);
-    if (member.member !== true && account.admin !== true) {
-      const request = await readInternalJson(await callIndex(env, '/index/join-request/add', {
-        room,
-        name: account.name,
-      }));
-      if (!request) return fail('服务器开小差了，请重试', 500);
-      if (request.ok !== true) {
-        if (request.code === 'room_missing') return fail('房间不存在', 404);
-        return fail('服务器开小差了，请重试', 500);
-      }
-      return json({
-        ok: true,
-        pending: true,
-        room,
-        title,
-        joinMode: 'approval',
-        requestedAt: request.request && request.request.requestedAt
-          ? request.request.requestedAt
-          : new Date().toISOString(),
-      });
+    const raced = await findIndexedRoomByTitle(env, typedTitle);
+    if (raced === undefined) return fail('服务器开小差了，请重试', 500);
+    if (raced === null) {
+      if (typeof seen.error === 'string' && seen.error !== '') return fail(seen.error, 400);
+      return fail('服务器开小差了，请重试', 500);
     }
+    if (!(await roomsJoinPassword(raced, body.password))) return fail('密码错误', 400);
+    const racedTitle = typeof raced.title === 'string' && raced.title.trim() !== ''
+      ? raced.title.trim()
+      : typedTitle;
+    return await joinExistingRoom(request, env, token, account, raced, racedTitle);
   }
 
   const added = await readInternalJson(await callAuth(env, '/auth/account/rooms/add', { token, room }));
   if (!added) return fail('服务器开小差了，请重试', 500);
   if (added.ok !== true) {
-    // The only expected refusal here is the per-account cap, whose message is
-    // the object's own. Anything else means the token died between the two
-    // calls, which is the same 401 as everywhere else.
-    if (typeof added.error === 'string' && added.error !== '') {
-      if (entry === null) {
-        // The room exists only because this call inserted its index row a moment
-        // ago. An account that could not add it must not leave it behind in the
-        // dashboard either; a row that already existed before this call is a
-        // room somebody else has, and stays.
-        try {
-          await callIndex(env, '/index/remove', { room });
-        } catch {
-          // Best effort: the client needs the refusal, and an orphaned index row
-          // the account cannot list is the lesser failure.
-        }
-      }
-      return fail(added.error, 400);
+    // The room exists only because this call inserted its index row a moment
+    // ago; an account that could not add it must not leave it behind.
+    try {
+      await callIndex(env, '/index/remove', { room });
+    } catch {
+      /* best effort: the refusal below is the answer that matters */
     }
+    if (typeof added.error === 'string' && added.error !== '') return fail(added.error, 400);
     return fail('未登录或登录已过期', 401);
   }
-
-  // The row as it now stands: this call created it (creator = this account) or
-  // it was already there (creator unchanged, possibly null for a legacy room).
-  const ownerName = entry === null ? account.name : ownerNameOf(entry);
-  const isOwner = sameName(ownerName, account.name);
-  /* A newly created membership starts the history gate: stamp the log's current
-     seq before the session (and its first page) is created. Existing memberships
-     answer added:false and are not re-stamped — that is what keeps a legacy
-     member's full history intact across ordinary opens. */
   if (added.added === true) {
     const stamped = await stampRoomJoin(env, room, account.name);
     if (!stamped) {
-      // Best effort rollback so a failed stamp cannot leave a membership without
-      // a watermark; the account then sees the error instead of full history.
+      try {
+        await callAuth(env, '/auth/account/rooms/remove', { token, room });
+      } catch {
+        /* the 500 below is the answer that matters */
+      }
+      try {
+        await callIndex(env, '/index/remove', { room });
+      } catch {
+        /* best effort */
+      }
+      return fail('服务器开小差了，请重试', 500);
+    }
+  }
+
+  return await roomSessionAnswer(request, env, {
+    room,
+    title: typedTitle,
+    account,
+    ownerName: account.name,
+    isOwner: true,
+    joinMode,
+    created: true,
+    alreadyMember: false,
+  });
+}
+
+/**
+ * Join an existing room whose password was already verified.
+ *
+ * @returns {Promise<Response>}
+ */
+async function joinExistingRoom(request, env, token, account, entry, title) {
+  const room = entry.room;
+  const joinMode = entry.joinMode === 'approval' ? 'approval' : 'free';
+  const ownerName = ownerNameOf(entry);
+  const isOwner = isRoomOwner(entry, account.name);
+  const member = await readInternalJson(await callAuth(env, '/auth/account/rooms/member', { token, room }));
+  if (!member) return fail('服务器开小差了，请重试', 500);
+  if (member.ok !== true) return fail('未登录或登录已过期', 401);
+
+  if (member.member === true) {
+    return await roomSessionAnswer(request, env, {
+      room,
+      title,
+      account,
+      ownerName,
+      isOwner,
+      joinMode,
+      created: false,
+      alreadyMember: true,
+    });
+  }
+
+  /* Approval rooms do not hand a non-member a token: record the application
+     and answer pending. The owner and global admins may still join directly. */
+  if (joinMode === 'approval' && account.admin !== true) {
+    const request = await readInternalJson(await callIndex(env, '/index/join-request/add', {
+      room,
+      name: account.name,
+    }));
+    if (!request) return fail('服务器开小差了，请重试', 500);
+    if (request.ok !== true) {
+      if (request.code === 'room_missing') return fail('房间不存在', 404);
+      return fail('服务器开小差了，请重试', 500);
+    }
+    return json({
+      ok: true,
+      pending: true,
+      room,
+      title,
+      joinMode: 'approval',
+      requestedAt: request.request && request.request.requestedAt
+        ? request.request.requestedAt
+        : new Date().toISOString(),
+    });
+  }
+
+  const added = await readInternalJson(await callAuth(env, '/auth/account/rooms/add', { token, room }));
+  if (!added) return fail('服务器开小差了，请重试', 500);
+  if (added.ok !== true) {
+    if (typeof added.error === 'string' && added.error !== '') return fail(added.error, 400);
+    return fail('未登录或登录已过期', 401);
+  }
+  if (added.added === true) {
+    const stamped = await stampRoomJoin(env, room, account.name);
+    if (!stamped) {
       try {
         await callAuth(env, '/auth/account/rooms/remove', { token, room });
       } catch {
@@ -3416,28 +3507,53 @@ async function handleRoomAdd(request, env, token, account) {
       return fail('服务器开小差了，请重试', 500);
     }
   }
-  /* The add dialog opens the room as soon as this answers, so the first page
-     rides back with the session exactly as it does on open-by-id. */
+  return await roomSessionAnswer(request, env, {
+    room,
+    title,
+    account,
+    ownerName,
+    isOwner,
+    joinMode,
+    created: false,
+    alreadyMember: false,
+  });
+}
+
+/**
+ * The one answer both the created and the joined path build: flags plus the
+ * room's first page.
+ *
+ * @param {Request} request
+ * @param {Record<string, any>} env
+ * @param {{
+ *   room: string, title: string, account: { name: string, admin: boolean },
+ *   ownerName: string|null, isOwner: boolean, joinMode: 'free'|'approval',
+ *   created: boolean, alreadyMember: boolean,
+ * }} options
+ * @returns {Promise<Response>}
+ */
+async function roomSessionAnswer(request, env, options) {
   const opened = await createSessionWithState(
     env,
-    room,
-    account.name,
-    account.admin,
-    isOwner,
+    options.room,
+    options.account.name,
+    options.account.admin,
+    options.isOwner,
     MAX_PAGE,
   );
   const answer = {
     ok: true,
-    room,
+    room: options.room,
     token: opened.token,
-    name: account.name,
-    admin: account.admin,
-    title,
-    created: entry === null,
-    owner: ownerName,
-    isOwner,
-    canManage: account.admin || isOwner,
-    joinMode,
+    name: options.account.name,
+    admin: options.account.admin,
+    title: options.title,
+    created: options.created,
+    alreadyMember: options.alreadyMember,
+    owner: options.ownerName,
+    isOwner: options.isOwner,
+    canManage: options.account.admin || options.isOwner,
+    joinMode: options.joinMode,
   };
   if (opened.seeded) {
     answer.messages = opened.messages;
@@ -3448,7 +3564,7 @@ async function handleRoomAdd(request, env, token, account) {
     answer.messagesHistoryGated = true;
     answer.messagesHidden = opened.hiddenCount;
   }
-  return jsonWithFilesCookies(answer, request, opened.token, room);
+  return jsonWithFilesCookies(answer, request, opened.token, options.room);
 }
 
 /**
@@ -4444,6 +4560,25 @@ async function findIndexedRoom(env, room) {
   );
   if (!body || body.ok !== true) return undefined;
   return body.room && body.room.room === room ? body.room : null;
+}
+
+/**
+ * The one room with this name, or null when no room has it.
+ *
+ * Names are globally unique (enforced atomically by /index/seen and /rename),
+ * so this is the name-first join's lookup. undefined means the index could not
+ * be read, which the caller must answer as 500 rather than "not found"; that
+ * difference is what stops a read hiccup from creating a duplicate room.
+ *
+ * @param {Record<string, any>} env
+ * @param {string} title
+ * @returns {Promise<object|null|undefined>}
+ */
+async function findIndexedRoomByTitle(env, title) {
+  if (typeof title !== 'string' || title.trim() === '') return null;
+  const answer = await readInternalJson(await callIndex(env, '/index/find-title', { title }));
+  if (!answer || answer.ok !== true) return undefined;
+  return answer.room || null;
 }
 
 /**
@@ -5765,6 +5900,15 @@ export class Room {
     } catch {
       // Already present, which is the normal case after the first wake-up.
     }
+    // Password verifier for rooms created under the name-first scheme. The room
+    // is looked up by its globally unique name; this hash only answers "is this
+    // the password?". NULL means a room created before this scheme, whose id is
+    // still the legacy hash(password), so the Worker keeps that fallback.
+    try {
+      this.sql.exec('ALTER TABLE rooms ADD COLUMN join_hash TEXT');
+    } catch {
+      // Already present, which is the normal case after the first wake-up.
+    }
     // Pending join applications for approval rooms. One live pending request
     // per (room, account); a rejected account may apply again. The table lives
     // in the index object because that is the only object that owns rooms.
@@ -7006,6 +7150,10 @@ export class Room {
       if (request.method !== 'GET') return fail('method not allowed', 405);
       return this._indexGet(url);
     }
+    if (url.pathname === '/index/find-title') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexFindTitle(request);
+    }
     if (url.pathname === '/index/remove') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
       return await this._indexRemove(request);
@@ -7173,7 +7321,8 @@ export class Room {
       }
     }
     this.sql.exec(
-      'INSERT INTO rooms (room, created_at, last_seen, title, creator, join_mode) VALUES (?, ?, ?, ?, ?, ?) ' +
+      'INSERT INTO rooms (room, created_at, last_seen, title, creator, join_mode, join_hash) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?) ' +
         'ON CONFLICT(room) DO UPDATE SET last_seen = excluded.last_seen, ' +
         "title = CASE WHEN (title IS NULL OR title = '') AND excluded.title IS NOT NULL " +
         'THEN excluded.title ELSE title END, ' +
@@ -7185,6 +7334,7 @@ export class Room {
       title,
       creator,
       body.joinMode === 'approval' ? 'approval' : 'free',
+      typeof body.joinHash === 'string' && body.joinHash !== '' ? body.joinHash.slice(0, 200) : null,
     );
     // A brand-new room row means a fresh room (the same password can create a
     // new room after a dissolve); stale requests from the old room id must not
@@ -7236,7 +7386,7 @@ export class Room {
     const room = url.searchParams.get('room');
     if (!isRoomId(room)) return fail('room must be 32 lowercase hex characters', 400);
     const rows = [...this.sql.exec(
-      'SELECT room, created_at, last_seen, title, creator, join_mode FROM rooms WHERE room = ?',
+      'SELECT room, created_at, last_seen, title, creator, join_mode, join_hash FROM rooms WHERE room = ?',
       room,
     )];
     if (rows.length === 0) return json({ ok: true, room: null });
@@ -7249,6 +7399,45 @@ export class Room {
         title: rows[0].title != null ? String(rows[0].title) : null,
         creator: rows[0].creator != null ? String(rows[0].creator) : null,
         joinMode: rows[0].join_mode === 'approval' ? 'approval' : 'free',
+        joinHash: rows[0].join_hash != null ? String(rows[0].join_hash) : null,
+      },
+    });
+  }
+
+  /**
+   * /index/find-title: the one room with this globally unique name.
+   *
+   * The name-first join path needs a room a caller knows only by name and
+   * password: this is the atomic lookup, answered as a successful null when no
+   * room has the name (the Worker must tell "not found" from a read failure).
+   * The password verifier rides back because the Worker compares it; the hash
+   * never reaches an API response or a client.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _indexFindTitle(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    if (title === '' || title.length > MAX_TITLE_LENGTH) return json({ ok: true, room: null });
+    const rows = [...this.sql.exec(
+      'SELECT room, created_at, last_seen, title, creator, join_mode, join_hash ' +
+        'FROM rooms WHERE title = ? COLLATE NOCASE ORDER BY created_at ASC LIMIT 1',
+      title,
+    )];
+    if (rows.length === 0) return json({ ok: true, room: null });
+    const row = rows[0];
+    return json({
+      ok: true,
+      room: {
+        room: String(row.room),
+        createdAt: String(row.created_at),
+        lastSeen: String(row.last_seen),
+        title: row.title != null ? String(row.title) : null,
+        creator: row.creator != null ? String(row.creator) : null,
+        joinMode: row.join_mode === 'approval' ? 'approval' : 'free',
+        joinHash: row.join_hash != null ? String(row.join_hash) : null,
       },
     });
   }

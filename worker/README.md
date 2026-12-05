@@ -1,16 +1,17 @@
 # TCP Chat web backend
 
 The server half of the web port. One Worker serves the built client, runs one
-chat room per password with a session token, keeps a per-account room list, and
-stores encrypted attachments. Each room belongs to the account that created it,
-and that owner — like a global admin — may moderate it. The admin dashboard is
-not a public page: it is served only to a browser holding a live admin cookie.
-Keeping a page refresh signed in is on for every account: register and login both
-install an HttpOnly browser-session cookie the page can trade back for a fresh
-token after a refresh, and it dies when the browser closes or the user logs out.
-Messages are encrypted in the browser before they are sent, so this code only
-ever handles ciphertext: it never sees the chat plaintext. The password is
-hashed into a room id and is never stored.
+chat room per globally unique room name with a session token, keeps a
+per-account room list, and stores encrypted attachments. Each room belongs to the
+account that created it, and that owner — like a global admin — may moderate it.
+The admin dashboard is not a public page: it is served only to a browser holding
+a live admin cookie. Keeping a page refresh signed in is on for every account:
+register and login both install an HttpOnly browser-session cookie the page can
+trade back for a fresh token after a refresh, and it dies when the browser
+closes or the user logs out. Messages are encrypted in the browser before they
+are sent, so this code only ever handles ciphertext: it never sees the chat
+plaintext. A room name is its identity; the password is a reusable key stored
+only as a verifier hash.
 
 Attachment bytes live in R2. The one `index` Durable Object also holds the file
 index and the R2 free-tier ledger, so an upload reserves its storage and write
@@ -143,12 +144,25 @@ the browser-session keep-signed-in cookie (see
 [Keep signed in](#keep-signed-in)); there is no switch any more, so no answer can
 skip it.
 
-A room is still identified by its password. The Worker computes
+A room is identified by its name, which is globally unique (case-insensitively).
+`POST /api/rooms/add { title, password }` requires both fields: a name that does
+not exist creates a room; an existing name joins it after the password is
+checked. A new room gets a random 128-bit id (`room:<id>` object), stores
+`join_hash = SHA-256('tcpchat-room-join-v1\n' + password)` in the index and never
+stores the password itself, so the same password may be reused by many rooms. A
+wrong password answers exactly `密码错误`. An account that already has the room
+gets `alreadyMember:true` and performs no membership/index write (the client only
+closes the dialog; the approval-waiting path uses the returned session to open
+the room it was approved for). Creating a name another room already has is never
+possible: `/index/seen` enforces the unique title atomically, and a racing
+creator falls back to joining the winner's room (or gets the same 密码错误).
+
+Rooms created before the name-first scheme keep the legacy identity:
 `roomId = first 32 lowercase hex characters of SHA-256('tcpchat/room|' + password)`
-and addresses the Durable Object named `room:<roomId>`. The same password
-therefore returns to the same room and its messages; a password nobody has used
-creates a new, empty room. The room password is never stored, and the room id
-is a truncated hash used only as an address.
+and no `join_hash`. They remain joinable by their original name+password through
+`/index/find-title` + the id fallback, but new rooms never use that derivation.
+`POST /api/room/open` keeps its old password-only contract for old clients; it
+can only reach legacy password-derived rooms, not name-first rooms.
 
 `POST /api/room/open` now requires `Authorization: Bearer <account token>`;
 without one it is 401. It checks the account, derives the room id from the room
@@ -175,8 +189,8 @@ expired row the first time it is seen.
 The name on every room message is the account's name. The flags the room
 session carries are snapshots taken when the room was opened: the account's
 admin flag, and whether the account owned the room then. Two accounts that open
-the same room password see each other's messages; another account that opens a
-different password lands in a different object and sees none of them. An admin
+the same room name and password see each other's messages; another account that
+opens a different room lands in a different object and sees none of them. An admin
 account is admin in every room it opens; a room's owner may moderate its own
 room without being a global admin.
 
@@ -353,31 +367,12 @@ removing a room from a sidebar is not deleting it. A room that is not in the
 list is 404. A malformed room id is 400 everywhere and is refused before any
 Durable Object is addressed.
 
-`POST /api/rooms/preview { password, title? }` is the add-room dialog's preflight.
-It hashes the password to the room id exactly as add/open do, reads that index row
-and checks the caller's own list, and answers
-`{ ok, room, exists, title, member, titleChecked, titleTaken }`: `exists` is
-whether the index knows the room, `title` is the row's title (`""` for an absent
-or legacy-unnamed room), `member` is whether this account's list already contains
-it, and — when the password would create a new room — `titleChecked` echoes the
-normalised supplied title while `titleTaken` says whether another indexed room
-already uses it. That is what lets the dialog show — and lock — the room's real
-name before the user commits, instead of silently joining under a name they did
-not see, and warn about a duplicate name before the create round-trip. The
-authoritative check still happens inside `/index/seen` at creation time.
-
-The route has deliberately **no side effects**: it creates no room session, does
-not write the index row (so `lastSeen` and the sidebar order never move), adds no
-membership and opens no room, so it is safe to call from the dialog repeatedly.
-
-`POST /api/rooms/name-check { title }` is the dialog's standalone name check. It
-exists because the name field is checked like the password field — as it is typed,
-*before* a password has been entered — and needs no password to answer: it trims
-and validates the title (400 `房间名称需为 1-40 个字符` for empty/over-long/control
-characters), scans the index's titles case-insensitively and answers
-`{ ok, title, taken }`. Like the preview it is read-only and side-effect free, and
-the authoritative check is still the index's unique-name write at creation time.
-It answers only whether the name is taken, never which room holds it.
+`POST /api/rooms/preview { password, title? }` and `POST /api/rooms/name-check
+{ title }` are the legacy preflight endpoints from the password-first dialog. They
+are kept for older clients and remain read-only/side-effect free, but the current
+name-first dialog deliberately does not call them: both fields are required, the
+server decides create-vs-join from the name and answers only on submit (a wrong
+password is 密码错误), and the UI shows no preview or name-check copy.
 It is also safe privacy-wise because the password is the capability: a caller
 who cannot already produce a password hashing to a room learns nothing about
 that room — the title and existence answers only ever describe the room the

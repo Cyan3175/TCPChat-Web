@@ -3947,33 +3947,30 @@ async function handleAddRoom() {
   if (!account) return
   try {
     await openAddRoomDialog({
-      onPreview: (password, title) => previewRoomPassword(password, title),
-      onCheckName: (title) => checkRoomName(title),
       onSubmit: async (values) => {
-        const payload = { password: values.password, title: values.title }
-        /* Approval join is a create-dialog choice for a new room; an existing
-           room keeps its owner-set mode and the server ignores this for it. */
+        const payload = { title: values.title, password: values.password }
+        /* 加入方式 only matters when this submission creates a room; the
+           server keeps an existing room's owner-set mode. */
         if (values.joinMode === 'approval' || values.joinMode === 'free') {
           payload.joinMode = values.joinMode
         }
         const opened = await accountPost('/api/rooms/add', payload)
         if (opened && opened.pending === true) {
-          /* An approval room does not hand out a room session: the application
-             is recorded server-side and a moderator decides. Nothing may be
-             adopted or refreshed here — there is no room to show yet. */
+          /* Approval room: the application is recorded, there is no session to
+             adopt yet. The dialog's waiting card owns the rest. */
           pendingJoins.set(opened.room, {
             title: typeof opened.title === 'string' ? opened.title : '',
             requestedAt: typeof opened.requestedAt === 'string' ? opened.requestedAt : new Date().toISOString(),
           })
-          const pendingTitle = (opened.title || '该房间').trim()
-          const message = '已提交加入「' + pendingTitle + '」的申请，等待管理员批准'
-          emit('toast', message)
-          statusText = message
-          emit('status', statusText)
           return opened
         }
-        /* Draw the new room and its page first; the list refresh below learns the
-           server's lastSeen order in parallel instead of blocking the messages. */
+        if (opened && opened.alreadyMember === true) {
+          /* Already in this room: no operation and no toast; the dialog only
+             closes (the approval-waiting path opens the room explicitly). */
+          return opened
+        }
+        /* Draw the room and its page first; the list refresh learns the server's
+           lastSeen order in parallel instead of blocking the messages. */
         adoptOpenedIntoRooms(opened)
         const listRefresh = refreshRooms().catch(() => {})
         closeSocket()
@@ -3983,30 +3980,26 @@ async function handleAddRoom() {
           await listRefresh
         }
         const title = displayTitleOf({ title: opened.title })
-        const created = opened.created === true
-        /* What the user actually typed, which may differ from the name the
-           existing room kept (the dialog passes the canonical title as title). */
-        const typed = typeof values.typedTitle === 'string'
-          ? values.typedTitle.trim()
-          : typeof values.title === 'string'
-            ? values.title.trim()
-            : ''
-        /* A visible toast, not just the (hidden on web) status bar: joining an
-           existing room can legitimately keep a different name than the one the
-           user typed, and that must never happen silently. */
-        let message = (created ? '已创建房间「' : '已加入已有房间「') + title + '」'
-        if (!created && typed !== '' && typed !== title) message += '（名称以房间为准）'
+        const message = opened.created === true
+          ? '已创建房间「' + title + '」'
+          : '已加入房间「' + title + '」'
         emit('toast', message)
         statusText = message
         emit('status', statusText)
         return opened
+      },
+      onOpenRoom: async (roomId) => {
+        if (typeof roomId !== 'string' || roomId === '') return
+        const opened = await accountPost('/api/rooms/open', { room: roomId })
+        adoptOpenedIntoRooms(opened)
+        closeSocket()
+        await adoptRoom(opened, {})
       },
     })
   } catch (err) {
     emit('error', err && err.message ? err.message : '新建房间失败')
   }
 }
-
 /**
  * Remove a room from this account's list.
  *
