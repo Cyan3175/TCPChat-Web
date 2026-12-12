@@ -4490,6 +4490,9 @@ async function handleAdminRooms(env) {
       creator: typeof entries[i].creator === 'string' ? entries[i].creator : '',
       createdAt: entries[i].createdAt,
       lastSeen: entries[i].lastSeen,
+      /* The dashboard must not offer 改名/删除 for the deployment's group: the
+         Worker refuses both, so the buttons would only produce dead errors. */
+      reserved: entries[i].reserved === true,
       messages: Number.isSafeInteger(body.messages) ? body.messages : 0,
       lastTime: body.lastTime ?? null,
     });

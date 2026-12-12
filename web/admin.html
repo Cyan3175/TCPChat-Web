@@ -80,6 +80,7 @@
       th { color: var(--muted); font-weight: 500; font-size: 12px; }
       td.room .room-name { display: block; font-size: 13px; font-weight: 500; }
       td.room .room-code { display: block; font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--muted); }
+      td.room .room-badge { display: inline-block; margin-left: 6px; padding: 0 6px; border: 1px solid var(--line); border-radius: 999px; font-size: 11px; font-weight: 400; color: var(--muted); vertical-align: 1px; }
       td.actions { display: flex; gap: 6px; flex-wrap: wrap; }
       .hint { color: var(--muted); font-size: 13px; margin: 12px 0 0; min-height: 20px; }
       .hint.error { color: var(--danger); }
@@ -314,6 +315,14 @@
         const name = document.createElement('span')
         name.className = 'room-name'
         name.textContent = roomLabel(room)
+        /* BIG群 is deployment-owned: no rename or delete action is offered, and
+           the server would refuse both anyway. */
+        if (room.reserved) {
+          const badge = document.createElement('span')
+          badge.className = 'room-badge'
+          badge.textContent = '系统群'
+          name.append(badge)
+        }
         const code = document.createElement('span')
         code.className = 'room-code'
         code.textContent = room.room.slice(0, 8) + '…'
@@ -335,19 +344,23 @@
         members.className = 'small ghost'
         members.textContent = '成员'
         members.addEventListener('click', () => showMembers(room))
-        const rename = document.createElement('button')
-        rename.className = 'small ghost'
-        rename.textContent = '改名'
-        rename.addEventListener('click', () => showRename(room))
         const clear = document.createElement('button')
         clear.className = 'small danger'
         clear.textContent = '清空'
         clear.addEventListener('click', () => clearRoom(room))
-        const drop = document.createElement('button')
-        drop.className = 'small danger'
-        drop.textContent = '删除'
-        drop.addEventListener('click', () => deleteRoom(room))
-        actions.append(members, rename, view, clear, drop)
+        if (room.reserved) {
+          actions.append(members, view, clear)
+        } else {
+          const rename = document.createElement('button')
+          rename.className = 'small ghost'
+          rename.textContent = '改名'
+          rename.addEventListener('click', () => showRename(room))
+          const drop = document.createElement('button')
+          drop.className = 'small danger'
+          drop.textContent = '删除'
+          drop.addEventListener('click', () => deleteRoom(room))
+          actions.append(members, rename, view, clear, drop)
+        }
         tr.append(id, created, seen, count, actions)
         return tr
       }

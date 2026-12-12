@@ -786,25 +786,35 @@ export function confirmDanger(options) {
  *   onJoinRequests?: () => Promise<object>,
  *   onDecideJoin?: (name: string, approve: boolean) => Promise<object>,
  *   onJoinModeChanged?: (mode: 'free'|'approval') => void,
+ *   reserved?: boolean,
  * }} options
  */
 export function openRoomManageDialog(options) {
   const card = el('div', 'web-gate-card web-manage-card')
+  /* BIG群 is the deployment's group: the server refuses to rename or dissolve
+     it, so the controls are not offered at all (rename/dissolve buttons are
+     hidden below). */
+  const reserved = options.reserved === true
   card.append(el('h1', '', '群管理'))
   card.append(
     el(
       'p',
       'web-gate-note',
-      '你是这个房间的群主（或总管理员），可以改群名、新增和移除成员、清空聊天记录或解散群聊。',
+      reserved
+        ? '这是系统群「BIG群」：不能改名、解散或退出；下面仍可新增/移除成员和清空聊天记录。'
+        : '你是这个房间的群主（或总管理员），可以改群名、新增和移除成员、清空聊天记录或解散群聊。',
     ),
   )
 
   /* Rename. */
   const renameSection = el('div', 'web-manage-section')
+  renameSection.id = 'manage-rename'
+  renameSection.hidden = reserved
   renameSection.append(el('div', 'web-manage-label', '群名称'))
   const renameRow = el('div', 'web-manage-row')
   const titleInput = document.createElement('input')
   titleInput.type = 'text'
+  titleInput.id = 'manage-title'
   titleInput.maxLength = 40
   titleInput.autocomplete = 'off'
   titleInput.value = typeof options.title === 'string' ? options.title : ''
@@ -844,6 +854,7 @@ export function openRoomManageDialog(options) {
      (a moderator decides). Shown only when the bridge publishes the join API —
      an older page hides the whole feature instead of showing dead controls. */
   const joinModeSection = el('div', 'web-manage-section web-manage-joinmode-section')
+  joinModeSection.id = 'manage-joinmode'
   joinModeSection.append(el('div', 'web-manage-label', '加入方式'))
   const joinModeRow = el('div', 'web-manage-joinmode')
   const joinModeFree = el('button', 'btn web-manage-joinmode-option', '自由加入')
@@ -889,6 +900,8 @@ export function openRoomManageDialog(options) {
   clearButton.type = 'button'
   const dissolveButton = el('button', 'btn btn-danger', '解散群聊')
   dissolveButton.type = 'button'
+  dissolveButton.id = 'manage-dissolve'
+  dissolveButton.hidden = reserved
   actionsRow.append(clearButton, dissolveButton)
   actionsSection.append(actionsRow)
   card.append(actionsSection)
@@ -1164,6 +1177,13 @@ export function openRoomManageDialog(options) {
 
   /** Read the room's join mode (and queue, for an approval room) on open. */
   async function loadJoinSettings() {
+    if (reserved) {
+      /* BIG群's join mode is fixed by the deployment; never offer a switch the
+         server would refuse. */
+      joinModeSection.hidden = true
+      requestsSection.hidden = true
+      return
+    }
     if (typeof callJoinMode !== 'function') {
       joinModeSection.hidden = true
       requestsSection.hidden = true

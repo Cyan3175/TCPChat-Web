@@ -4212,14 +4212,19 @@ async function handleManageRoom() {
      room that is open right now is a real room this account can manage. The
      server re-checks every mutation, so a stale client grants nothing. */
   if (!account || !activeRoom || !roomCanManage || botMode) return
+  const activeEntry = rooms.find((room) => room && room.room === activeRoom) || null
   try {
     openRoomManageDialog({
       title: roomTitle(activeRoom) || activeRoomTitle,
+      /* BIG群 is deployment-owned; the dialog hides rename/dissolve and the
+         server refuses both. */
+      reserved: Boolean(activeEntry && activeEntry.reserved),
       onLoadMembers: async () => {
         const payload = await apiJson('/api/room/members')
         return Object.assign({ selfName: account.name }, payload)
       },
       onRename: async (title) => {
+        if (activeEntry && activeEntry.reserved) throw new Error('「BIG群」不能改名')
         const saved = await apiJson('/api/room/rename', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -4264,6 +4269,10 @@ async function handleManageRoom() {
         return Number(result && result.removed) || 0
       },
       onDissolve: async () => {
+        if (activeEntry && activeEntry.reserved) {
+          emit('error', '「BIG群」不能解散')
+          return
+        }
         if (!session || !activeRoom) return
         try {
           await apiJson('/api/room/delete', {

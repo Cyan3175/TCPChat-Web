@@ -2561,6 +2561,12 @@ body[data-web="on"] .avatar-setting-copy .caption {
   display: none !important;
 }
 
+/* A hidden action button must not keep its inline-flex display (e.g. 解散群聊
+   is not offered for the reserved BIG群). */
+.web-manage-actions .btn[hidden] {
+  display: none !important;
+}
+
 /* ---- add-room dialog: create as 自由加入 or 审批加入 -------- */
 .web-room-joinmode {
   display: flex;
