@@ -178,6 +178,53 @@ html[data-input-modality='pointer'] :focus:not(:read-write) {
 }
 
 /*
+ * The opening Turnstile check owns the first paint: until boot.js has run it
+ * (or the deployment has no challenge), the app shell is not painted at all.
+ * The static card below is what the visitor sees while app.js is still loading,
+ * then the shim replaces it with the real verification card.
+ */
+body[data-web='on']:not([data-human='ready']) #app {
+  display: none;
+}
+
+.web-boot-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--dsw-alias-bg-mask-2, rgba(0, 0, 0, 0.4));
+  backdrop-filter: blur(6px);
+}
+
+.web-boot-card {
+  width: min(380px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 24px;
+  border-radius: var(--dsw-radius-lg, 16px);
+  background: var(--dsw-alias-bg-layer-2, #fff);
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  box-shadow: var(--dsw-elevation-prominent, 0 18px 48px rgba(0, 0, 0, 0.24));
+  color: var(--dsw-alias-label-primary, #111);
+}
+
+.web-boot-card h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.web-boot-note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--dsw-alias-label-secondary, #444);
+}
+
+/*
  * .btn is display: inline-flex, and that author rule beats the UA's
  * [hidden] { display: none }. A gate control that is hidden until it is needed
  * (the same-widget 重新验证 button) would otherwise be visible from the first

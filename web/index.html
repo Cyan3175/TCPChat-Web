@@ -92,6 +92,22 @@
   </head>
   <body data-glass="off" data-web="on">
     <!--
+      The opening human check owns the first paint.
+
+      This static card is what a visitor sees before app.js has even executed:
+      #app is hidden by web.css until boot.js has run the Turnstile check (or the
+      deployment has no challenge and the check resolves immediately). The shim
+      replaces this placeholder with the real verification card, so an
+      unverified visitor never sees the chat interface flash first.
+    -->
+    <div id="web-boot-gate" class="web-boot-gate" aria-live="polite">
+      <div class="web-boot-card">
+        <h1>TCP Chat</h1>
+        <p class="web-boot-note">正在准备人机验证…</p>
+      </div>
+    </div>
+
+    <!--
       The markup is the desktop window's, element for element, including the ones
       a browser cannot use: the renderer wires every control by id at boot and
       does not test for its absence, so the window buttons and the resize handles

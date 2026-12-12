@@ -4576,6 +4576,44 @@ function loadTurnstileScript() {
 const turnstileState = { token: '', widget: null, human: false }
 
 /**
+ * Drop the static first-paint card in web/index.html.
+ *
+ * It says "正在准备人机验证…" while app.js loads. As soon as this module knows
+ * whether a widget is needed — or renders the real gate — the placeholder has
+ * done its job and must not paint behind the real card.
+ */
+function removeBootGate() {
+  const placeholder = document.getElementById('web-boot-gate')
+  if (placeholder) placeholder.remove()
+}
+
+/**
+ * Run the opening human check before the app itself is installed.
+ *
+ * boot.js awaits this before calling installShim() or importing the renderer,
+ * so an unverified visitor sees the verification card and not the chat
+ * interface. The shim's own bootstrap calls requireTurnstileGate() later; the
+ * shared promise keeps that from opening a second gate or a second widget.
+ */
+let humanGateDone = false
+let humanGatePromise = null
+export async function preloadHumanGate() {
+  if (humanGatePromise) return humanGatePromise
+  humanGatePromise = (async () => {
+    try {
+      await solveTurnstileGate()
+    } catch (err) {
+      /* A broken gate must not brick the page: the login card still carries its
+         own challenge and will ask for one if this one could not finish. */
+      console.warn('[tcpchat] opening human check failed', err)
+    } finally {
+      humanGateDone = true
+    }
+  })()
+  return humanGatePromise
+}
+
+/**
  * Full-screen human-verification gate shown on every site open.
  *
  * When the server has Turnstile configured this renders the widget over the
@@ -4595,15 +4633,22 @@ async function solveTurnstileGate() {
    */
   if (config.humanVerified) {
     turnstileState.human = true
+    removeBootGate()
     return ''
   }
-  if (!siteKey) return ''
+  if (!siteKey) {
+    removeBootGate()
+    return ''
+  }
 
   const scriptReady = await Promise.race([
     loadTurnstileScript(),
     new Promise((resolve) => setTimeout(() => resolve(false), 10000)),
   ])
 
+  /* The static card is only the loading placeholder; the real gate replaces it
+     with the same card shape plus the widget. */
+  removeBootGate()
   const { wrap, card } = gateCard('请先完成人机验证，再进入聊天。')
   const turnstileBox = document.createElement('div')
   turnstileBox.className = 'web-turnstile'
@@ -4710,7 +4755,8 @@ async function solveTurnstileGate() {
  * Run the site-open gate before anything else, if Turnstile is configured.
  */
 async function requireTurnstileGate() {
-  await solveTurnstileGate()
+  if (humanGateDone) return
+  await preloadHumanGate()
 }
 
 /** The scaffolding both steps share: the wrapper, the card and the note. */
@@ -6001,6 +6047,10 @@ function suppressBackgroundContextMenu() {
 
 function installShim() {
   window.tcpchat = api
+  /* boot.js reveals the app after the opening human check; a host that installs
+     the shim directly (not through boot.js) still gets a visible interface, and
+     does not leave web.css's pre-verification hide-rule in place forever. */
+  document.body.dataset.human = 'ready'
   installInputModality()
   suppressBackgroundContextMenu()
   /* Apply the saved zoom before the renderer's first paint, so a reload at a
