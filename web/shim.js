@@ -71,7 +71,7 @@ const DEFAULTS = {
   historyDays: 7,
   autoScroll: true,
   theme: 0,
-  uiStyle: 'default',
+  uiStyle: 'site',
   fontFamily: '',
   glassEnabled: false,
   glassQuality: 0,
@@ -243,14 +243,12 @@ function readJson(key, fallback) {
 const settings = Object.assign({}, DEFAULTS, readJson(SETTINGS_KEY, {}))
 
 /*
- * The Edge（Fluent 2）UI set is gone. A saved settings object from before that
- * still names it would leave the store agreeing with a picker that no longer
- * offers it; the renderer would fall back silently, but the saved value should
- * fall back too, once, here. The renderer keeps its own unknown-style guard as
- * the second line of defence.
+ * Only the DeepSeek official site UI set remains. A settings object saved by an
+ * older build may still name one of the removed sets; rewrite it once here so
+ * the store agrees with what the renderer now always applies (site.css).
  */
-if (settings.uiStyle === 'edge') {
-  settings.uiStyle = 'default'
+if (settings.uiStyle !== 'site') {
+  settings.uiStyle = 'site'
   saveSettings()
 }
 
@@ -3028,7 +3026,7 @@ function setComposerEnabled(enabled) {
   const input = document.getElementById('composer-input')
   if (input) {
     input.disabled = !enabled
-    input.placeholder = enabled ? '输入消息，Enter 发送，Shift+Enter 换行 · Ctrl+V或右键粘贴文件 · 群主/管理员可以@成员或@所有人' : '先新建或加入一个房间'
+    input.placeholder = enabled ? '输入消息，Enter 发送，Shift+Enter 换行 · Ctrl+V或右键粘贴文件 · 可以@' : '先新建或加入一个房间'
   }
   for (const id of ['btn-send', 'btn-attach', 'btn-voice', 'btn-call', 'btn-emoji']) {
     const node = document.getElementById(id)
@@ -4055,6 +4053,12 @@ async function handleAddRoom() {
  */
 async function handleRemoveRoom(room) {
   if (!account || !room || typeof room.room !== 'string' || room.room === '') return
+  /* BIG群 is mandatory; the server refuses too, but the UI should not even ask
+     for a confirmation it cannot honour. */
+  if (room.reserved) {
+    emit('error', '「BIG群」不能退出')
+    return
+  }
   const title = displayTitleOf(room)
   const confirmed = await confirmRemoveRoom(title)
   if (!confirmed) return
@@ -4304,6 +4308,25 @@ function bindFocusRefresh() {
         /* focus is not a place to surface a network hiccup */
       })
   })
+}
+
+/**
+ * Refresh the room list once a minute while the page is visible.
+ *
+ * The sidebar's red dot is fed by the index's pending-application count, and
+ * nobody in the room where an application was made has a socket event for it.
+ * A slow poll is enough to surface the dot (and to pick up a room added from
+ * another browser); the list is one account read plus one index read.
+ */
+let roomListTimer = null
+function startRoomListRefresh() {
+  if (roomListTimer) return
+  roomListTimer = setInterval(() => {
+    if (document.hidden || !account || !workspaceReady || roomSwitching || handlingRoomGone) return
+    refreshRooms().catch(() => {
+      /* a hidden network hiccup is not worth a toast */
+    })
+  }, 60 * 1000)
 }
 
 /**
@@ -5111,6 +5134,10 @@ const api = {
       for (const key of Object.keys(local)) {
         if (local[key] !== undefined) settings[key] = local[key]
       }
+      /* Only the DeepSeek official site set exists now; an old client (or a
+         reloaded settings object) may still send uiStyle, but the store keeps
+         the one value the renderer applies. */
+      settings.uiStyle = 'site'
       saveSettings()
       applyZoom(Number(settings.zoomLevel) || 0)
       const snap = settingsSnapshot()
@@ -5236,6 +5263,9 @@ const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: String(name || ''), approve: approve === true }),
       })
+      /* The decision changes the room's pending count: refresh the sidebar so
+         its red dot clears (or stays) without waiting for the next poll. */
+      void refreshRooms().catch(() => {})
       return Object.assign({}, answer, { request: answer.request || null })
     },
     /** GET /api/room/join-mode: the open room's join mode. */
@@ -5254,13 +5284,15 @@ const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode: mode === 'approval' ? 'approval' : 'free' }),
       })
+      /* Switching to free auto-approves every pending application, so the
+         sidebar's count is stale either way; pick up the new list. */
+      void refreshRooms().catch(() => {})
       return Object.assign({}, answer, {
         joinMode: answer.joinMode === 'approval' ? 'approval' : 'free',
         approvedCount: Number(answer.approvedCount) || 0,
       })
     },
   },
-
   chat: {
     state: async () => {
       if (!booted) booted = bootstrap()
@@ -5908,6 +5940,7 @@ async function bootstrap() {
   await startRoomWorkspace()
   workspaceReady = true
   flushBotOpenPending()
+  startRoomListRefresh()
   applyZoom(Number(settings.zoomLevel) || 0)
   /* Only now is there a workspace to put the notification prompt over — never
      on top of the login gate, which is what the user is still reading until
@@ -5915,8 +5948,52 @@ async function bootstrap() {
   scheduleNotificationPrompt(false, 900)
 }
 
+/**
+ * Track whether the last input was a pointer or a keyboard.
+ *
+ * tokens.css uses `html[data-input-modality=pointer]` to hide the DSH focus
+ * ring for pointer/touch users. Without it, a tap can leave a control with the
+ * rectangular keyboard focus outline — the box users report as a stray
+ * "hit-test frame" — while a keyboard user would lose the ring that actually
+ * helps them.
+ */
+function installInputModality() {
+  const root = document.documentElement
+  const set = (mode) => {
+    root.dataset.inputModality = mode
+  }
+  set('pointer')
+  document.addEventListener('pointerdown', () => set('pointer'), true)
+  document.addEventListener('keydown', () => set('keyboard'), true)
+}
+
+/**
+ * The chat picture is decoration.
+ *
+ * The layer already has pointer-events: none, which keeps the <img> out of hit
+ * testing; this also makes the empty message-list area over it stop offering the
+ * browser's image/page context menu. Right-clicking a message is untouched —
+ * that is the app's own message menu.
+ */
+function suppressBackgroundContextMenu() {
+  const image = document.getElementById('plain-bg-img')
+  if (image) {
+    image.draggable = false
+    image.addEventListener('dragstart', (event) => event.preventDefault())
+  }
+  const list = document.getElementById('msg-list')
+  if (!list) return
+  list.addEventListener('contextmenu', (event) => {
+    const target = event.target
+    if (target instanceof Element && target.closest('.msg, .msg-day, .load-older')) return
+    event.preventDefault()
+  })
+}
+
 function installShim() {
   window.tcpchat = api
+  installInputModality()
+  suppressBackgroundContextMenu()
   /* Apply the saved zoom before the renderer's first paint, so a reload at a
      non-default zoom does not show one frame of the 100% layout. */
   applyZoom(Number(settings.zoomLevel) || 0)

@@ -6,7 +6,7 @@
  * remaining passwords still take part in decryption.
  */
 
-import { $, h, clear, show, clamp, UI_STYLES } from './dom.js'
+import { $, h, clear, show, clamp } from './dom.js'
 import { showToast, confirmDialog } from './overlays.js'
 
 let current = null
@@ -197,37 +197,10 @@ function buildDialog(state) {
   themeSelect.value = String(state.theme ?? 0)
 
   /*
-   * Orthogonal to the theme, not another entry in it.
-   *
-   * The theme decides the palette; this decides shape and how code is coloured.
-   * Folding them into one list would give options that each change two unrelated
-   * things, and you would pick "dark DeepSeek" instead of "dark" plus "DeepSeek".
+   * The UI style picker is gone: the web client always uses the DeepSeek
+   * official site set, so a control that could only ever show that one option
+   * would be noise. The theme below still chooses the palette.
    */
-  const uiSelect = h('select', { class: 'select', id: 'set-ui' }, [
-    h('option', { value: 'default', text: '默认风格' }),
-    h('option', { value: 'deepseek', text: 'DeepSeek 风格' }),
-    h('option', { value: 'site', text: 'DeepSeek 官网风格' }),
-    h('option', { value: 'harness', text: 'Harness 桌面风格' }),
-    /* Glass is the native panel: offering a choice that cannot happen on the web
-       would be a lie with a dropdown. */
-    ...(IS_WEB ? [] : [h('option', { value: 'glass', text: '液态玻璃' })]),
-  ])
-  /*
-   * One control for "what does it look like", rather than a style list plus a
-   * separate switch.
-   *
-   * Glass is not a fourth style the way the other three are — it replaces the
-   * surface with the native panel, and the styles underneath stop being visible.
-   * Presenting it as a peer of them is honest about that: you are choosing one
-   * appearance, and glass is one of the choices. The stored settings stay as they
-   * were, `uiStyle` plus `glassEnabled`, and this reads and writes both.
-   */
-  uiSelect.value =
-    !IS_WEB && state.glassEnabled
-      ? 'glass'
-      : UI_STYLES.includes(state.uiStyle)
-        ? state.uiStyle
-        : 'default'
 
   /*
    * The slider moves in zoom levels, the same unit Ctrl +/- and Ctrl+wheel use,
@@ -264,11 +237,6 @@ function buildDialog(state) {
       field('界面字体', h('div', {}, [fontInput, fontList]), '下拉选择本机字体，也可以直接输入字体名；留空使用系统默认'),
       fontPreview,
       field('主题', themeSelect),
-      field(
-        '界面风格',
-        uiSelect,
-        '这是界面的整体外观，和浅色/深色颜色无关：默认风格是标准外观；DeepSeek 风格用胶囊按钮和代码高亮配色；DeepSeek 官网风格是官网那种玻璃输入卡片和圆形发送键；Harness 桌面风格是桌面客户端的窗口外观',
-      ),
       h('div', { class: 'field' }, [
         h('div', { class: 'field-label', text: '缩放' }),
         h('div', { class: 'settings-row' }, [zoomRange, zoomLabel]),
@@ -416,15 +384,10 @@ function buildDialog(state) {
     notifyOnMessage: () => document.getElementById('set-notify').checked,
     font: () => fontInput.value.trim(),
     theme: () => Number(themeSelect.value) || 0,
-    uiStyle: () => (UI_STYLES.includes(uiSelect.value) ? uiSelect.value : 'default'),
     zoomLevel: () => clamp(Number(zoomRange.value), -3, 3),
-    /*
-     * Glass comes from the same picker, so the two cannot disagree.
-     *
-     * Choosing it leaves uiStyle alone rather than resetting it: switching glass
-     * off again should land back on the style that was underneath, not on 默认.
-     */
-    glass: () => !IS_WEB && uiSelect.value === 'glass',
+    /* The one UI style is fixed; no picker writes this any more. Glass cannot
+       be selected either, so a stored value is carried through unchanged. */
+    glass: () => !IS_WEB && Boolean(state.glassEnabled),
     glassQuality: () => clamp(Number(qualityRange.value) || 0, 0, 100),
   }
 
@@ -461,7 +424,6 @@ function collect() {
     notifyOnMessage: pickers.notifyOnMessage(),
     fontFamily: pickers.font(),
     theme: pickers.theme(),
-    uiStyle: pickers.uiStyle(),
     zoomLevel: pickers.zoomLevel(),
     glassEnabled: pickers.glass(),
     glassQuality: pickers.glassQuality(),

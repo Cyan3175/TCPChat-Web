@@ -180,23 +180,41 @@ export function renderRoomList(rooms, activeRoom) {
     }
 
     const main = el('div', 'room-item-main')
-    main.append(el('span', 'room-item-title', displayTitleOf(room)))
-    const meta = roomMeta(room.lastSeen)
+    const titleRow = el('div', 'room-item-title-row')
+    titleRow.append(el('span', 'room-item-title', displayTitleOf(room)))
+    /* A red dot means "this room's 群管理 has applications waiting". The server
+       only sends a non-zero count to the room's owner and to global admins, so
+       the render does not re-check the permission. */
+    if (Number(room.pendingJoinRequests) > 0) {
+      const dot = el('span', 'room-item-pending')
+      dot.title = '有待审批的加入申请'
+      dot.setAttribute('aria-label', '有待审批的加入申请')
+      titleRow.append(dot)
+    }
+    main.append(titleRow)
+    /* The time is the room's last real change (a message, a rename, a member or
+       join-mode change), not the last time this account opened it. A room with
+       no recorded change yet falls back to its last open. */
+    const meta = roomMeta(room.lastActivity || room.lastSeen)
     if (meta) main.append(el('span', 'room-item-meta', meta))
     item.append(main)
 
     if (room.isOwner) item.append(el('span', 'room-item-owner', '群主'))
 
-    const remove = el('button', 'room-item-del', '×')
-    remove.type = 'button'
-    remove.title = '从我的列表删除'
-    remove.setAttribute('aria-label', '删除房间 ' + displayTitleOf(room))
-    remove.addEventListener('click', (event) => {
-      /* The row underneath selects the room; removing one is a different act. */
-      event.stopPropagation()
-      handlers.onRemove(room)
-    })
-    item.append(remove)
+    /* BIG群 is mandatory: the server refuses to remove it, so the cross is not
+       offered at all. */
+    if (!room.reserved) {
+      const remove = el('button', 'room-item-del', '×')
+      remove.type = 'button'
+      remove.title = '从我的列表删除'
+      remove.setAttribute('aria-label', '删除房间 ' + displayTitleOf(room))
+      remove.addEventListener('click', (event) => {
+        /* The row underneath selects the room; removing one is a different act. */
+        event.stopPropagation()
+        handlers.onRemove(room)
+      })
+      item.append(remove)
+    }
 
     const select = () => handlers.onSelect(room)
     item.addEventListener('click', select)

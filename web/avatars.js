@@ -301,7 +301,9 @@ function installSettingsAvatar() {
     for (const body of document.querySelectorAll('.modal-mask .modal .modal-body')) {
       if (seen.has(body)) continue
       const modal = body.closest('.modal')
-      if (!modal || !modal.querySelector('#set-ui') || body.querySelector('#avatar-setting')) {
+      /* #set-save identifies the settings dialog now that the style picker
+         (#set-ui) is gone; the add/confirm dialogs do not have it. */
+      if (!modal || !modal.querySelector('#set-save') || body.querySelector('#avatar-setting')) {
         seen.add(body)
         continue
       }

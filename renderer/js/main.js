@@ -16,7 +16,6 @@ import {
   formatTime,
   clamp,
   copyText,
-  UI_STYLES,
 } from './dom.js'
 import {
   configureMessages,
@@ -304,19 +303,16 @@ function applyTheme() {
 }
 
 /**
- * The UI set, on the root element rather than the body.
+ * Apply the one UI style this build has.
  *
- * applyTheme puts the light/dark attribute on the body, and the two are meant to
- * combine — a UI set does not choose a palette, it chooses shape and code
- * colouring on top of whichever palette is in force. Keying it on the root keeps
- * them independent and still lets a rule name both together.
+ * The picker used to choose between the default, DeepSeek, official-site and
+ * Harness sets (plus native glass on the desktop). The web client now always
+ * uses the DeepSeek official site set: shape comes from site.css on top of the
+ * structural base, and a saved `uiStyle` from an older build is simply ignored.
  */
 function applyUiStyle() {
-  const chosen = state.settings?.uiStyle
-  const style = UI_STYLES.includes(chosen) ? chosen : 'default'
-  if (style === 'default') delete document.documentElement.dataset.ui
-  else document.documentElement.dataset.ui = style
-  /* A UI set can change the opaque chrome token; keep the sampled strip in
+  document.documentElement.dataset.ui = 'site'
+  /* The site set can change the opaque chrome token; keep the sampled strip in
      step with it as well as with the light/dark palette. */
   syncSystemChrome()
 }

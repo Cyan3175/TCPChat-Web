@@ -52,6 +52,10 @@ const state = {
   joined: false,
   muted: false,
   cameraOn: false,
+  /* 'user' (front) or 'environment' (back), from the active camera's settings. */
+  cameraFacing: 'user',
+  /* videoinput devices seen after permission; switching is offered for > 1. */
+  videoDevices: [],
   localStream: null,
   localVideoStream: null,
   localVideoEl: null,
@@ -177,6 +181,7 @@ function renderCall() {
   const joinButton = el('web-call-join')
   const muteButton = el('web-call-mute')
   const cameraButton = el('web-call-camera')
+  const switchCameraButton = el('web-call-switch-camera')
   const leaveButton = el('web-call-leave')
   const dismissButton = el('web-call-dismiss')
 
@@ -221,6 +226,12 @@ function renderCall() {
     dismissButton?.classList.add('hidden')
     muteButton?.classList.remove('hidden')
     cameraButton?.classList.remove('hidden')
+    /* Offered only while a camera is live and the device list actually has more
+       than one input; "若有" in the UI, not a button that always fails. */
+    switchCameraButton?.classList.toggle(
+      'hidden',
+      !(state.cameraOn && state.videoDevices.length > 1),
+    )
     leaveButton?.classList.remove('hidden')
     if (muteButton) muteButton.textContent = state.muted ? '取消静音' : '静音'
     if (cameraButton) cameraButton.textContent = state.cameraOn ? '关摄像头' : '开摄像头'
@@ -232,6 +243,7 @@ function renderCall() {
   joinButton?.classList.remove('hidden')
   muteButton?.classList.add('hidden')
   cameraButton?.classList.add('hidden')
+  switchCameraButton?.classList.add('hidden')
   leaveButton?.classList.add('hidden')
   if (selfInCall) {
     if (title) title.textContent = '你已在语音通话中'
@@ -458,6 +470,7 @@ function renderStageBar(anyCamera) {
   const note = el('web-video-note')
   const mute = el('web-video-mute')
   const camera = el('web-video-camera')
+  const switchCamera = el('web-video-switch-camera')
   const minimize = el('web-video-minimize')
   const fullscreen = el('web-video-fullscreen')
   const leave = el('web-video-leave')
@@ -474,6 +487,12 @@ function renderStageBar(anyCamera) {
     mute.setAttribute('aria-pressed', state.muted ? 'true' : 'false')
   }
   if (camera) camera.textContent = state.cameraOn ? '关摄像头' : '开摄像头'
+  if (switchCamera) {
+    switchCamera.classList.toggle(
+      'hidden',
+      !(state.cameraOn && state.videoDevices.length > 1),
+    )
+  }
   if (minimize) {
     minimize.textContent = minimized ? '还原' : '最小化'
     minimize.title = minimized ? '还原视频通话' : '最小化视频通话'
@@ -569,6 +588,9 @@ function renderStage() {
     tile.element.className =
       'web-video-tile' +
       (self ? ' is-self' : '') +
+      /* The front camera is mirrored like a mirror; the rear camera is not,
+         exactly as the phone's own camera app behaves. */
+      (self && state.cameraFacing === 'environment' ? ' is-rear' : '') +
       (camera ? '' : ' is-camera-off') +
       (miniKey === key ? ' is-mini' : '')
     tile.element.dataset.name = member.name
@@ -1047,25 +1069,48 @@ function cameraErrorText(err) {
  * per peer, so 640x480 keeps an ordinary five-person room inside a normal home
  * uplink while still looking like a video call.
  */
-async function acquireCamera() {
+async function acquireCamera(deviceId = '', facingMode = 'user') {
   if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
     return { ok: false, error: '这个浏览器不支持视频通话' }
   }
   if (!window.isSecureContext) return { ok: false, error: '视频通话需要 https 页面' }
+  const video = {
+    width: { ideal: 640 },
+    height: { ideal: 480 },
+    frameRate: { ideal: 24, max: 30 },
+  }
+  /* The first camera asks for the front one; a switch names the exact device so
+     two rear/front cameras (or two webcams) are distinguishable. Browsers that
+     hide device ids still accept the other facing mode. */
+  if (deviceId) video.deviceId = { exact: deviceId }
+  else video.facingMode = facingMode === 'environment' ? 'environment' : 'user'
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        width: { ideal: 640 },
-        height: { ideal: 480 },
-        frameRate: { ideal: 24, max: 30 },
-        facingMode: 'user',
-      },
-    })
-    return { ok: true, stream }
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video })
+    const track = stream.getVideoTracks()[0]
+    const settings = track && typeof track.getSettings === 'function' ? track.getSettings() : {}
+    return {
+      ok: true,
+      stream,
+      facing: settings && settings.facingMode === 'environment' ? 'environment' : 'user',
+    }
   } catch (err) {
     return { ok: false, error: cameraErrorText(err) }
   }
+}
+
+/** The videoinput devices, after permission (labels/ids are empty before it). */
+async function refreshVideoDevices() {
+  try {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') {
+      state.videoDevices = []
+      return state.videoDevices
+    }
+    const devices = await navigator.mediaDevices.enumerateDevices()
+    state.videoDevices = devices.filter((device) => device.kind === 'videoinput')
+  } catch {
+    state.videoDevices = []
+  }
+  return state.videoDevices
 }
 
 /** The local camera preview element (created once, reused across toggles). */
@@ -1084,11 +1129,12 @@ function localPreviewElement() {
 /** Attach or clear the local preview and push the camera track to every peer. */
 function applyLocalCamera() {
   const track = localVideoTrack()
+  const replaced = []
   for (const entry of state.peers.values()) {
     if (!entry.videoSender) continue
-    entry.videoSender.replaceTrack(track).catch(() => {
+    replaced.push(entry.videoSender.replaceTrack(track).catch(() => {
       /* The peer may have gone away mid-toggle; the next render drops it. */
-    })
+    }))
   }
   const preview = localPreviewElement()
   if (track) {
@@ -1098,6 +1144,7 @@ function applyLocalCamera() {
     preview.srcObject = null
   }
   renderStage()
+  return Promise.all(replaced)
 }
 
 /** Stop the camera hardware (the lamp goes out) without touching the call. */
@@ -1143,13 +1190,16 @@ async function setCameraEnabled(on) {
       }
       state.localVideoStream = camera.stream
       state.cameraOn = true
+      state.cameraFacing = camera.facing || 'user'
       window.tcpchat.chat.callCamera(true)
-      applyLocalCamera()
+      await applyLocalCamera()
+      await refreshVideoDevices()
     } else {
       state.cameraOn = false
       window.tcpchat.chat.callCamera(false)
       stopVideoTracks()
       applyLocalCamera()
+      await refreshVideoDevices()
     }
   } finally {
     cameraPending = false
@@ -1162,6 +1212,71 @@ async function setCameraEnabled(on) {
 function toggleCamera() {
   if (!state.joined) return
   void setCameraEnabled(!state.cameraOn)
+}
+
+/**
+ * Switch the live camera to another video input (front/back, or another webcam).
+ *
+ * The new stream is acquired before the old one is stopped. The track is then
+ * replaced on every peer's already-negotiated video sender, so switching never
+ * renegotiates the call; the old hardware is released only after the new track
+ * is in place. If there is no second input, or every other one fails, the button
+ * was not shown unless the list had at least two; the toast explains the failure.
+ */
+async function switchCamera() {
+  if (!state.joined || !state.cameraOn || cameraPending) return { ok: false }
+  cameraPending = true
+  let switched = null
+  try {
+    const devices = await refreshVideoDevices()
+    if (devices.length < 2) {
+      showToast('没有可切换的摄像头', true)
+      return { ok: false, error: '没有可切换的摄像头' }
+    }
+    const current = localVideoTrack()?.getSettings?.().deviceId || ''
+    const candidates = devices.filter((device) => !current || device.deviceId !== current)
+    let camera = null
+    /* Safari can expose two videoinputs with no usable deviceId; the facing mode
+       is then the only way to pick the other lens. */
+    if (!current || devices.every((device) => !device.deviceId)) {
+      camera = await acquireCamera('', state.cameraFacing === 'environment' ? 'user' : 'environment')
+    }
+    if (!camera || !camera.ok) {
+      for (const device of candidates) {
+        camera = await acquireCamera(device.deviceId)
+        if (camera.ok) break
+      }
+    }
+    if (!camera || !camera.ok) {
+      showToast(camera && camera.error ? camera.error : '切换摄像头失败', true)
+      return { ok: false, error: camera && camera.error ? camera.error : '切换摄像头失败' }
+    }
+    if (!state.joined) {
+      for (const track of camera.stream.getTracks()) track.stop()
+      return { ok: false }
+    }
+    const previous = state.localVideoStream
+    state.localVideoStream = camera.stream
+    state.cameraFacing = camera.facing || 'user'
+    await applyLocalCamera()
+    switched = camera.stream
+    if (previous) {
+      for (const track of previous.getTracks()) {
+        try {
+          track.stop()
+        } catch {
+          /* already stopped */
+        }
+      }
+    }
+    await refreshVideoDevices()
+  } finally {
+    cameraPending = false
+  }
+  if (!switched) return { ok: false }
+  renderCall()
+  renderPresence()
+  return { ok: true }
 }
 
 function stopLocalMedia() {
@@ -1312,6 +1427,7 @@ export function installCall() {
   el('web-call-leave')?.addEventListener('click', () => leaveCall())
   el('web-call-mute')?.addEventListener('click', () => toggleMute())
   el('web-call-camera')?.addEventListener('click', () => toggleCamera())
+  el('web-call-switch-camera')?.addEventListener('click', () => void switchCamera())
   el('web-call-dismiss')?.addEventListener('click', () => {
     state.dismissedCall = callKey()
     renderCall()
@@ -1319,6 +1435,7 @@ export function installCall() {
 
   el('web-video-mute')?.addEventListener('click', () => toggleMute())
   el('web-video-camera')?.addEventListener('click', () => toggleCamera())
+  el('web-video-switch-camera')?.addEventListener('click', () => void switchCamera())
   el('web-video-leave')?.addEventListener('click', () => leaveCall())
   el('web-video-minimize')?.addEventListener('click', () => {
     setStageMode(state.stageMode === 'minimized' ? 'inline' : 'minimized')
@@ -1373,6 +1490,18 @@ export function installCall() {
   })
 
   refreshSelfName()
+
+  /* Plugging in / removing a camera (or a phone's second camera appearing)
+     changes whether the switch is offered; the button itself is toggled by the
+     next render. */
+  if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
+    navigator.mediaDevices.addEventListener('devicechange', () => {
+      void refreshVideoDevices().then(() => {
+        renderCall()
+        renderStage()
+      })
+    })
+  }
 
   /* The socket's hello may already have been handled before this module was
      wired; read the current snapshot so the first paint is never empty. */

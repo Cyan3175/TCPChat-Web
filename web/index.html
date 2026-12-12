@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-ui="site">
   <head>
     <meta charset="utf-8" />
     <!-- viewport-fit=cover lets the page paint under a phone's notch and home
@@ -77,17 +77,17 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="TCP Chat" />
 
-    <!-- The desktop renderer's stylesheets, copied in by scripts/build-web.mjs. -->
+    <!-- The one UI style this build ships: the DeepSeek official site set.
+         base/app/markdown are structure and content, not a selectable style;
+         the glass/deepseek/harness sets are gone. data-ui="site" on <html> above
+         applies it from the first frame, before the renderer boots. -->
     <link rel="stylesheet" href="./styles/tokens.css" />
     <link rel="stylesheet" href="./styles/base.css" />
     <link rel="stylesheet" href="./katex/katex.min.css" />
     <link rel="stylesheet" href="./styles/markdown.css" />
     <link rel="stylesheet" href="./styles/app.css" />
-    <link rel="stylesheet" href="./styles/glass.css" />
-    <link rel="stylesheet" href="./styles/deepseek.css" />
     <link rel="stylesheet" href="./styles/site.css" />
-    <link rel="stylesheet" href="./styles/harness.css" />
-    <!-- Last: what a browser window needs that an Electron window did not. -->
+    <!-- Last: browser-window differences. -->
     <link rel="stylesheet" href="./web.css" />
   </head>
   <body data-glass="off" data-web="on">
@@ -104,7 +104,7 @@
       and the chat itself. The renderer's own ids are unchanged and it finds them
       by id wherever they sit in the tree, so the chat pane is pure layout.
     -->
-    <div id="plain-bg" hidden><img id="plain-bg-img" alt="" /></div>
+    <div id="plain-bg" hidden><img id="plain-bg-img" alt="" draggable="false" /></div>
 
     <div id="app">
       <header class="titlebar">
@@ -268,6 +268,14 @@
                 >
                   关摄像头
                 </button>
+                <button
+                  class="btn btn-ghost web-video-full-only hidden"
+                  id="web-video-switch-camera"
+                  type="button"
+                  title="切换前后摄像头"
+                >
+                  切换摄像头
+                </button>
                 <button class="btn" id="web-video-minimize" type="button" title="最小化视频通话">
                   最小化
                 </button>
@@ -310,6 +318,7 @@
               <button class="btn btn-ghost" id="web-call-dismiss" type="button" hidden>忽略</button>
               <button class="btn" id="web-call-mute" type="button" hidden>静音</button>
               <button class="btn" id="web-call-camera" type="button" hidden>开摄像头</button>
+              <button class="btn hidden" id="web-call-switch-camera" type="button" title="切换前后摄像头">切换摄像头</button>
               <button class="btn btn-danger" id="web-call-leave" type="button" hidden>挂断</button>
             </div>
             <div class="web-call-audio" id="web-call-audio" hidden></div>
@@ -350,7 +359,7 @@
                 class="composer-input"
                 id="composer-input"
                 rows="1"
-                placeholder="输入消息，Enter 发送，Shift+Enter 换行 · Ctrl+V或右键粘贴文件 · 输入 @ 可以提醒成员或 @所有人"
+                placeholder="输入消息，Enter 发送，Shift+Enter 换行 · Ctrl+V或右键粘贴文件 · 可以@"
                 spellcheck="false"
               ></textarea>
               <button class="btn btn-primary" id="btn-send" type="button" title="发送 (Enter)">发送</button>

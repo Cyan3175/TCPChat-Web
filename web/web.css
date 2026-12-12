@@ -63,6 +63,36 @@ body {
 }
 
 /*
+ * Touch feedback belongs to the app's own :active / :focus-visible states, not
+ * to the browser's translucent tap rectangle painted over a control's box (the
+ * "判定框" users see on a touchscreen). Keyboard focus still shows the DSH ring;
+ * the renderer tracks data-input-modality for that.
+ */
+html,
+body,
+button,
+a,
+input,
+textarea,
+select,
+[role='button'] {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/*
+ * The DSH token rule hides the ring's colour for pointer input, but a control
+ * that the browser already considers focus-visible (or a browser painting its
+ * own default ring on a touched button) can still draw the rectangular box.
+ * For pointer/touch input there is no keyboard focus to show, so suppress the
+ * outline entirely; the first keydown switches the modality back and restores
+ * the normal focus ring for keyboard users. Text fields keep their focus
+ * indication, which is their border, not this outline.
+ */
+html[data-input-modality='pointer'] :focus:not(:read-write) {
+  outline: none !important;
+}
+
+/*
  * The shell's size is divided by the interface zoom.
  *
  * Zoom is a CSS `zoom` on #app (see shim applyZoom), and CSS zoom does not scale
@@ -519,6 +549,24 @@ body {
   gap: 1px;
 }
 
+/* The title and the pending-application dot share a row; the time stays under
+   them. The dot is the only new mark on a room row. */
+.room-item-title-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.room-item-pending {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-error-primary, #ef4444);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-error-primary, #ef4444) 18%, transparent);
+}
+
 .room-item-title,
 .room-item-meta {
   overflow: hidden;
@@ -529,6 +577,11 @@ body {
 .room-item-title {
   font-size: 13px;
   line-height: 1.35;
+}
+
+.room-item-title-row .room-item-title {
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .room-item-meta {
@@ -1476,6 +1529,11 @@ body.in-call #btn-call {
 /* The person looking at their own camera expects a mirror. */
 .web-video-tile.is-self .web-video-feed {
   transform: scaleX(-1);
+}
+
+/* The rear camera is not a mirror: switch the self preview back to normal. */
+.web-video-tile.is-self.is-rear .web-video-feed {
+  transform: none;
 }
 
 .web-video-avatar {

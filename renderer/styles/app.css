@@ -870,6 +870,10 @@ body.maximized .rz {
   z-index: 0;
   overflow: hidden;
   background: var(--dsw-alias-bg-base);
+  /* The user's picture is decoration, never a control: no click, no drag, no
+     text selection, and therefore no native "save image" hit-target. */
+  pointer-events: none;
+  user-select: none;
 }
 
 #plain-bg img {
@@ -877,6 +881,9 @@ body.maximized .rz {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
 }
 
 /*
