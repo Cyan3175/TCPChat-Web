@@ -2983,6 +2983,8 @@ function mountRoomUI() {
     onRemove: (room) => void handleRemoveRoom(room),
     onManage: () => void handleManageRoom(),
     onSignOut: () => void signOut(),
+    onChangePassword: () => openAccountPasswordDialog(),
+    onDeleteAccount: () => openAccountDeleteDialog(),
   })
   setAccountName(account.name)
   mountBotFriendUI()
@@ -4234,6 +4236,16 @@ async function handleManageRoom() {
         emit('status', '群名称已修改')
         return saved
       },
+      onChangePassword: async (password) => {
+        if (activeEntry && activeEntry.reserved) throw new Error('「BIG群」不能修改密码')
+        const saved = await apiJson('/api/room/password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password }),
+        })
+        emit('status', '群密码已修改')
+        return saved
+      },
       onAddMember: async (name) => {
         const saved = await apiJson('/api/room/members/add', {
           method: 'POST',
@@ -4491,6 +4503,201 @@ async function signOut() {
   clearSession()
   closeSocket()
   window.location.reload()
+}
+
+/* ------------------------------------------------------------------ */
+/* Account password and cancellation                                   */
+/* ------------------------------------------------------------------ */
+
+/** One labelled password row for the account dialogs. */
+function accountPasswordInput(autocomplete, placeholder) {
+  const input = document.createElement('input')
+  input.type = 'password'
+  input.autocomplete = autocomplete
+  input.placeholder = placeholder
+  input.maxLength = 200
+  return input
+}
+
+/** POST /api/auth/password: change this account's password. */
+async function changeAccountPassword(currentPassword, newPassword) {
+  if (!account) throw new Error('还没有登录')
+  return accountJson('/api/auth/password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      currentPassword: String(currentPassword ?? ''),
+      newPassword: String(newPassword ?? ''),
+    }),
+  })
+}
+
+/** POST /api/auth/delete: permanently cancel this account. */
+async function deleteAccount(password) {
+  if (!account) throw new Error('还没有登录')
+  return accountJson('/api/auth/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: String(password ?? '') }),
+  })
+}
+
+/** Tear down the local session after the account no longer exists. */
+function finishAccountDeletion() {
+  removePersistedAccount()
+  account = null
+  clearSession()
+  closeSocket()
+  window.location.reload()
+}
+
+let accountDialogOpen = false
+
+/** Common shell: the gate card, a cancel button and a form submit. */
+function accountDialogShell(noteText, submitText, submitClass) {
+  const { wrap, card } = gateCard(noteText)
+  const hint = gateHint(card)
+  const actions = document.createElement('div')
+  actions.className = 'web-gate-actions'
+  const cancel = document.createElement('button')
+  cancel.type = 'button'
+  cancel.className = 'btn btn-ghost'
+  cancel.textContent = '取消'
+  const submit = document.createElement('button')
+  submit.type = 'submit'
+  submit.className = 'btn ' + (submitClass || 'btn-primary')
+  submit.textContent = submitText
+  actions.append(cancel, submit)
+
+  let closed = false
+  const onKey = (event) => {
+    if (event.key !== 'Escape') return
+    event.preventDefault()
+    close()
+  }
+  function close() {
+    if (closed) return
+    closed = true
+    accountDialogOpen = false
+    document.removeEventListener('keydown', onKey)
+    wrap.remove()
+  }
+  cancel.addEventListener('click', close)
+  wrap.addEventListener('click', (event) => {
+    if (event.target === wrap) close()
+  })
+  document.addEventListener('keydown', onKey)
+  return { wrap, card, hint, actions, submit, cancel, close, isClosed: () => closed }
+}
+
+/** 修改密码 dialog. */
+function openAccountPasswordDialog() {
+  if (!account || accountDialogOpen) return
+  accountDialogOpen = true
+  const dialog = accountDialogShell(
+    '修改登录密码。修改后，其他浏览器里的登录会自动失效，当前浏览器保持登录。',
+    '修改密码',
+  )
+  const current = accountPasswordInput('current-password', '当前密码')
+  const next = accountPasswordInput('new-password', '新密码（6-200 个字符）')
+  const again = accountPasswordInput('new-password', '再次输入新密码')
+  gateField(dialog.card, '当前密码', current)
+  gateField(dialog.card, '新密码', next)
+  gateField(dialog.card, '确认新密码', again)
+  dialog.card.append(dialog.hint, dialog.actions)
+  current.focus()
+
+  dialog.card.addEventListener('submit', async (event) => {
+    event.preventDefault()
+    dialog.hint.classList.remove('is-error')
+    if (!current.value) {
+      dialog.hint.textContent = '请输入当前密码。'
+      dialog.hint.classList.add('is-error')
+      current.focus()
+      return
+    }
+    if (next.value.length < 6 || next.value.length > 200) {
+      dialog.hint.textContent = '新密码需为 6-200 个字符。'
+      dialog.hint.classList.add('is-error')
+      next.focus()
+      return
+    }
+    if (next.value !== again.value) {
+      dialog.hint.textContent = '两次输入的新密码不一致。'
+      dialog.hint.classList.add('is-error')
+      again.focus()
+      return
+    }
+    dialog.submit.disabled = true
+    dialog.cancel.disabled = true
+    dialog.hint.textContent = '正在修改…'
+    try {
+      await changeAccountPassword(current.value, next.value)
+      if (dialog.isClosed()) return
+      dialog.hint.textContent = '密码已修改，其他浏览器需要重新登录。'
+      window.setTimeout(() => dialog.close(), 900)
+    } catch (err) {
+      if (dialog.isClosed()) return
+      dialog.hint.textContent = err && err.message ? err.message : '修改密码失败，请重试'
+      dialog.hint.classList.add('is-error')
+      dialog.submit.disabled = false
+      dialog.cancel.disabled = false
+      current.select()
+    }
+  })
+}
+
+/** 注销账号 dialog. */
+function openAccountDeleteDialog() {
+  if (!account || accountDialogOpen) return
+  accountDialogOpen = true
+  const dialog = accountDialogShell(
+    '注销会永久删除账号、你在所有群的成员关系和登录会话，无法恢复。你创建的群会保留，但不再有群主，由总管理员管理。',
+    '永久注销',
+    'web-account-danger',
+  )
+  const password = accountPasswordInput('current-password', '当前密码')
+  const confirmInput = document.createElement('input')
+  confirmInput.type = 'text'
+  confirmInput.autocomplete = 'off'
+  confirmInput.placeholder = '输入「注销」确认'
+  gateField(dialog.card, '当前密码', password)
+  gateField(dialog.card, '确认注销', confirmInput)
+  dialog.card.append(dialog.hint, dialog.actions)
+  password.focus()
+
+  dialog.card.addEventListener('submit', async (event) => {
+    event.preventDefault()
+    dialog.hint.classList.remove('is-error')
+    if (!password.value) {
+      dialog.hint.textContent = '请输入当前密码。'
+      dialog.hint.classList.add('is-error')
+      password.focus()
+      return
+    }
+    if (confirmInput.value.trim() !== '注销') {
+      dialog.hint.textContent = '请输入「注销」两个字以确认。'
+      dialog.hint.classList.add('is-error')
+      confirmInput.focus()
+      return
+    }
+    dialog.submit.disabled = true
+    dialog.cancel.disabled = true
+    dialog.hint.textContent = '正在注销…'
+    try {
+      await deleteAccount(password.value)
+      if (dialog.isClosed()) return
+      dialog.hint.textContent = '账号已注销，正在返回登录…'
+      window.setTimeout(() => finishAccountDeletion(), 700)
+    } catch (err) {
+      if (dialog.isClosed()) return
+      dialog.hint.textContent = err && err.message ? err.message : '注销失败，请重试'
+      dialog.hint.classList.add('is-error')
+      dialog.submit.disabled = false
+      dialog.cancel.disabled = false
+      password.select()
+    }
+  })
 }
 
 /* ------------------------------------------------------------------ */
@@ -5235,6 +5442,13 @@ const api = {
       if (!account) throw new Error('还没有登录')
       return accountJson('/api/contacts', { method: 'GET' })
     },
+    /* The account's own security actions: the footer dialogs use these, and they
+       are exposed so a test or a host can call them directly. changePassword
+       proves the old password and revokes every other browser session; delete
+       removes the account and its memberships. */
+    changePassword: (currentPassword, newPassword) =>
+      changeAccountPassword(currentPassword, newPassword),
+    delete: (password) => deleteAccount(password),
   },
 
   /**
@@ -5345,6 +5559,20 @@ const api = {
       return Object.assign({}, answer, {
         joinMode: answer.joinMode === 'approval' ? 'approval' : 'free',
         approvedCount: Number(answer.approvedCount) || 0,
+      })
+    },
+    /**
+     * POST /api/room/password { password }: replace the open room's join
+     * password. The caller must be its owner or a global admin; existing members
+     * keep their seats.
+     * @param {string} password
+     */
+    setPassword: async (password) => {
+      if (!activeRoom || !session) throw new Error('还没有打开房间')
+      return apiJson('/api/room/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: String(password || '') }),
       })
     },
   },

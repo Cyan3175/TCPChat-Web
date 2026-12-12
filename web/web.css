@@ -717,6 +717,54 @@ body[data-web='on']:not([data-human='ready']) #app {
   border-radius: 2px;
 }
 
+/* Account actions sit on a second line of the footer: the account name and
+   退出登录 keep the first. */
+.room-account-actions {
+  flex-basis: 100%;
+  display: flex;
+  gap: 12px;
+  margin-top: 2px;
+}
+
+.room-account-action {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 11px;
+  color: var(--dsw-alias-label-caption);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.room-account-action:hover {
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.room-account-action.is-danger:hover {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.room-account-action:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* A destructive submit in the account dialogs. The site's .btn background and
+   the gate's submit rule are both more specific than a plain class, so name the
+   element and the attribute here. */
+html[data-ui='site'] .web-gate-card button.web-account-danger[type='submit'],
+.web-gate-card button.web-account-danger[type='submit'] {
+  background: var(--dsw-alias-state-error-primary, #d03050);
+  color: #fff;
+}
+
+.web-gate-card button.web-account-danger[type='submit']:hover {
+  filter: brightness(0.94);
+}
+
 /* ------------------------------------------------------------------ */
 /* No room open: an overlay in the chat pane                           */
 /* ------------------------------------------------------------------ */

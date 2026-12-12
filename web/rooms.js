@@ -23,6 +23,8 @@ const handlers = {
   onRemove: () => {},
   onManage: () => {},
   onSignOut: () => {},
+  onChangePassword: () => {},
+  onDeleteAccount: () => {},
 }
 
 /** Bind the statically present controls. Safe to call more than once. */
@@ -130,6 +132,8 @@ export function mountRoomsUI(next) {
     if (typeof next.onRemove === 'function') handlers.onRemove = next.onRemove
     if (typeof next.onManage === 'function') handlers.onManage = next.onManage
     if (typeof next.onSignOut === 'function') handlers.onSignOut = next.onSignOut
+    if (typeof next.onChangePassword === 'function') handlers.onChangePassword = next.onChangePassword
+    if (typeof next.onDeleteAccount === 'function') handlers.onDeleteAccount = next.onDeleteAccount
   }
   if (mounted) return
   mounted = true
@@ -141,6 +145,10 @@ export function mountRoomsUI(next) {
   if (manage) manage.addEventListener('click', () => handlers.onManage())
   const signOut = document.getElementById('room-signout')
   if (signOut) signOut.addEventListener('click', () => handlers.onSignOut())
+  const changePassword = document.getElementById('room-password')
+  if (changePassword) changePassword.addEventListener('click', () => handlers.onChangePassword())
+  const deleteAccount = document.getElementById('room-delete')
+  if (deleteAccount) deleteAccount.addEventListener('click', () => handlers.onDeleteAccount())
 }
 
 /**
@@ -777,6 +785,7 @@ export function confirmDanger(options) {
  *   title: string,
  *   onLoadMembers: () => Promise<object>,
  *   onRename: (title: string) => Promise<object>,
+ *   onChangePassword?: (password: string) => Promise<object>,
  *   onAddMember: (name: string) => Promise<object>,
  *   onRemoveMember: (name: string) => Promise<void>,
  *   onClear: () => Promise<number>,
@@ -801,8 +810,8 @@ export function openRoomManageDialog(options) {
       'p',
       'web-gate-note',
       reserved
-        ? '这是系统群「BIG群」：不能改名、解散或退出；下面仍可新增/移除成员和清空聊天记录。'
-        : '你是这个房间的群主（或总管理员），可以改群名、新增和移除成员、清空聊天记录或解散群聊。',
+        ? '这是系统群「BIG群」：不能改名、修改密码、解散或退出；下面仍可新增/移除成员和清空聊天记录。'
+        : '你是这个房间的群主（或总管理员），可以改群名、修改群密码、新增和移除成员、清空聊天记录或解散群聊。',
     ),
   )
 
@@ -824,6 +833,33 @@ export function openRoomManageDialog(options) {
   renameRow.append(titleInput, saveButton)
   renameSection.append(renameRow)
   card.append(renameSection)
+
+  /* Join password. The current password is never shown: the server stores only
+     a verifier and deliberately cannot recover it. */
+  const passwordSection = el('div', 'web-manage-section')
+  passwordSection.id = 'manage-password'
+  passwordSection.hidden = reserved
+  passwordSection.append(el('div', 'web-manage-label', '群密码'))
+  const passwordRow = el('div', 'web-manage-row')
+  const passwordInput = document.createElement('input')
+  passwordInput.type = 'password'
+  passwordInput.id = 'manage-password-input'
+  passwordInput.autocomplete = 'new-password'
+  passwordInput.placeholder = '新密码（1-200 个字符）'
+  passwordInput.maxLength = 200
+  const passwordButton = el('button', 'btn', '保存密码')
+  passwordButton.type = 'button'
+  passwordButton.id = 'manage-password-save'
+  passwordRow.append(passwordInput, passwordButton)
+  passwordSection.append(passwordRow)
+  passwordSection.append(
+    el(
+      'p',
+      'web-manage-note',
+      '修改后，之后加入的人要用新密码；已经在群里的成员不受影响，不用重新进入。',
+    ),
+  )
+  card.append(passwordSection)
 
   /* Add a member by nickname. The row below is the membership list itself, so
      the action and its result are read together. */
@@ -925,14 +961,14 @@ export function openRoomManageDialog(options) {
     if (busy) return
     busy = true
     setHint(pendingText)
-    for (const button of [saveButton, addButton, clearButton, dissolveButton]) button.disabled = true
+    for (const button of [saveButton, passwordButton, addButton, clearButton, dissolveButton]) button.disabled = true
     try {
       await action()
     } catch (err) {
       setHint(err && err.message ? err.message : '操作失败，请重试', true)
     } finally {
       busy = false
-      for (const button of [saveButton, addButton, clearButton, dissolveButton]) button.disabled = false
+      for (const button of [saveButton, passwordButton, addButton, clearButton, dissolveButton]) button.disabled = false
     }
   }
 
@@ -1246,14 +1282,35 @@ export function openRoomManageDialog(options) {
     void addMember()
   })
 
+  const saveRoomPassword = () =>
+    void run('正在保存…', async () => {
+      const password = passwordInput.value
+      if (!password) {
+        setHint('群密码不能为空。', true)
+        return
+      }
+      if (typeof options.onChangePassword !== 'function') {
+        setHint('当前版本不支持修改群密码。', true)
+        return
+      }
+      await options.onChangePassword(password)
+      passwordInput.value = ''
+      setHint('群密码已更新。')
+    })
+  passwordButton.addEventListener('click', saveRoomPassword)
+  passwordInput.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return
+    event.preventDefault()
+    saveRoomPassword()
+  })
+
   saveButton.addEventListener('click', () =>
     void run('正在保存…', async () => {
       const title = titleInput.value.trim()
       if (!title) {
         setHint('群名称不能为空。', true)
         return
-      }
-      if (title === (options.title || '')) {
+      }      if (title === (options.title || '')) {
         setHint('名称没有变化。')
         return
       }
