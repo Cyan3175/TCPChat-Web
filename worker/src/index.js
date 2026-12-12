@@ -253,6 +253,17 @@ const MAX_PASSWORD_LENGTH = 200;
 const MAX_TITLE_LENGTH = 40;
 
 /**
+ * The one group every account belongs to.
+ *
+ * It is created lazily by the Worker (no user owns it), auto-added to every
+ * account's room list on the first list read, and protected by the index's
+ * `reserved` flag: it cannot be left, renamed or dissolved. The title is the
+ * public identity; the join hash is a random value nobody knows, because the
+ * only way in is the automatic membership below.
+ */
+const BIG_ROOM_TITLE = 'BIG群';
+
+/**
  * How many rooms one account may keep in its list.
  *
  * The list is a sidebar, not a second room directory: without a cap one account
@@ -1713,10 +1724,16 @@ const SEEWO_SCREENS = [
   [2880, 1920],
 ];
 
-/** One message for every refused environment, so the reason is always complete. */
-const SEEWO_BLOCK_MESSAGE =
-  '该账号仅允许在指定环境登录：Windows 10/11、Chrome 浏览器、触摸屏设备、' +
-  '分辨率 3840×2160 或 2880×1920';
+/**
+ * One message for every refused environment.
+ *
+ * Deliberately says nothing about the individual conditions: an account holder
+ * typed a password into a device that is not the classroom machine, and the
+ * exact Windows/browser/touch/screen rules are deployment policy rather than
+ * something the login form should teach. The rules stay in this file and the
+ * README for whoever operates the deployment.
+ */
+const SEEWO_BLOCK_MESSAGE = '当前环境不能登录该账号';
 
 /**
  * Check the environment for an account that needs the seewo_ restriction.
@@ -3336,25 +3353,43 @@ async function handleRoomList(env, token) {
     if (entry && isRoomId(entry.room)) indexByRoom.set(entry.room, entry);
   }
 
+  /* BIG群 is mandatory: ensure the room exists and this account is on its list
+     before the answer is built. The entry may have been created after the index
+     read above, so it is merged into the map explicitly. */
+  const big = await ensureBigRoomMember(env, token, account, listed);
+  if (big && isRoomId(big.room)) {
+    if (!indexByRoom.has(big.room)) indexByRoom.set(big.room, big);
+    else if (!indexByRoom.get(big.room).reserved) indexByRoom.get(big.room).reserved = true;
+  }
+
   const rooms = [];
   for (const membership of listed.rooms) {
     if (!membership || !isRoomId(membership.room)) continue;
     const entry = indexByRoom.get(membership.room);
     if (!entry) continue;
     const isOwner = isRoomOwner(entry, account.name);
+    const canManage = account.admin || isOwner;
+    const reserved = entry.reserved === true;
     rooms.push({
       room: membership.room,
       title: typeof entry.title === 'string' ? entry.title : '',
       createdAt: String(entry.createdAt ?? ''),
       lastSeen: String(entry.lastSeen ?? ''),
+      lastActivity: String(entry.lastActivity || entry.lastSeen || ''),
       joinedAt: String(membership.joinedAt ?? ''),
       owner: ownerNameOf(entry),
       isOwner,
-      canManage: account.admin || isOwner,
+      canManage,
+      reserved,
+      /* Only the room's owner and a global admin may see that applications are
+         waiting; everybody else gets 0 and never asserts a count they cannot act
+         on. */
+      pendingJoinRequests: canManage ? Number(entry.pending) || 0 : 0,
     });
   }
   rooms.sort((left, right) =>
-    String(right.lastSeen).localeCompare(String(left.lastSeen))
+    Number(right.reserved) - Number(left.reserved)
+      || String(right.lastActivity).localeCompare(String(left.lastActivity))
       || String(left.room).localeCompare(String(right.room)));
   return json({ ok: true, rooms });
 }
@@ -3487,6 +3522,14 @@ async function handleRoomAdd(request, env, token, account) {
     return fail('请填写群名和密码', 400);
   }
   const typedTitle = checked.title;
+
+  /* BIG群 is the deployment's group: it is created by ensureBigRoom, never by a
+     user, and every account is put in it automatically. Refuse the create path
+     so nobody can become its owner by winning the race (a legacy room that
+     already has the name is adopted and reserved by ensureBigRoom instead). */
+  if (typedTitle.toLowerCase() === BIG_ROOM_TITLE.toLowerCase()) {
+    return fail('「BIG群」是系统群，不能手动创建', 400);
+  }
 
   const entry = await findIndexedRoomByTitle(env, typedTitle);
   if (entry === undefined) return fail('服务器开小差了，请重试', 500);
@@ -3807,7 +3850,17 @@ async function handleRoomRemove(request, env, token) {
   if (!body) return fail('body must be a JSON object', 400);
   if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
 
-  const removed = await readInternalJson(await callAuth(env, '/auth/account/rooms/remove', { token, room: body.room }));
+  /* BIG群 is mandatory: the member list may not drop it, no matter which client
+     asks. The client also hides its × but this is the authority. */
+  const entry = await findIndexedRoom(env, body.room);
+  if (entry === undefined) return fail('服务器开小差了，请重试', 500);
+  if (entry === null) return fail('房间不在你的列表里', 404);
+  if (entry.reserved === true) return fail('「BIG群」不能退出', 403);
+
+  const removed = await readInternalJson(await callAuth(env, '/auth/account/rooms/remove', {
+    token,
+    room: body.room,
+  }));
   if (!removed) return fail('服务器开小差了，请重试', 500);
   if (removed.ok !== true) return fail('未登录或登录已过期', 401);
   if (removed.removed !== true) return fail('房间不在你的列表里', 404);
@@ -3988,6 +4041,7 @@ async function handleRoomMemberRemove(request, env, identity) {
   if (removed.removed !== true) return fail('该成员不在这个房间里', 404);
 
   await revokeMemberSessions(env, identity.room, name);
+  await recordRoomActivity(env, identity.room);
   return json({ ok: true });
 }
 
@@ -4107,6 +4161,7 @@ async function handleRoomJoinRequestDecide(request, env, identity) {
     if (decided.code === 'not_found') return fail('申请不存在', 404);
     return fail('服务器开小差了，请重试', 500);
   }
+  await recordRoomActivity(env, identity.room);
   return json({ ok: true, name, approved: body.approve, request: decided.request || null });
 }
 
@@ -4119,6 +4174,9 @@ async function handleRoomJoinMode(request, env, identity) {
   const currentMode = entry.joinMode === 'approval' ? 'approval' : 'free';
   if (request.method === 'GET') {
     return json({ ok: true, joinMode: currentMode });
+  }
+  if (entry.reserved === true) {
+    return fail('系统群「BIG群」的加入方式不能修改', 400);
   }
   const body = await readJsonBody(request);
   if (!body) return fail('body must be a JSON object', 400);
@@ -4216,6 +4274,7 @@ async function handleRoomMemberAdd(request, env, identity) {
       return fail('服务器开小差了，请重试', 500);
     }
   }
+  await recordRoomActivity(env, identity.room);
   return json({
     ok: true,
     name: addedName,
@@ -4280,6 +4339,7 @@ async function handleRoomDissolve(env, identity) {
   const entry = await findIndexedRoom(env, identity.room);
   if (entry === undefined) return fail('服务器开小差了，请重试', 500);
   if (entry === null) return fail('房间不存在', 404);
+  if (entry.reserved === true) return fail('「BIG群」不能解散', 403);
 
   const dissolved = await dissolveRoom(env, identity.room);
   if (!dissolved) return fail('服务器开小差了，请重试', 500);
@@ -4511,6 +4571,7 @@ async function handleAdminDelete(request, env) {
   const entry = await findIndexedRoom(env, parsed.room);
   if (entry === undefined) return fail('internal error', 500);
   if (entry === null) return fail('房间不存在', 404);
+  if (entry.reserved === true) return fail('「BIG群」不能删除', 403);
 
   const dissolved = await dissolveRoom(env, parsed.room);
   if (!dissolved) return fail('internal error', 500);
@@ -4579,6 +4640,7 @@ async function handleAdminMemberRemove(request, env) {
   if (removed.removed !== true) return fail('该成员不在这个房间里', 404);
 
   await revokeMemberSessions(env, room, name);
+  await recordRoomActivity(env, room);
   return json({ ok: true });
 }
 
@@ -4733,6 +4795,119 @@ async function findIndexedRoomByTitle(env, title) {
   const answer = await readInternalJson(await callIndex(env, '/index/find-title', { title }));
   if (!answer || answer.ok !== true) return undefined;
   return answer.room || null;
+}
+
+/**
+ * The deployment's mandatory group, created on first use.
+ *
+ * A room is normally created by a user with a password; BIG群 has no owner and
+ * no password anybody can type. Its index row is created here with a random
+ * join hash and marked reserved, and every account's first room-list read adds
+ * the membership. A concurrent first use is harmless: /index/seen's title check
+ * is atomic, and the loser re-reads the winner's row.
+ *
+ * @param {Record<string, any>} env
+ * @returns {Promise<object|null>} the index entry, or null when the index failed
+ */
+async function ensureBigRoom(env) {
+  const existing = await findIndexedRoomByTitle(env, BIG_ROOM_TITLE);
+  if (existing === undefined) return null;
+  if (existing && isRoomId(existing.room)) {
+    if (existing.reserved !== true) {
+      try {
+        await callIndex(env, '/index/reserve', { room: existing.room });
+      } catch {
+        /* the next list read tries again */
+      }
+      existing.reserved = true;
+    }
+    return existing;
+  }
+
+  const now = new Date().toISOString();
+  const room = randomRoomId();
+  const joinHash = await roomJoinHash(randomToken());
+  let created = null;
+  try {
+    created = await readInternalJson(await callIndex(env, '/index/seen', {
+      room,
+      at: now,
+      title: BIG_ROOM_TITLE,
+      creator: '',
+      joinMode: 'free',
+      joinHash,
+    }));
+  } catch {
+    created = null;
+  }
+  if (!created || created.ok !== true) {
+    const raced = await findIndexedRoomByTitle(env, BIG_ROOM_TITLE);
+    return raced && isRoomId(raced.room) ? raced : null;
+  }
+  try {
+    await callIndex(env, '/index/reserve', { room });
+  } catch {
+    /* it is still the titled room; the next ensure marks it reserved */
+  }
+  return {
+    room,
+    title: BIG_ROOM_TITLE,
+    createdAt: now,
+    lastSeen: now,
+    lastActivity: now,
+    creator: null,
+    reserved: true,
+    joinMode: 'free',
+  };
+}
+
+/**
+ * Note one room's last real change in the index.
+ *
+ * The room object notes its own messages through its Durable Object binding;
+ * the Worker calls this for renames, membership changes and join-mode changes.
+ * A failure is logged nowhere: the sidebar time is bookkeeping, not data.
+ *
+ * @param {Record<string, any>} env
+ * @param {string} room
+ * @returns {Promise<void>}
+ */
+async function recordRoomActivity(env, room) {
+  if (!isRoomId(room)) return;
+  try {
+    await callIndex(env, '/index/activity', { room, at: new Date().toISOString() });
+  } catch {
+    /* the previous timestamp stays; the next change updates it */
+  }
+}
+
+/**
+ * Make sure this account is in BIG群.
+ *
+ * Called on every room-list read. The account object's row is the sidebar
+ * membership; the room object's /internal/join records the history watermark.
+ * `reserved: true` lets the mandatory room past the 100-room per-account cap —
+ * it is not something the account can decline, so the cap cannot exclude it.
+ *
+ * @param {Record<string, any>} env
+ * @param {string} token
+ * @param {{name: string}} account
+ * @param {{rooms: object[]}} listed the account object's list answer
+ * @returns {Promise<object|null>} the BIG群 index entry when it is in the list
+ */
+async function ensureBigRoomMember(env, token, account, listed) {
+  const big = await ensureBigRoom(env);
+  if (!big || !isRoomId(big.room)) return null;
+  if (listed.rooms.some((entry) => entry && entry.room === big.room)) return big;
+  const added = await readInternalJson(await callAuth(env, '/auth/account/rooms/add', {
+    token,
+    room: big.room,
+    reserved: true,
+  }));
+  if (!added || added.ok !== true) return null;
+  if (added.added === true) await stampRoomJoin(env, big.room, account.name);
+  listed.rooms.push({ room: big.room, joinedAt: new Date().toISOString() });
+  return big;
 }
 
 /**
@@ -6091,6 +6266,23 @@ export class Room {
         created_at TEXT NOT NULL,
         last_seen TEXT NOT NULL
       )`);
+    // last_activity is the room's last real change (a message, a rename, a
+    // membership or join-mode change). last_seen stays "when somebody last
+    // opened it" for the dashboard; the sidebar shows last_activity. Both are
+    // ISO strings, so a lexicographic max is a time max.
+    try {
+      this.sql.exec('ALTER TABLE rooms ADD COLUMN last_activity TEXT');
+    } catch {
+      // Already present, which is the normal case after the first wake-up.
+    }
+    // A reserved room is one the deployment owns (BIG群): every account is
+    // auto-added, nobody can remove it from their list, and it cannot be
+    // renamed or dissolved. The flag makes that policy survive a title change.
+    try {
+      this.sql.exec('ALTER TABLE rooms ADD COLUMN reserved INTEGER NOT NULL DEFAULT 0');
+    } catch {
+      // Already present, which is the normal case after the first wake-up.
+    }
     // Free password join (the original behaviour) or approval join: the owner
     // or a global admin decides later, and the mode can change at any time.
     try {
@@ -6995,7 +7187,12 @@ export class Room {
 
     const counts = [...this.sql.exec('SELECT COUNT(*) AS n FROM account_rooms WHERE name = ?', account.name)];
     const count = counts.length > 0 ? Number(counts[0].n) : 0;
-    if (count >= MAX_ROOMS_PER_ACCOUNT) {
+    /* BIG群 is mandatory and is added with reserved:true, so the per-account cap
+       can never exclude the one room the account cannot decline. The flag is
+       only ever set by the Worker's own ensureBigRoomMember call; this route is
+       private and unreachable from a browser. */
+    const mandatory = body.reserved === true;
+    if (!mandatory && count >= MAX_ROOMS_PER_ACCOUNT) {
       // A 200 with ok:false, like a refused verify: the Worker reads the error
       // and turns it into a 400, while an internal transport failure stays
       // distinguishable as a non-JSON or non-ok response and becomes a 500.
@@ -7340,6 +7537,14 @@ export class Room {
       if (request.method !== 'POST') return fail('method not allowed', 405);
       return await this._indexSeen(request);
     }
+    if (url.pathname === '/index/activity') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexActivity(request);
+    }
+    if (url.pathname === '/index/reserve') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexReserve(request);
+    }
     if (url.pathname === '/index/rooms') {
       if (request.method !== 'GET') return fail('method not allowed', 405);
       return this._indexRooms();
@@ -7519,14 +7724,15 @@ export class Room {
       }
     }
     this.sql.exec(
-      'INSERT INTO rooms (room, created_at, last_seen, title, creator, join_mode, join_hash) ' +
-        'VALUES (?, ?, ?, ?, ?, ?, ?) ' +
+      'INSERT INTO rooms (room, created_at, last_seen, last_activity, title, creator, join_mode, join_hash) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?) ' +
         'ON CONFLICT(room) DO UPDATE SET last_seen = excluded.last_seen, ' +
         "title = CASE WHEN (title IS NULL OR title = '') AND excluded.title IS NOT NULL " +
         'THEN excluded.title ELSE title END, ' +
         "creator = CASE WHEN (creator IS NULL OR creator = '') AND excluded.creator IS NOT NULL " +
         'THEN excluded.creator ELSE creator END',
       body.room,
+      at,
       at,
       at,
       title,
@@ -7544,7 +7750,53 @@ export class Room {
   }
 
   /**
-   * /index/rooms: every indexed room, newest last-seen first.
+   * /index/activity: note the room's last real change.
+   *
+   * Opens and joins only move last_seen; this column is the room's own activity
+   * (a message, a rename, a membership or join-mode change) and is what the
+   * sidebar shows and sorts by. A later timestamp wins; an out-of-order or
+   * duplicate note never moves the time backwards.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _indexActivity(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
+    const at = typeof body.at === 'string' && !Number.isNaN(Date.parse(body.at))
+      ? body.at
+      : new Date().toISOString();
+    this.sql.exec(
+      'UPDATE rooms SET last_activity = CASE WHEN last_activity IS NULL OR last_activity < ? ' +
+        'THEN ? ELSE last_activity END WHERE room = ?',
+      at,
+      at,
+      body.room,
+    );
+    return json({ ok: true });
+  }
+
+  /**
+   * /index/reserve: mark one room as owned by the deployment (BIG群).
+   *
+   * The flag is what keeps the group out of the "leave/rename/delete" routes
+   * no matter which account asks; it is set only by ensureBigRoom's internal
+   * call, and it survives the room's title lookup.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _indexReserve(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
+    this.sql.exec('UPDATE rooms SET reserved = 1 WHERE room = ?', body.room);
+    return json({ ok: true });
+  }
+
+  /**
+   * /index/rooms: every indexed room, newest activity first.
    *
    * The Worker fans out for counts after this; the index holds no message
    * state, so this is only the membership list, its two timestamps and the
@@ -7556,7 +7808,9 @@ export class Room {
    */
   _indexRooms() {
     const rows = [...this.sql.exec(
-      'SELECT room, created_at, last_seen, title, creator FROM rooms ORDER BY last_seen DESC, room ASC',
+      'SELECT r.room, r.created_at, r.last_seen, r.last_activity, r.title, r.creator, r.reserved, ' +
+        '(SELECT COUNT(*) FROM join_requests j WHERE j.room = r.room AND j.state = \'pending\') AS pending ' +
+        'FROM rooms r ORDER BY COALESCE(r.last_activity, r.last_seen) DESC, r.room ASC',
     )];
     return json({
       ok: true,
@@ -7564,8 +7818,11 @@ export class Room {
         room: String(row.room),
         createdAt: String(row.created_at),
         lastSeen: String(row.last_seen),
+        lastActivity: row.last_activity != null ? String(row.last_activity) : null,
         title: row.title != null ? String(row.title) : null,
         creator: row.creator != null ? String(row.creator) : null,
+        reserved: Number(row.reserved) === 1,
+        pending: Number(row.pending) || 0,
       })),
     });
   }
@@ -7584,7 +7841,8 @@ export class Room {
     const room = url.searchParams.get('room');
     if (!isRoomId(room)) return fail('room must be 32 lowercase hex characters', 400);
     const rows = [...this.sql.exec(
-      'SELECT room, created_at, last_seen, title, creator, join_mode, join_hash FROM rooms WHERE room = ?',
+      'SELECT room, created_at, last_seen, last_activity, title, creator, reserved, join_mode, join_hash ' +
+        'FROM rooms WHERE room = ?',
       room,
     )];
     if (rows.length === 0) return json({ ok: true, room: null });
@@ -7594,8 +7852,10 @@ export class Room {
         room: String(rows[0].room),
         createdAt: String(rows[0].created_at),
         lastSeen: String(rows[0].last_seen),
+        lastActivity: rows[0].last_activity != null ? String(rows[0].last_activity) : null,
         title: rows[0].title != null ? String(rows[0].title) : null,
         creator: rows[0].creator != null ? String(rows[0].creator) : null,
+        reserved: Number(rows[0].reserved) === 1,
         joinMode: rows[0].join_mode === 'approval' ? 'approval' : 'free',
         joinHash: rows[0].join_hash != null ? String(rows[0].join_hash) : null,
       },
@@ -7620,7 +7880,7 @@ export class Room {
     const title = typeof body.title === 'string' ? body.title.trim() : '';
     if (title === '' || title.length > MAX_TITLE_LENGTH) return json({ ok: true, room: null });
     const rows = [...this.sql.exec(
-      'SELECT room, created_at, last_seen, title, creator, join_mode, join_hash ' +
+      'SELECT room, created_at, last_seen, last_activity, title, creator, reserved, join_mode, join_hash ' +
         'FROM rooms WHERE title = ? COLLATE NOCASE ORDER BY created_at ASC LIMIT 1',
       title,
     )];
@@ -7632,8 +7892,10 @@ export class Room {
         room: String(row.room),
         createdAt: String(row.created_at),
         lastSeen: String(row.last_seen),
+        lastActivity: row.last_activity != null ? String(row.last_activity) : null,
         title: row.title != null ? String(row.title) : null,
         creator: row.creator != null ? String(row.creator) : null,
+        reserved: Number(row.reserved) === 1,
         joinMode: row.join_mode === 'approval' ? 'approval' : 'free',
         joinHash: row.join_hash != null ? String(row.join_hash) : null,
       },
@@ -7656,6 +7918,13 @@ export class Room {
     const body = await readJsonBody(request);
     if (!body) return fail('body must be a JSON object', 400);
     if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
+    /* BIG群 is permanent: removing its index row would dissolve the only group
+       every account is supposed to be in. The Worker refuses earlier with a
+       friendlier message; this is the last line of defence. */
+    const rows = [...this.sql.exec('SELECT reserved FROM rooms WHERE room = ?', body.room)];
+    if (rows.length > 0 && Number(rows[0].reserved) === 1) {
+      return json({ ok: false, error: '系统群「BIG群」不能删除' });
+    }
     this.sql.exec('DELETE FROM rooms WHERE room = ?', body.room);
     // The room id is derived from its password, so a later room with the same
     // password reuses this id: old applications must not leak into it.
@@ -7684,8 +7953,13 @@ export class Room {
     if (checked.error || checked.title === '') {
       return fail('room title must be 1-' + MAX_TITLE_LENGTH + ' characters', 400);
     }
-    const existing = [...this.sql.exec('SELECT 1 AS hit FROM rooms WHERE room = ?', body.room)];
+    const existing = [...this.sql.exec('SELECT reserved FROM rooms WHERE room = ?', body.room)];
     if (existing.length === 0) return json({ ok: true, updated: false });
+    /* BIG群 is the deployment's group: its name is part of the feature and every
+       member finds it by that name, so even its owner/admin cannot rename it. */
+    if (Number(existing[0].reserved) === 1) {
+      return json({ ok: false, error: '系统群「BIG群」不能改名' });
+    }
     /* Renames follow the same uniqueness rule as creation: a room may not take a
        name another indexed room already has (case-insensitively). Its own current
        name is fine, so saving an unchanged name keeps working. */
@@ -7698,6 +7972,14 @@ export class Room {
       return json({ ok: false, error: '房间名称已被使用，请换一个名称' });
     }
     this.sql.exec('UPDATE rooms SET title = ? WHERE room = ?', checked.title, body.room);
+    const at = new Date().toISOString();
+    this.sql.exec(
+      'UPDATE rooms SET last_activity = CASE WHEN last_activity IS NULL OR last_activity < ? ' +
+        'THEN ? ELSE last_activity END WHERE room = ?',
+      at,
+      at,
+      body.room,
+    );
     return json({ ok: true, updated: true });
   }
 
@@ -7723,6 +8005,14 @@ export class Room {
     this.sql.exec('UPDATE rooms SET join_mode = ? WHERE room = ?', body.mode, body.room);
     const rows = [...this.sql.exec('SELECT join_mode FROM rooms WHERE room = ?', body.room)];
     if (rows.length === 0) return json({ ok: true, updated: false, joinMode: 'free' });
+    const at = new Date().toISOString();
+    this.sql.exec(
+      'UPDATE rooms SET last_activity = CASE WHEN last_activity IS NULL OR last_activity < ? ' +
+        'THEN ? ELSE last_activity END WHERE room = ?',
+      at,
+      at,
+      body.room,
+    );
     return json({ ok: true, updated: true, joinMode: String(rows[0].join_mode) === 'approval' ? 'approval' : 'free' });
   }
 
@@ -7772,6 +8062,15 @@ export class Room {
       body.room,
       name,
       at,
+    );
+    /* A new application is a change to the room's state too: it should move the
+       room's "last change" time (the red dot is a separate signal). */
+    this.sql.exec(
+      'UPDATE rooms SET last_activity = CASE WHEN last_activity IS NULL OR last_activity < ? ' +
+        'THEN ? ELSE last_activity END WHERE room = ?',
+      at,
+      at,
+      body.room,
     );
     const rows = [...this.sql.exec('SELECT * FROM join_requests WHERE id = ?', id)];
     return json({ ok: true, duplicate: false, request: this._joinRequestOf(rows[0]) });
@@ -7845,6 +8144,14 @@ export class Room {
     const name = accountNameOf(body.name);
     if (!name) return fail('name is required', 400);
     this.sql.exec("DELETE FROM join_requests WHERE room = ? AND name = ? AND state = 'pending'", body.room, name);
+    const at = new Date().toISOString();
+    this.sql.exec(
+      'UPDATE rooms SET last_activity = CASE WHEN last_activity IS NULL OR last_activity < ? ' +
+        'THEN ? ELSE last_activity END WHERE room = ?',
+      at,
+      at,
+      body.room,
+    );
     return json({ ok: true });
   }
 
@@ -9072,6 +9379,24 @@ export class Room {
     return json(answer);
   }
 
+  /**
+   * Tell the index this room changed, for the sidebar's "last change" time.
+   *
+   * Fire-and-forget through waitUntil: the message response must not wait on a
+   * second object, and an index hiccup only leaves the displayed time older.
+   * The instance name carries the `room:` prefix used by roomStub.
+   */
+  _noteActivity() {
+    const instance = this.ctx && this.ctx.id ? String(this.ctx.id.name || '') : '';
+    const room = instance.startsWith('room:') ? instance.slice('room:'.length) : '';
+    if (!isRoomId(room) || !this.ctx || typeof this.ctx.waitUntil !== 'function') return;
+    this.ctx.waitUntil(
+      callIndex(this.env, '/index/activity', { room, at: new Date().toISOString() })
+        .then((response) => response.text())
+        .catch(() => {}),
+    );
+  }
+
   /** POST /api/messages */
   async _add(request) {
     // The Worker has already checked the session and attached the identity;
@@ -9108,6 +9433,7 @@ export class Room {
       // again; the caller is told the same way so a retry stops retrying.
       return json({ ok: true, duplicate: true });
     }
+    this._noteActivity();
     this._broadcast({ type: 'message-added', message: { ...sealed.message, seq: stored.seq } });
     return json({ ok: true, remoteName: sealed.remoteName });
   }
@@ -9133,6 +9459,7 @@ export class Room {
     if (!remoteName) return fail('remoteName must be msg_<id>.json with a valid id', 400);
     const removed = await this._withdraw(remoteName, identity);
     if (!removed) return fail('没有权限', 403);
+    this._noteActivity();
     return json({ ok: true });
   }
 
@@ -9154,7 +9481,9 @@ export class Room {
     const identity = identityOf(request);
     if (!identity) return fail('未登录或登录已过期', 401);
     if (!identity.admin && !identity.owner) return fail('没有权限', 403);
-    return json({ ok: true, removed: this._clearLog() });
+    const removed = this._clearLog();
+    this._noteActivity();
+    return json({ ok: true, removed });
   }
 
   /**
@@ -9470,7 +9799,10 @@ export class Room {
       return;
     }
     const stored = this._store(sealed, identity);
-    if (stored.stored) this._broadcast({ type: 'message-added', message: { ...sealed.message, seq: stored.seq } });
+    if (stored.stored) {
+      this._noteActivity();
+      this._broadcast({ type: 'message-added', message: { ...sealed.message, seq: stored.seq } });
+    }
   }
 
   /** A delete frame: the same path as POST /api/messages/delete, admin or owner only. */

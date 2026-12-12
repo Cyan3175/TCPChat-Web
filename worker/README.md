@@ -295,7 +295,8 @@ The five account-token routes are:
 
 ```
 GET  /api/rooms         -> { ok, rooms: [{ room, title, owner, isOwner, canManage,
-                                           createdAt, lastSeen, joinedAt }] }
+                                           reserved, createdAt, lastSeen, lastActivity,
+                                           joinedAt, pendingJoinRequests }] }
 POST /api/rooms/add     { "password": "...", "title": "..." }
                         -> { ok, room, token, name, admin, title, created,
                              owner, isOwner, canManage }
@@ -318,10 +319,30 @@ index: a room is listed only when it is both in the account's list and still in
 the index, so a dissolve or an admin delete hides it from every sidebar without
 touching membership rows the admin does not own. `createdAt` and `lastSeen` come
 from the index, `joinedAt` from the membership, and the list is sorted by
-`lastSeen` descending. A room indexed before titles existed answers `title: ""`,
-and the client renders its fallback in place of the name. Each row also carries
-the room's `owner` (a name, or `null`), `isOwner` and `canManage` — see
+`reserved` first, then `lastActivity` descending. `lastActivity` is the room's
+last real change (a message, a rename, a member or join-mode change), which is
+what the sidebar shows; a room with no recorded change yet falls back to its
+lastSeen. `pendingJoinRequests` is non-zero only for the room's owner and global
+admins (everybody else gets 0); it feeds the sidebar's red dot. A room indexed
+before titles existed answers `title: ""`, and the client renders its fallback in
+place of the name. Each row also carries the room's `owner` (a name, or `null`),
+`isOwner` and `canManage` — see
 [Room ownership and moderation](#room-ownership-and-moderation).
+
+### BIG群
+
+Every account is put in one deployment-owned group called `BIG群`. It has no
+creator, is added to the account's list by the first `GET /api/rooms` (the
+`ensureBigRoomMember` path also stamps the history watermark), and is returned
+with `reserved: true`. A reserved room cannot be removed from the list
+(`POST /api/rooms/remove` answers 403 `「BIG群」不能退出`), renamed, dissolved or
+deleted, and its join mode is fixed. The index row is created lazily with
+`/index/seen` and marked with `/index/reserve`; `POST /api/rooms/add` refuses to
+create the title manually, so no user can become its owner by winning a race.
+
+The mandatory membership uses the account route's internal `reserved: true`
+flag to bypass the 100-room per-account cap: it is not something the account can
+decline, so the cap must not exclude it.
 
 `POST /api/rooms/add` is create-or-join. The password is hashed to a room id
 exactly as `/api/room/open` hashes it, then looked up in the index. If it is not
@@ -776,7 +797,10 @@ There is no network/IP component: the same Windows/Chrome/touch/screen
 environment is accepted from any address (the previous `10.24.0.0/16` /
 `SEEWO_ALLOWED_IPS` allowlist was removed).
 
-Refusals are `403 { ok: false, code: "seewo_device", error: "该账号仅允许在指定环境登录：…" }`.
+Refusals are `403 { ok: false, code: "seewo_device", error: "当前环境不能登录该账号" }`.
+The message deliberately names no condition: the Windows/Chrome/touch/screen
+rules are deployment policy, documented here and in the repository README for the
+operator, not something the login form should reveal.
 Only names with the prefix are affected; this is a deployment policy on the
 client-reported device facts, not an authentication boundary.
 
