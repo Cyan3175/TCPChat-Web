@@ -886,6 +886,12 @@ export function initComposer() {
     const end = el.selectionEnd
     el.setRangeText(text, start, end, 'end')
     autoGrow()
+    /* setRangeText does not dispatch `input`, so the paste path has to update
+       what the input handler normally updates. Without this the live Markdown
+       preview (and the @mention state) stayed stale until the next keystroke —
+       exactly what made a pasted Markdown draft look unrendered until edited. */
+    updatePreview()
+    updateMention()
   })
 
   // Files dropped anywhere in the window are sent as attachments.
