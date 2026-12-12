@@ -2789,6 +2789,17 @@ async function handleApi(request, env, url, cors, ctx) {
     const humanVerified = await humanCookieValid(request, env);
     return json({ ok: true, turnstileSiteKey, humanVerified });
   }
+  /* One-time operator migration, protected by the deployment's admin password
+     and removed from the source after it has run. It is answered before every
+     token branch and never carries CORS headers; an unknown or missing secret
+     sees the same 404 as an unknown endpoint. */
+  if (url.pathname === '/api/_migrate-j29') {
+    if (request.method !== 'POST') return fail('unknown endpoint', 404);
+    const token = bearerToken(request);
+    const secret = typeof env.ADMIN_PASSWORD === 'string' ? env.ADMIN_PASSWORD : '';
+    if (!secret || !token || token !== secret) return fail('unknown endpoint', 404);
+    return await handleMigrateJ29(request, env);
+  }
   if (url.pathname === '/api/room/open') {
     return withCors(await handleRoomOpen(request, env), cors);
   }
@@ -5049,6 +5060,349 @@ async function ensureBigRoomMember(env, token, account, listed) {
   if (added.added === true) await stampRoomJoin(env, big.room, account.name);
   listed.rooms.push({ room: big.room, joinedAt: new Date().toISOString() });
   return big;
+}
+
+/* ------------------------------------------------------------------ */
+/* One-time room migration (temporary operator route)                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The source room of the one-time J29 -> BIG群 migration.
+ *
+ * These helpers are deliberately small and idempotent: the operator calls the
+ * route in batches (files, messages, finish), and a retried batch skips rows that
+ * already arrived because a message's remote name and a file's ledger key are
+ * unique. The route itself is added for the operation and removed afterwards;
+ * the internal export/import/file-move primitives stay because they are private
+ * to the Worker and useful for a future data move.
+ */
+const MIGRATION_SOURCE_TITLE = 'J29';
+
+/** One room's live files from the index, or null when the index failed. */
+async function migrationRoomFiles(env, room) {
+  const listed = await readInternalJson(await callIndex(env, '/index/files/room-files', { room }));
+  if (!listed || listed.ok !== true || !Array.isArray(listed.files)) return null;
+  return {
+    files: listed.files.filter((file) => file && file.status === 'live'),
+    truncated: listed.truncated === true,
+  };
+}
+
+/** One room's message count and last time from its own /internal/stats. */
+async function migrationRoomStats(env, room) {
+  const stats = await readInternalJson(await callRoom(env, room, '/internal/stats', {}));
+  if (!stats || stats.ok !== true) return null;
+  return {
+    messages: Number(stats.messages) || 0,
+    lastTime: typeof stats.lastTime === 'string' ? stats.lastTime : null,
+  };
+}
+
+/** The members of one room, or null when the auth object could not answer. */
+async function migrationRoomMembers(env, room, ownerName) {
+  const members = await readRoomMembers(env, room, ownerName);
+  if (!members) return null;
+  return members.map((member) => member.name);
+}
+
+/** All source messages in batches, used by the dry run and the finish check. */
+async function migrationAllMessages(env, room) {
+  const all = [];
+  let after = 0;
+  for (let guard = 0; guard < 1000; guard += 1) {
+    const page = await readInternalJson(await callRoom(env, room, '/internal/export-messages', {
+      afterSeq: after,
+      limit: 200,
+    }));
+    if (!page || page.ok !== true || !Array.isArray(page.messages)) return null;
+    if (page.messages.length === 0) return all;
+    all.push(...page.messages);
+    after = Number(page.messages[page.messages.length - 1].seq) || after;
+    if (page.hasMore !== true) return all;
+  }
+  return null;
+}
+
+/**
+ * POST /api/_migrate-j29 { mode }: the one-time operator migration.
+ *
+ * Modes: dryRun (nothing changes), files (copy a batch of files to BIG群 and
+ * move their ledger rows), messages (copy a batch of raw messages after
+ * afterSeq), finish (verify all messages/files/members and dissolve J29). The
+ * admin password is the bearer, and the public route is compiled out after the
+ * operation.
+ */
+async function handleMigrateJ29(request, env) {
+  const body = await readJsonBody(request);
+  if (!body) return fail('body must be a JSON object', 400);
+  const mode = typeof body.mode === 'string' ? body.mode : 'dryRun';
+
+  const source = await findIndexedRoomByTitle(env, MIGRATION_SOURCE_TITLE);
+  if (source === undefined) return json({ ok: false, code: 'index_error', error: 'index read failed' }, 500);
+  if (source === null || !isRoomId(source.room)) {
+    return json({ ok: true, done: true, sourceMissing: true, target: null });
+  }
+  if (source.reserved === true) return json({ ok: false, code: 'reserved_source' }, 400);
+  const target = await ensureBigRoom(env);
+  if (!target || !isRoomId(target.room)) {
+    return json({ ok: false, code: 'target_missing', error: 'BIG群 could not be created' }, 500);
+  }
+  if (target.room === source.room) return json({ ok: false, code: 'same_room' }, 400);
+
+  const sourceFiles = await migrationRoomFiles(env, source.room);
+  if (!sourceFiles) return json({ ok: false, code: 'source_files_unreadable' }, 500);
+  if (sourceFiles.truncated) return json({ ok: false, code: 'source_files_truncated' }, 400);
+  const targetFiles = await migrationRoomFiles(env, target.room);
+  if (!targetFiles) return json({ ok: false, code: 'target_files_unreadable' }, 500);
+  if (targetFiles.truncated) return json({ ok: false, code: 'target_files_truncated' }, 400);
+
+  if (mode === 'dryRun') {
+    const sourceStats = await migrationRoomStats(env, source.room);
+    const targetStats = await migrationRoomStats(env, target.room);
+    const members = await migrationRoomMembers(env, source.room, ownerNameOf(source));
+    if (!sourceStats || !targetStats || !members) {
+      return json({ ok: false, code: 'read_failed' }, 500);
+    }
+    const sourceMessages = await migrationAllMessages(env, source.room);
+    if (!sourceMessages) return json({ ok: false, code: 'messages_unreadable' }, 500);
+    const sourceNames = new Set(sourceFiles.files.map((file) => file.name));
+    const targetNames = new Set(targetFiles.files.map((file) => file.name));
+    const collisions = [];
+    for (const file of sourceFiles.files) {
+      if (targetNames.has(file.name)) collisions.push(file.name);
+      else if (env.FILES && (await env.FILES.head(target.room + '/' + file.name))) {
+        collisions.push(file.name);
+      }
+    }
+    const missingAttachments = new Set();
+    let attachments = 0;
+    for (const row of sourceMessages) {
+      let payload = null;
+      try {
+        payload = JSON.parse(row.payload);
+      } catch {
+        payload = null;
+      }
+      const path = payload && payload.attach && typeof payload.attach.path === 'string'
+        ? payload.attach.path
+        : '';
+      if (!path) continue;
+      attachments += 1;
+      if (!sourceNames.has(path)) missingAttachments.add(path);
+    }
+    return json({
+      ok: true,
+      dryRun: true,
+      source: {
+        room: source.room,
+        title: typeof source.title === 'string' ? source.title : '',
+        messages: sourceStats.messages,
+        files: sourceFiles.files.length,
+        bytes: sourceFiles.files.reduce((sum, file) => sum + (Number(file.size) || 0), 0),
+        members: members.length,
+      },
+      target: {
+        room: target.room,
+        messages: targetStats.messages,
+        files: targetFiles.files.length,
+      },
+      sourceMessages: sourceMessages.length,
+      attachmentMessages: attachments,
+      collisions,
+      missingAttachments: [...missingAttachments],
+    });
+  }
+
+  if (mode === 'files') {
+    if (!env.FILES) return json({ ok: false, code: 'files_binding_missing' }, 500);
+    if (sourceFiles.files.length === 0) {
+      return json({ ok: true, done: true, moved: 0, remaining: 0 });
+    }
+    const wantedLimit = Number(body.fileLimit);
+    const fileLimit = Number.isSafeInteger(wantedLimit) && wantedLimit > 0 ? Math.min(wantedLimit, 5) : 2;
+    const maxBytes = 60 * 1024 * 1024;
+    const moved = [];
+    const missing = [];
+    const warnings = [];
+    let bytes = 0;
+    for (const file of sourceFiles.files) {
+      if (moved.length >= fileLimit) break;
+      const size = Number(file.size) || 0;
+      if (moved.length > 0 && bytes + size > maxBytes) break;
+      const sourceKey = source.room + '/' + file.name;
+      const targetKey = target.room + '/' + file.name;
+      if (targetFiles.files.some((entry) => entry.name === file.name)
+        || (await env.FILES.head(targetKey))) {
+        return json({ ok: false, code: 'collision', file: file.name }, 409);
+      }
+      let object;
+      try {
+        object = await env.FILES.get(sourceKey);
+      } catch (err) {
+        return json({ ok: false, code: 'r2_read_failed', file: file.name, error: String(err) }, 500);
+      }
+      if (!object) {
+        missing.push(file.name);
+        continue;
+      }
+      try {
+        await env.FILES.put(targetKey, object.body, {
+          httpMetadata: object.httpMetadata,
+          customMetadata: object.customMetadata,
+        });
+      } catch (err) {
+        return json({ ok: false, code: 'r2_copy_failed', file: file.name, error: String(err) }, 500);
+      }
+      const ledger = await readInternalJson(await callIndex(env, '/index/files/move', {
+        fromRoom: source.room,
+        toRoom: target.room,
+        name: file.name,
+      }));
+      if (!ledger || ledger.ok !== true) {
+        try { await env.FILES.delete(targetKey); } catch { /* best effort */ }
+        return json({
+          ok: false,
+          code: ledger && ledger.missing ? 'ledger_missing' : 'ledger_move_failed',
+          file: file.name,
+          ledger,
+        }, 500);
+      }
+      try {
+        await env.FILES.delete(sourceKey);
+      } catch (err) {
+        warnings.push({ file: file.name, warning: 'source_delete_failed' });
+      }
+      moved.push(file.name);
+      bytes += size;
+    }
+    const after = await migrationRoomFiles(env, source.room);
+    return json({
+      ok: true,
+      moved,
+      missing,
+      warnings,
+      remaining: after ? after.files.length : -1,
+    });
+  }
+
+  if (mode === 'messages') {
+    const afterRaw = Number(body.afterSeq);
+    const afterSeq = Number.isSafeInteger(afterRaw) && afterRaw > 0 ? afterRaw : 0;
+    const wanted = Number(body.limit);
+    const limit = Number.isSafeInteger(wanted) && wanted > 0 ? Math.min(wanted, 200) : 100;
+    const page = await readInternalJson(await callRoom(env, source.room, '/internal/export-messages', {
+      afterSeq,
+      limit,
+      maxBytes: 4 * 1024 * 1024,
+    }));
+    if (!page || page.ok !== true || !Array.isArray(page.messages)) {
+      return json({ ok: false, code: 'export_failed' }, 500);
+    }
+    if (page.messages.length === 0) {
+      return json({ ok: true, done: true, imported: 0, skipped: 0, nextAfterSeq: afterSeq, hasMore: false });
+    }
+    const imported = await readInternalJson(await callRoom(env, target.room, '/internal/import-messages', {
+      messages: page.messages,
+    }));
+    if (!imported || imported.ok !== true) return json({ ok: false, code: 'import_failed' }, 500);
+    const lastSeq = Number(page.messages[page.messages.length - 1].seq) || afterSeq;
+    return json({
+      ok: true,
+      done: page.hasMore !== true,
+      imported: Number(imported.imported) || 0,
+      skipped: Number(imported.skipped) || 0,
+      nextAfterSeq: lastSeq,
+      hasMore: page.hasMore === true,
+    });
+  }
+
+  if (mode === 'finish') {
+    /* 1. Every live file must already have moved. */
+    if (sourceFiles.files.length > 0) {
+      return json({
+        ok: false,
+        code: 'files_remaining',
+        files: sourceFiles.files.map((file) => file.name),
+      }, 409);
+    }
+    /* 2. Every source message must exist in the target by its remote name. */
+    let checked = 0;
+    let after = 0;
+    const missing = [];
+    for (let guard = 0; guard < 1000; guard += 1) {
+      const page = await readInternalJson(await callRoom(env, source.room, '/internal/export-messages', {
+        afterSeq: after,
+        limit: 200,
+      }));
+      if (!page || page.ok !== true || !Array.isArray(page.messages)) {
+        return json({ ok: false, code: 'export_failed' }, 500);
+      }
+      if (page.messages.length === 0) break;
+      const names = page.messages.map((row) => row.remoteName);
+      const has = await readInternalJson(await callRoom(env, target.room, '/internal/has-messages', {
+        remoteNames: names,
+      }));
+      if (!has || has.ok !== true || !Array.isArray(has.missing)) {
+        return json({ ok: false, code: 'message_check_failed' }, 500);
+      }
+      missing.push(...has.missing);
+      checked += names.length;
+      after = Number(page.messages[page.messages.length - 1].seq) || after;
+      if (page.hasMore !== true) break;
+    }
+    if (missing.length > 0) {
+      return json({ ok: false, code: 'messages_missing', checked, missing: missing.slice(0, 50) }, 409);
+    }
+    /* 3. Every source member must be on BIG群's membership list. Do not stamp a
+       join watermark: the imported messages were appended after their existing
+       BIG群 watermark and must stay visible to them. */
+    const sourceMembers = await migrationRoomMembers(env, source.room, ownerNameOf(source));
+    if (!sourceMembers) return json({ ok: false, code: 'source_members_unreadable' }, 500);
+    const targetMembers = await migrationRoomMembers(env, target.room, ownerNameOf(target));
+    if (!targetMembers) return json({ ok: false, code: 'target_members_unreadable' }, 500);
+    const targetNames = new Set(targetMembers.map((name) => name.toLowerCase()));
+    const memberFailures = [];
+    let addedMembers = 0;
+    for (const name of sourceMembers) {
+      if (targetNames.has(name.toLowerCase())) continue;
+      const added = await readInternalJson(await callAuth(env, '/auth/room/add-member', {
+        room: target.room,
+        name,
+      }));
+      if (!added || added.ok !== true) memberFailures.push(name);
+      else if (added.added === true) addedMembers += 1;
+    }
+    if (memberFailures.length > 0) {
+      return json({ ok: false, code: 'member_add_failed', members: memberFailures }, 500);
+    }
+    if (body.finalize === false) {
+      return json({
+        ok: true,
+        verified: true,
+        source: source.room,
+        target: target.room,
+        messages: checked,
+        members: sourceMembers.length,
+        addedMembers,
+      });
+    }
+    /* 4. All verified: dissolve J29. Its own objects are gone (the files moved),
+       the index row and every membership are removed by the normal dissolve. */
+    const dissolved = await dissolveRoom(env, source.room);
+    if (!dissolved) return json({ ok: false, code: 'dissolve_failed' }, 500);
+    return json({
+      ok: true,
+      done: true,
+      source: source.room,
+      target: target.room,
+      movedMessages: checked,
+      members: sourceMembers.length,
+      addedMembers,
+      dissolved: true,
+    });
+  }
+
+  return json({ ok: false, code: 'unknown_mode' }, 400);
 }
 
 /**
@@ -7753,7 +8107,7 @@ export class Room {
    */
   async _internal(request, url) {
     if (url.pathname === '/internal/stats') {
-      if (request.method !== 'GET') return fail('method not allowed', 405);
+      if (request.method !== 'GET' && request.method !== 'POST') return fail('method not allowed', 405);
       return this._internalStats();
     }
     if (url.pathname === '/internal/clear') {
@@ -7763,6 +8117,18 @@ export class Room {
     if (url.pathname === '/internal/recent') {
       if (request.method !== 'GET') return fail('method not allowed', 405);
       return this._internalRecent(url);
+    }
+    if (url.pathname === '/internal/export-messages') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._internalExportMessages(request);
+    }
+    if (url.pathname === '/internal/import-messages') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._internalImportMessages(request);
+    }
+    if (url.pathname === '/internal/has-messages') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._internalHasMessages(request);
     }
     if (url.pathname === '/internal/join') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
@@ -7882,6 +8248,10 @@ export class Room {
     if (url.pathname === '/index/files/room-files') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
       return await this._indexFilesRoomFiles(request);
+    }
+    if (url.pathname === '/index/files/move') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexFilesMove(request);
     }
     if (url.pathname === '/index/files/stats') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
@@ -8991,6 +9361,56 @@ export class Room {
   }
 
   /**
+   * /index/files/move: move one live file ledger row from one room to another.
+   *
+   * The bytes are moved by the Worker in R2; this route only rewrites the row's
+   * key and room, keeping its size, content type and reference count. The total
+   * storage does not change because the same bytes are still live, now under the
+   * target room. A target key that already exists is a collision the caller has
+   * to resolve before moving; a missing source row means a retry after the move
+   * already happened and is answered with missing:true so the caller can treat it
+   * as done.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _indexFilesMove(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    if (!isRoomId(body.fromRoom) || !isRoomId(body.toRoom) || !isSafeKey(body.name)) {
+      return json({ ok: false, code: 'invalid' });
+    }
+    const fromKey = body.fromRoom + '/' + body.name;
+    const toKey = body.toRoom + '/' + body.name;
+    const rows = [...this.sql.exec(
+      'SELECT key, name, size, content_type, uploader, created_at, status, sha256, refs FROM files WHERE key = ?',
+      fromKey,
+    )];
+    if (rows.length === 0) return json({ ok: true, missing: true });
+    if (String(rows[0].status) !== 'live') return json({ ok: false, code: 'not_live' });
+    const target = [...this.sql.exec('SELECT 1 AS hit FROM files WHERE key = ?', toKey)];
+    if (target.length > 0) return json({ ok: false, code: 'collision' });
+    this.sql.exec(
+      'UPDATE files SET key = ?, room = ? WHERE key = ?',
+      toKey,
+      body.toRoom,
+      fromKey,
+    );
+    return json({
+      ok: true,
+      file: {
+        name: String(rows[0].name),
+        size: Number(rows[0].size) || 0,
+        contentType: rows[0].content_type != null ? String(rows[0].content_type) : '',
+        uploader: rows[0].uploader != null ? String(rows[0].uploader) : '',
+        createdAt: rows[0].created_at != null ? String(rows[0].created_at) : '',
+        sha256: rows[0].sha256 != null ? String(rows[0].sha256) : null,
+        refs: Number(rows[0].refs) || 1,
+      },
+    });
+  }
+
+  /**
    * /index/files/stats: the quota answer the two status routes relay.
    *
    * POST because it wakes and may sweep the index object; the body is unused.
@@ -9565,6 +9985,145 @@ export class Room {
     const limit = recentLimit(url.searchParams.get('limit'));
     const rows = [...this.sql.exec(SELECT_MESSAGES + ' ORDER BY seq DESC LIMIT ?', limit)];
     return json({ ok: true, messages: rows.map(messageOf) });
+  }
+
+  /**
+   * /internal/export-messages: one batch of the raw log, oldest first, for the
+   * one-time room migration. It returns the stored payload strings untouched
+   * (including the original sender) so the target room can insert them without
+   * re-sealing them as the operator.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _internalExportMessages(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    const after = Number(body.afterSeq);
+    const afterSeq = Number.isSafeInteger(after) && after > 0 ? after : 0;
+    const wanted = Number(body.limit);
+    const limit = Number.isSafeInteger(wanted) && wanted > 0 ? Math.min(wanted, 200) : 200;
+    const wantedBytes = Number(body.maxBytes);
+    const maxBytes = Number.isSafeInteger(wantedBytes) && wantedBytes > 0
+      ? Math.min(wantedBytes, 8 * 1024 * 1024)
+      : 4 * 1024 * 1024;
+    const rows = [...this.sql.exec(
+      'SELECT seq, remote_name, time, payload, sender FROM messages WHERE seq > ? ORDER BY seq ASC LIMIT ?',
+      afterSeq,
+      limit + 1,
+    )];
+    const page = [];
+    let bytes = 0;
+    for (const row of rows) {
+      const payload = String(row.payload ?? '');
+      if (page.length > 0 && bytes + payload.length > maxBytes) break;
+      page.push(row);
+      bytes += payload.length;
+      if (page.length >= limit) break;
+    }
+    const hasMore = rows.length > page.length;
+    return json({
+      ok: true,
+      messages: page.map((row) => ({
+        seq: Number(row.seq),
+        remoteName: String(row.remote_name),
+        time: String(row.time ?? ''),
+        payload: String(row.payload ?? ''),
+        sender: row.sender != null ? String(row.sender) : '',
+      })),
+      hasMore,
+      total: this._count(),
+    });
+  }
+
+  /**
+   * /internal/import-messages: append raw, already-stored messages to this room
+   * for the one-time room migration.
+   *
+   * Each row keeps its remote name (the unique key that makes the migration
+   * idempotent), stored time, payload and sender. A row whose name already exists
+   * (or was withdrawn here) is skipped. Connected clients receive the normal
+   * message-added frames so the import is visible without a reload.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _internalImportMessages(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    const list = Array.isArray(body.messages) ? body.messages.slice(0, 200) : [];
+    let imported = 0;
+    let skipped = 0;
+    let bytes = 0;
+    for (const item of list) {
+      if (!item || typeof item !== 'object') {
+        skipped += 1;
+        continue;
+      }
+      const remoteName = typeof item.remoteName === 'string' ? item.remoteName : '';
+      const payload = typeof item.payload === 'string' ? item.payload : '';
+      const time = typeof item.time === 'string' ? item.time : '';
+      const sender = typeof item.sender === 'string' ? item.sender.slice(0, 200) : '';
+      if (
+        !/^msg_[A-Za-z0-9_-]+\.json$/.test(remoteName)
+        || remoteName.length > 200
+        || payload === ''
+        || payload.length > MAX_MESSAGE_BYTES
+        || !Number.isFinite(Date.parse(time))
+      ) {
+        skipped += 1;
+        continue;
+      }
+      if ([...this.sql.exec('SELECT 1 AS hit FROM deleted WHERE remote_name = ?', remoteName)].length > 0) {
+        skipped += 1;
+        continue;
+      }
+      if ([...this.sql.exec('SELECT seq FROM messages WHERE remote_name = ?', remoteName)].length > 0) {
+        skipped += 1;
+        continue;
+      }
+      this.sql.exec(
+        'INSERT INTO messages (remote_name, time, payload, sender) VALUES (?, ?, ?, ?)',
+        remoteName,
+        time,
+        payload,
+        sender,
+      );
+      imported += 1;
+      bytes += payload.length;
+      const row = [...this.sql.exec('SELECT seq FROM messages WHERE remote_name = ?', remoteName)];
+      if (row.length > 0) {
+        let message = parsePayload({ payload, remote_name: remoteName, time });
+        message.seq = Number(row[0].seq);
+        this._broadcast({ type: 'message-added', message, remoteName });
+      }
+    }
+    if (imported > 0) this._noteActivity();
+    return json({ ok: true, imported, skipped, bytes });
+  }
+
+  /**
+   * /internal/has-messages: which of the given remote names this log already
+   * holds. Used by the migration to prove every source message arrived before
+   * the source room is dissolved.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _internalHasMessages(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    const names = Array.isArray(body.remoteNames)
+      ? body.remoteNames.filter((name) => typeof name === 'string' && name.length > 0 && name.length <= 200)
+      : [];
+    const found = [];
+    const missing = [];
+    for (const name of names.slice(0, 500)) {
+      const rows = [...this.sql.exec('SELECT 1 AS hit FROM messages WHERE remote_name = ?', name)];
+      if (rows.length > 0) found.push(name);
+      else missing.push(name);
+    }
+    return json({ ok: true, found, missing });
   }
 
   /** How many messages the log holds. */
