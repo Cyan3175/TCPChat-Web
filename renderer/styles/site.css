@@ -205,6 +205,12 @@ html[data-ui='site'] .btn:hover {
  * turned into a disc, scaled from 0 over 360ms ease-out. z-index -1 puts it above
  * the button's own background and below its label, which works because
  * isolation: isolate makes the button the stacking context it paints in.
+ *
+ * Enter and leave are mirror images. On enter the disc grows while fading in
+ * during the first 100ms; on leave it must first shrink back and only then fade
+ * out during the last 100ms. The base transition therefore delays the opacity
+ * change until the shrink is nearly done, and the :hover state resets that delay
+ * for the enter direction (transitions use the destination state's properties).
  */
 html[data-ui='site'] .btn::after {
   content: '';
@@ -217,13 +223,14 @@ html[data-ui='site'] .btn::after {
   opacity: 0;
   z-index: -1;
   transform: translate(-50%, -50%) scale(0);
-  transition: transform 0.36s ease-out, opacity 0.1s ease;
+  transition: transform 0.36s ease-out, opacity 0.1s ease 0.26s;
   background: var(--site-btn-hover-fill, var(--site-bg-hover));
 }
 
 html[data-ui='site'] .btn:hover::after {
   opacity: 1;
   transform: translate(-50%, -50%) scale(1);
+  transition: transform 0.36s ease-out, opacity 0.1s ease;
 }
 
 /*
