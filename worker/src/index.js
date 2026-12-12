@@ -54,6 +54,8 @@
  *
  *   POST   /api/auth/register       -> Auth, create an account and a session
  *   POST   /api/auth/login          -> Auth, check a password
+ *   POST   /api/auth/password       -> Auth, change the password (current one required)
+ *   POST   /api/auth/delete         -> Auth/Index, cancel the account permanently
  *   POST   /api/auth/logout         -> Auth or Room, drop this session
  *   GET    /api/auth/me             -> Auth or Room, who the token belongs to
  *   GET    /api/auth/prefs          -> Auth, this account's keep-signed-in switch
@@ -71,6 +73,7 @@
  *   POST   /api/room/members/add    -> Auth and rooms, moderator only
  *   POST   /api/room/members/remove -> Auth and rooms, moderator only
  *   POST   /api/room/rename         -> Index and rooms, moderator only
+ *   POST   /api/room/password       -> Index and rooms, moderator only, replace the join password
  *   POST   /api/room/delete         -> rooms, Index and Auth, dissolve, moderator only
  *   GET    /api/health              -> Room
  *   GET    /api/state               -> Room
@@ -2847,6 +2850,8 @@ async function handleAccountAuth(request, env, url) {
   if (url.pathname === '/api/auth/register') return handleRegister(request, env);
   if (url.pathname === '/api/auth/login') return handleLogin(request, env);
   if (url.pathname === '/api/auth/logout') return handleAccountLogout(request, env);
+  if (url.pathname === '/api/auth/password') return handleAccountPasswordChange(request, env);
+  if (url.pathname === '/api/auth/delete') return handleAccountDelete(request, env);
   if (url.pathname === '/api/auth/me') return handleAccountMe(request, env);
   if (url.pathname === '/api/auth/prefs') return handleAccountPrefs(request, env);
   if (url.pathname === '/api/auth/profile') return handleAccountProfile(request, env);
@@ -2963,6 +2968,92 @@ async function handleAccountLogout(request, env) {
   if (!identity) return fail('未登录或登录已过期', 401);
   await deleteSession(env, parsed.room, token);
   return json({ ok: true });
+}
+
+/**
+ * POST /api/auth/password { currentPassword, newPassword }: change the password.
+ *
+ * The account token identifies the caller; the current password proves it is not
+ * a stolen token. The auth object keeps this browser's session and deletes every
+ * other account session for the account. Room sessions are unaffected: they are
+ * seats in a room, not another copy of the account login.
+ *
+ * @param {Request} request
+ * @param {Record<string, any>} env
+ * @returns {Promise<Response>}
+ */
+async function handleAccountPasswordChange(request, env) {
+  if (request.method !== 'POST') return fail('method not allowed', 405);
+  const token = bearerToken(request);
+  if (!isAccountToken(token)) return fail('未登录或登录已过期', 401);
+  const account = await verifyAccountSession(env, token);
+  if (!account) return fail('未登录或登录已过期', 401);
+  const body = await readJsonBody(request);
+  if (!body) return fail('body must be a JSON object', 400);
+  if (typeof body.currentPassword !== 'string' || body.currentPassword === '') {
+    return fail('当前密码不能为空', 400);
+  }
+  if (!validAccountPassword(body.newPassword)) return fail('新密码需为 6-200 个字符', 400);
+
+  const changed = await readInternalJson(await callAuth(env, '/auth/account/password', {
+    token,
+    currentPassword: body.currentPassword,
+    newPassword: body.newPassword,
+  }));
+  if (!changed) return fail('服务器开小差了，请重试', 500);
+  if (changed.ok === true) return json({ ok: true });
+  if (changed.code === 'unauthenticated') return fail('未登录或登录已过期', 401);
+  if (changed.code === 'wrong_password') return fail('当前密码不对', 400);
+  if (typeof changed.error === 'string' && changed.error !== '') return fail(changed.error, 400);
+  return fail('服务器开小差了，请重试', 500);
+}
+
+/**
+ * POST /api/auth/delete { password }: permanently cancel the account.
+ *
+ * The auth object verifies the password, disowns every room the account created,
+ * and removes the account, its room-list rows and its account sessions. The
+ * Worker then revokes the account's room sessions in each room it was in and
+ * expires the browser cookies that carried the account session.
+ *
+ * @param {Request} request
+ * @param {Record<string, any>} env
+ * @returns {Promise<Response>}
+ */
+async function handleAccountDelete(request, env) {
+  if (request.method !== 'POST') return fail('method not allowed', 405);
+  const token = bearerToken(request);
+  if (!isAccountToken(token)) return fail('未登录或登录已过期', 401);
+  const account = await verifyAccountSession(env, token);
+  if (!account) return fail('未登录或登录已过期', 401);
+  if (sameName(account.name, ADMIN_NAME)) return fail('内置管理员账号不能注销', 403);
+
+  const body = await readJsonBody(request);
+  if (!body) return fail('body must be a JSON object', 400);
+  if (typeof body.password !== 'string' || body.password === '') {
+    return fail('密码不能为空', 400);
+  }
+
+  const deleted = await readInternalJson(await callAuth(env, '/auth/account/delete', {
+    token,
+    password: body.password,
+  }));
+  if (!deleted) return fail('服务器开小差了，请重试', 500);
+  if (deleted.ok !== true) {
+    if (deleted.code === 'unauthenticated') return fail('未登录或登录已过期', 401);
+    if (deleted.code === 'protected' && typeof deleted.error === 'string') return fail(deleted.error, 403);
+    if (deleted.code === 'wrong_password') return fail('密码不对', 400);
+    if (typeof deleted.error === 'string' && deleted.error !== '') return fail(deleted.error, 500);
+    return fail('服务器开小差了，请重试', 500);
+  }
+
+  /* The account is gone, so its rooms and sockets should not keep serving it
+     until the room-session TTL. Best effort: the account rows are already gone. */
+  const rooms = Array.isArray(deleted.rooms) ? deleted.rooms : [];
+  for (const room of rooms) {
+    if (isRoomId(room)) await revokeMemberSessions(env, room, account.name);
+  }
+  return withLogoutCookies(json({ ok: true }), request);
 }
 
 /**
@@ -3176,6 +3267,14 @@ async function handleRoomOpen(request, env) {
 
   const room = await roomIdFor(body.password);
   const entry = await findIndexedRoomQuietly(env, room);
+  /* A room that has a stored verifier (every room created or renamed under the
+     name-first scheme) must match it here too. Without this check a legacy open
+     with the id's old password would keep working after a password change, even
+     though the name-first join already refuses it. Rooms created before the
+     scheme have no verifier and keep their password-derived id as the key. */
+  if (entry && typeof entry.joinHash === 'string' && entry.joinHash !== '') {
+    if ((await roomJoinHash(body.password)) !== entry.joinHash) return fail('密码错误', 400);
+  }
   const owner = isRoomOwner(entry, account.name);
   const token = await createSession(env, room, account.name, account.admin, owner);
   await recordRoomOpened(env, room);
@@ -4321,6 +4420,45 @@ async function handleRoomRename(request, env, identity) {
 }
 
 /**
+ * POST /api/room/password { password }: replace this room's join password.
+ *
+ * Only the verifier in the index changes. The room's id, title, sessions and
+ * memberships are untouched, so existing members keep their seats; the next
+ * person to join must type the new password. Legacy rooms (whose id is the old
+ * password-derived hash) may also switch to a stored verifier; the legacy
+ * password-open route re-checks that verifier when it is present.
+ *
+ * @param {Request} request
+ * @param {Record<string, any>} env
+ * @param {{ name: string, admin: boolean, owner: boolean, room: string }} identity
+ * @returns {Promise<Response>}
+ */
+async function handleRoomPassword(request, env, identity) {
+  if (!canModerate(identity)) return fail('没有权限', 403);
+  const body = await readJsonBody(request);
+  if (!body) return fail('body must be a JSON object', 400);
+  if (!validRoomPassword(body.password)) return fail('密码需为 1-200 个字符', 400);
+
+  const entry = await findIndexedRoom(env, identity.room);
+  if (entry === undefined) return fail('服务器开小差了，请重试', 500);
+  if (entry === null) return fail('房间不存在', 404);
+  if (entry.reserved === true) return fail('系统群「BIG群」不能修改密码', 403);
+
+  const joinHash = await roomJoinHash(body.password);
+  const saved = await readInternalJson(await callIndex(env, '/index/password', {
+    room: identity.room,
+    joinHash,
+  }));
+  if (!saved) return fail('服务器开小差了，请重试', 500);
+  if (saved.ok !== true) {
+    if (typeof saved.error === 'string' && saved.error !== '') return fail(saved.error, 403);
+    return fail('服务器开小差了，请重试', 500);
+  }
+  if (saved.updated !== true) return fail('房间不存在', 404);
+  return json({ ok: true });
+}
+
+/**
  * POST /api/room/delete: dissolve this room.
  *
  * The owner or a global admin may end the room: its log is emptied, every room
@@ -5159,6 +5297,10 @@ async function routeApi(request, env, url, identity, ctx) {
   if (url.pathname === '/api/room/rename') {
     if (request.method !== 'POST') return fail('method not allowed', 405);
     return handleRoomRename(request, env, identity);
+  }
+  if (url.pathname === '/api/room/password') {
+    if (request.method !== 'POST') return fail('method not allowed', 405);
+    return handleRoomPassword(request, env, identity);
   }
   if (url.pathname === '/api/room/delete') {
     if (request.method !== 'POST') return fail('method not allowed', 405);
@@ -6550,6 +6692,8 @@ export class Room {
       if (url.pathname === '/auth/account/login') return await this._loginAccount(request);
       if (url.pathname === '/auth/account/verify') return await this._verifyAccountRoute(request);
       if (url.pathname === '/auth/account/logout') return await this._logoutAccountRoute(request);
+    if (url.pathname === '/auth/account/password') return await this._accountPasswordRoute(request);
+    if (url.pathname === '/auth/account/delete') return await this._accountDeleteRoute(request);
       if (url.pathname === '/auth/account/rooms') return await this._accountRooms(request);
       if (url.pathname === '/auth/account/rooms/add') return await this._accountRoomsAdd(request);
       if (url.pathname === '/auth/account/rooms/remove') return await this._accountRoomsRemove(request);
@@ -6893,6 +7037,117 @@ export class Room {
     if (!body || typeof body.tokenHash !== 'string') return fail('body must be a JSON object', 400);
     this.sql.exec('DELETE FROM account_sessions WHERE token_hash = ?', body.tokenHash);
     return json({ ok: true });
+  }
+
+  /**
+   * /auth/account/password: change one account's password.
+   *
+   * The current password is verified before the new one is hashed; a wrong
+   * current password changes nothing. Every other account session for this
+   * account is deleted, so a stolen token on another browser stops working while
+   * the browser making the change stays signed in. Room sessions are a different
+   * kind of credential and are left alone.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _accountPasswordRoute(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    const account = await this._accountIdentity(body.token);
+    if (!account) return json({ ok: false, code: 'unauthenticated' });
+    if (typeof body.currentPassword !== 'string' || body.currentPassword === '') {
+      return fail('当前密码不能为空', 400);
+    }
+    if (!validAccountPassword(body.newPassword)) return fail('新密码需为 6-200 个字符', 400);
+
+    const rows = [...this.sql.exec(
+      'SELECT name, salt, hash FROM accounts WHERE name = ?',
+      account.name,
+    )];
+    if (rows.length === 0) return json({ ok: false, code: 'unauthenticated' });
+    let matches = false;
+    try {
+      matches = await verifyPassword(
+        body.currentPassword,
+        String(rows[0].salt),
+        String(rows[0].hash),
+      );
+    } catch {
+      matches = false;
+    }
+    if (!matches) return json({ ok: false, code: 'wrong_password', error: '当前密码不对' });
+
+    const salt = randomSalt();
+    const hash = await hashPassword(body.newPassword, salt);
+    this.sql.exec('UPDATE accounts SET salt = ?, hash = ? WHERE name = ?', salt, hash, String(rows[0].name));
+    const currentHash = await sha256Hex(body.token);
+    this.sql.exec(
+      'DELETE FROM account_sessions WHERE name = ? AND token_hash <> ?',
+      String(rows[0].name),
+      currentHash,
+    );
+    return json({ ok: true });
+  }
+
+  /**
+   * /auth/account/delete: permanently cancel one account.
+   *
+   * The password is checked first. Rooms the account created are disowned in the
+   * index before the account disappears, so a later account that registers the
+   * same freed name cannot inherit them. The account's room-list rows and every
+   * account session are deleted; the Worker then revokes its room sessions and
+   * the browser cookies. The seeded admin is refused here as well as in the
+   * Worker: losing the deployment's operator account is not a cancellation.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _accountDeleteRoute(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    const account = await this._accountIdentity(body.token);
+    if (!account) return json({ ok: false, code: 'unauthenticated' });
+    if (sameName(account.name, ADMIN_NAME)) {
+      return json({ ok: false, code: 'protected', error: '内置管理员账号不能注销' });
+    }
+    if (typeof body.password !== 'string' || body.password === '') {
+      return fail('密码不能为空', 400);
+    }
+
+    const rows = [...this.sql.exec(
+      'SELECT name, salt, hash FROM accounts WHERE name = ?',
+      account.name,
+    )];
+    if (rows.length === 0) return json({ ok: false, code: 'unauthenticated' });
+    const canonical = String(rows[0].name);
+    let matches = false;
+    try {
+      matches = await verifyPassword(body.password, String(rows[0].salt), String(rows[0].hash));
+    } catch {
+      matches = false;
+    }
+    if (!matches) return json({ ok: false, code: 'wrong_password', error: '密码不对' });
+
+    const rooms = [...this.sql.exec(
+      'SELECT room FROM account_rooms WHERE name = ? ORDER BY joined_at ASC',
+      canonical,
+    )].map((row) => String(row.room));
+
+    /* Disown before deleting: if this fails the account is still intact and the
+       caller can retry, and if it succeeds no future account can inherit the
+       rooms under a reused name. */
+    const disowned = await readInternalJson(await callIndex(this.env, '/index/disown', {
+      name: canonical,
+    }));
+    if (!disowned || disowned.ok !== true) {
+      return json({ ok: false, code: 'internal_error', error: '服务器开小差了，请重试' });
+    }
+
+    this.sql.exec('DELETE FROM account_sessions WHERE name = ?', canonical);
+    this.sql.exec('DELETE FROM account_rooms WHERE name = ?', canonical);
+    this.sql.exec('DELETE FROM accounts WHERE name = ?', canonical);
+    return json({ ok: true, name: canonical, rooms });
   }
 
   /**
@@ -7548,6 +7803,14 @@ export class Room {
       if (request.method !== 'POST') return fail('method not allowed', 405);
       return await this._indexReserve(request);
     }
+    if (url.pathname === '/index/password') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexPassword(request);
+    }
+    if (url.pathname === '/index/disown') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexDisown(request);
+    }
     if (url.pathname === '/index/rooms') {
       if (request.method !== 'GET') return fail('method not allowed', 405);
       return this._indexRooms();
@@ -7796,6 +8059,67 @@ export class Room {
     if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
     this.sql.exec('UPDATE rooms SET reserved = 1 WHERE room = ?', body.room);
     return json({ ok: true });
+  }
+
+  /**
+   * /index/password: replace one room's join verifier.
+   *
+   * The owner/admin route computes the verifier from the new password; the index
+   * stores only it, exactly as it does for a freshly created room. The room's id,
+   * title, memberships and sessions are untouched: only the password used by the
+   * next join changes. Reserved rooms (BIG群) keep their random, unknown
+   * password: nobody may turn them into a joinable room under a known key.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _indexPassword(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
+    if (typeof body.joinHash !== 'string' || !/^[0-9a-f]{64}$/.test(body.joinHash)) {
+      return fail('joinHash must be 64 lowercase hex characters', 400);
+    }
+    const rows = [...this.sql.exec('SELECT reserved FROM rooms WHERE room = ?', body.room)];
+    if (rows.length === 0) return json({ ok: true, updated: false });
+    if (Number(rows[0].reserved) === 1) {
+      return json({ ok: false, error: '系统群「BIG群」不能修改密码' });
+    }
+    this.sql.exec('UPDATE rooms SET join_hash = ? WHERE room = ?', body.joinHash, body.room);
+    const at = new Date().toISOString();
+    this.sql.exec(
+      'UPDATE rooms SET last_activity = CASE WHEN last_activity IS NULL OR last_activity < ? ' +
+        'THEN ? ELSE last_activity END WHERE room = ?',
+      at,
+      at,
+      body.room,
+    );
+    return json({ ok: true, updated: true });
+  }
+
+  /**
+   * /index/disown: clear one account's creator name from every room it owns.
+   *
+   * Account cancellation deletes the account row. Room ownership is stored as
+   * the creator's name, so without this a later account registering the same
+   * freed name would inherit every room the old account had created. Clearing
+   * the creator leaves those rooms ownerless (a global admin can still manage
+   * them) and makes name reuse harmless.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _indexDisown(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    const name = accountNameOf(body.name);
+    if (!name) return fail('name is required', 400);
+    const rows = [...this.sql.exec(
+      'SELECT room FROM rooms WHERE creator = ? COLLATE NOCASE',
+      name,
+    )];
+    this.sql.exec('UPDATE rooms SET creator = NULL WHERE creator = ? COLLATE NOCASE', name);
+    return json({ ok: true, rooms: rows.map((row) => String(row.room)) });
   }
 
   /**

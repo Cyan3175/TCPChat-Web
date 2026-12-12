@@ -521,6 +521,7 @@ GET  /api/room/members         -> { ok, room, title, owner, isOwner, globalAdmin
 POST /api/room/members/add     { "name": "..." } -> { ok, name, added }
 POST /api/room/members/remove  { "name": "..." } -> { ok }
 POST /api/room/rename          { "title": "..." } -> { ok, title }
+POST /api/room/password        { "password": "..." } -> { ok }
 POST /api/room/delete                             -> { ok, removed }
 ```
 
@@ -562,6 +563,16 @@ uniqueness rule as creation: a name another indexed room already uses is 400
 room's own current name (or case only) is allowed. A room the index no longer
 knows is 404 `{ "ok": false, "error": "房间不存在" }`.
 
+`POST /api/room/password { password }` replaces the room's join password. The
+password is 1-200 characters (400 otherwise), the caller must be the owner or a
+global admin, and only the index's `join_hash` changes: room id, title, sessions
+and existing memberships are untouched, so current members stay seated while the
+next join needs the new password. The reserved BIG群 refuses with 403
+`{ "ok": false, "error": "系统群「BIG群」不能修改密码" }`. A room whose id is a
+legacy password-derived hash may also switch to a stored verifier; the legacy
+`/api/room/open` route checks that verifier when present, so the old password
+stops working there too. The change updates the room's `last_activity`.
+
 `POST /api/room/delete` dissolves the room: its whole log and every tombstone are
 deleted, every room session is dropped, every open socket is closed with
 WebSocket close code **4004** ("room dissolved"), then the index row is forgotten
@@ -588,6 +599,10 @@ POST   /api/auth/register { "name": "...", "password": "...", "turnstileToken": 
 POST   /api/auth/login    { "name": "...", "password": "...", "turnstileToken": "..." }
                                                        -> { ok, token, name, admin, keepSignedIn }
 POST   /api/auth/logout   (Bearer account token)                -> { ok }
+POST   /api/auth/password (Bearer account token) { "currentPassword": "...", "newPassword": "..." }
+                                                                -> { ok }
+POST   /api/auth/delete   (Bearer account token) { "password": "..." }
+                                                                -> { ok }, clears tcpchat_keep/tcpchat_admin
 GET    /api/auth/me       (Bearer account token)                -> { ok, name, admin, keepSignedIn }
 GET    /api/auth/prefs    (Bearer account token)                -> { ok, name, admin, keepSignedIn: true }
 POST   /api/auth/prefs    (Bearer account token) { "keepSignedIn": boolean }
@@ -631,6 +646,8 @@ POST   /api/room/members/remove (Bearer room token, admin or owner) { "name": ".
                                                                 -> { ok }
 POST   /api/room/rename   (Bearer room token, admin or owner) { "title": "..." }
                                                                 -> { ok, title }
+POST   /api/room/password (Bearer room token, admin or owner) { "password": "..." }
+                                                                -> { ok }
 POST   /api/room/delete   (Bearer room token, admin or owner)   -> { ok, removed }
 GET    /api/health                                              -> { ok, messages, serverTime }
 GET    /api/state?limit=200&before=SEQ                          -> { ok, messages, hasMore, serverTime }
@@ -679,6 +696,16 @@ room index in the one `index` object, and a room session never holds a password
 or an account lookup. `GET /api/config` is the one token-less entry in the table:
 the login page needs the Turnstile widget key before it can log in, so this route
 is answered before any token check and carries only that public key.
+
+`POST /api/auth/password` changes the signed-in account's password: the current
+password is verified first (400 `当前密码不对` otherwise), the new one is 6-200
+characters, and every other account session for the name is deleted while the
+calling session stays valid. `POST /api/auth/delete` permanently cancels the
+account after verifying the password: the index disowns every room it created
+(the room stays, ownerless), its room-list rows, sessions and account row are
+deleted, its room sessions are revoked, and the `tcpchat_keep` / `tcpchat_admin`
+cookies are expired. The seeded admin (`Cyanclay`) is refused; a freed nickname
+may register again but inherits none of the old account's rooms.
 
 Uploaded file names are namespaced by that room behind the scenes (the R2 key is
 `<room>/<name>` while the URL and the message's attach.path stay plain), so the
