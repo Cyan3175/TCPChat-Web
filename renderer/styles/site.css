@@ -74,6 +74,9 @@ html[data-ui='site'] {
   --site-btn-primary-hover-fill: hsla(0, 0%, 100%, 0.3);
   --site-send-fill: #4176e6;
   --site-send-text: #fff;
+  /* The send control's expanding-circle hover. It has to contrast with its own
+     fill: white on the light blue, dark on the dark theme's white button. */
+  --site-send-hover-fill: rgba(255, 255, 255, 0.3);
 
   --site-radius-pill: 100px;
   --site-radius-card: 24px;
@@ -130,6 +133,9 @@ html[data-ui='site'] body[data-ds-dark-theme] {
    */
   --site-send-fill: #fff;
   --site-send-text: #0a0a0a;
+  /* White on the dark theme's white send button would be invisible; the hover
+     disc is the button's own fill darkened instead, so the animation shows. */
+  --site-send-hover-fill: rgba(0, 0, 0, 0.2);
 
   --site-shadow-card: hsla(0, 0%, 100%, 0.12) 0 1px 0 0 inset;
   --site-shadow-dropdown: 0 0 1px 0 rgba(0, 0, 0, 0.4), 0 12px 32px 0 rgba(0, 0, 0, 0.45);
@@ -224,9 +230,13 @@ html[data-ui='site'] .btn:hover::after {
  * The hero's send control: a 36px circle in #4176e6 with a white glyph. This one
  * carries a word rather than an arrow, so it keeps the fill and the circle and
  * drops to 12px for the two characters to fit inside 36px.
+ *
+ * In dark mode the circle fills white; its hover disc therefore flips to a dark
+ * tint (--site-send-hover-fill), otherwise a white disc over a white button left
+ * the expanding animation completely invisible.
  */
 html[data-ui='site'] #btn-send {
-  --site-btn-hover-fill: rgba(255, 255, 255, 0.3);
+  --site-btn-hover-fill: var(--site-send-hover-fill, rgba(255, 255, 255, 0.3));
   width: 36px;
   height: 36px;
   min-width: 36px;
