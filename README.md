@@ -460,13 +460,25 @@ Class B 读取 1000 万次（下载）**，出口流量免费。为了让免费�
 
 ## 构建与部署
 
-    npm install          # 只需要一次，装 wrangler
-    npm run build        # 生成 dist/（约 43 MB）
-    npx wrangler deploy  # 部署到 tcpchat.dpdns.org
+    npm install                  # 只需要一次，装 wrangler
+    npm run build                # 生成 dist/（约 43 MB）
+    node scripts/deploy.mjs      # REST 部署（推荐；会带 [vars]、secret 和正确的 MIME）
 
-Worker 的 secret 需要一个：
+**用 `scripts/deploy.mjs` 而不是 `npx wrangler deploy`**：这台机器上 wrangler 自己的
+Cloudflare API 客户端会 `fetch failed`（Node 的 fetch 正常），所以脚本直接走 REST API。
+它读取 `wrangler.toml` 的 `[vars]` 一起上传（漏掉的话 Turnstile/白名单/额度会被关掉），
+并按扩展名设置每个静态文件的 `Content-Type`（上传的 MIME 类型就是部署后的类型；全部
+当 `text/plain` 上传会让浏览器拒绝执行页面脚本）。Worker 也会在返回静态文件时按扩展名
+校正一次，起兜底作用。
+
+Worker 的 secret 需要：
 
     npx wrangler secret put ADMIN_PASSWORD   # 管理员 Cyanclay 的密码
+    npx wrangler secret put TURNSTILE_SECRET_KEY  # 人机验证（可选）
+
+`scripts/deploy.mjs` 只上传 `ADMIN_PASSWORD` 这一个 secret，不会删除已有的
+`TURNSTILE_SECRET_KEY` / `ROOM_TOKEN`；`TURNSTILE_SITE_KEY` 等非密配置来自
+`wrangler.toml` 的 `[vars]`。
 
 注意：房间是按密码哈希出来的，**没有密码就无法列出或恢复某个房间的历史**；
 房间名称由创建者（或管理员）起，群主和总管理员可以改名。管理后台的房间列表从

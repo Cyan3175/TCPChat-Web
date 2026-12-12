@@ -519,6 +519,33 @@ const CONTENT_TYPES = {
   '.json': 'application/json; charset=utf-8',
 };
 
+/**
+ * Content types for the built client's own files.
+ *
+ * Deliberately separate from CONTENT_TYPES, which names user uploads: an
+ * attachment keeps `application/octet-stream` for an `.html` or `.svg` file
+ * (served with Content-Disposition: attachment) so a member cannot host a
+ * renderable page on the chat's own origin. Only the files this repository
+ * builds get the browser-facing type, and only from the asset route.
+ */
+const ASSET_CONTENT_TYPES = {
+  ...CONTENT_TYPES,
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.wasm': 'application/wasm',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.py': 'text/plain; charset=utf-8',
+};
+
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
@@ -5790,6 +5817,40 @@ async function handleSocket(request, env, url, cors) {
 }
 
 /**
+ * Force the right Content-Type on a static asset answer.
+ *
+ * The assets binding normally types a file by its extension, but the stored type
+ * is the MIME type of the upload part. A REST deploy that uploaded every part as
+ * text/plain once left the correct bytes behind with a wrong type, and with
+ * `X-Content-Type-Options: nosniff` the browser then refuses to run the page's
+ * CSS and JavaScript. The extension is the authority here, so the Worker owns
+ * this whether or not the asset store was filled in correctly. The assets router
+ * serves index.html for `/` and for a trailing slash, hence those map to HTML.
+ *
+ * @param {Response} response
+ * @param {string} pathname the file path that was asked for, or the fallback file
+ * @returns {Response}
+ */
+function withAssetContentType(response, pathname) {
+  if (response.status !== 200) return response;
+  const path = String(pathname || '/');
+  const slash = path.lastIndexOf('/');
+  const tail = path.slice(slash + 1);
+  const dot = tail.lastIndexOf('.');
+  const ext = dot === -1 ? (tail === '' ? '.html' : '') : tail.slice(dot).toLowerCase();
+  const type = ASSET_CONTENT_TYPES[ext];
+  if (!type) return response;
+  if (String(response.headers.get('Content-Type') || '') === type) return response;
+  const headers = new Headers(response.headers);
+  headers.set('Content-Type', type);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/**
  * The built client, from the ASSETS binding.
  *
  * Only navigations fall back to index.html: the client is a single page, so a
@@ -5824,11 +5885,11 @@ async function handleAsset(request, env, url) {
       headers.set('Cache-Control', 'no-store');
       const vary = headers.get('Vary');
       headers.set('Vary', vary ? vary + ', Cookie' : 'Cookie');
-      return hardenAsset(new Response(response.body, {
+      return hardenAsset(withAssetContentType(new Response(response.body, {
         status: response.status,
         statusText: response.statusText,
         headers,
-      }), request);
+      }), '/admin.html'), request);
     }
     // No admin session: look the path up as one the build never produced, then
     // apply the same HTML fallback as any unknown URL. A navigation gets the
@@ -5836,7 +5897,10 @@ async function handleAsset(request, env, url) {
     // router's 404 for an unknown path, and admin.html itself never comes back.
     const blocked = await env.ASSETS.fetch(new Request(new URL(BLOCKED_ADMIN_PATH, url), { method: request.method }));
     if (blocked.status === 404 && (request.headers.get('Accept') || '').includes('text/html')) {
-      return hardenAsset(await env.ASSETS.fetch(new Request(new URL('/index.html', url))), request);
+      return hardenAsset(withAssetContentType(
+        await env.ASSETS.fetch(new Request(new URL('/index.html', url))),
+        '/index.html',
+      ), request);
     }
     return hardenAsset(blocked, request);
   }
@@ -5844,9 +5908,12 @@ async function handleAsset(request, env, url) {
   const response = await env.ASSETS.fetch(request);
   const wantsHtml = (request.headers.get('Accept') || '').includes('text/html');
   if (response.status === 404 && wantsHtml) {
-    return hardenAsset(await env.ASSETS.fetch(new Request(new URL('/index.html', url))), request);
+    return hardenAsset(withAssetContentType(
+      await env.ASSETS.fetch(new Request(new URL('/index.html', url))),
+      '/index.html',
+    ), request);
   }
-  return hardenAsset(response, request);
+  return hardenAsset(withAssetContentType(response, url.pathname), request);
 }
 
 // ---------------------------------------------------------------------------

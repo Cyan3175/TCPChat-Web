@@ -180,6 +180,32 @@ step('assets: ' + files.length + ' files')
 
 const manifest = {}
 const byHash = new Map()
+/*
+ * The Blob type of each upload part is the asset's Content-Type: the API takes
+ * the base64 text for its content and remembers the type. Sending every part as
+ * text/plain (the first version did) makes the deployed site serve HTML, CSS and
+ * JavaScript as text/plain, and with nosniff the browser refuses to run the app.
+ */
+const CONTENT_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.wasm': 'application/wasm',
+  '.zip': 'application/zip',
+  '.txt': 'text/plain; charset=utf-8',
+  '.py': 'text/plain; charset=utf-8',
+}
+const contentTypeFor = (file) => CONTENT_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream'
 for (const file of files) {
   const bytes = fs.readFileSync(file.full)
   /* 32 hex characters, not the full 64: the assets API rejects a longer digest
@@ -187,7 +213,7 @@ for (const file of files) {
      the upload session and the buckets are keyed by. */
   const hash = crypto.createHash('sha256').update(bytes).digest('hex').slice(0, 32)
   manifest[file.path] = { hash, size: bytes.length }
-  byHash.set(hash, bytes)
+  byHash.set(hash, { bytes, type: contentTypeFor(file.path) })
 }
 
 const session = await api('POST', '/accounts/' + account.id + '/workers/scripts/' + SCRIPT + '/assets-upload-session', {
@@ -199,12 +225,13 @@ let completionToken = session.jwt
 for (const bucket of session.buckets || []) {
   const form = new FormData()
   for (const hash of bucket) {
-    const bytes = byHash.get(hash)
-    if (!bytes) continue
+    const asset = byHash.get(hash)
+    if (!asset) continue
     /* base64 text, not raw bytes: the upload endpoint is called with
        ?base64=true, so each part is the file's base64 text under its hash. Raw
-       bytes there come back as an opaque 500. */
-    form.append(hash, new Blob([bytes.toString('base64')], { type: 'text/plain' }), hash)
+       bytes there come back as an opaque 500. The Blob's type becomes the
+       deployed asset's Content-Type. */
+    form.append(hash, new Blob([asset.bytes.toString('base64')], { type: asset.type }), hash)
   }
   const uploaded = await api(
     'POST',
@@ -215,6 +242,34 @@ for (const bucket of session.buckets || []) {
 }
 step('assets uploaded')
 
+/* ---- the Worker's plain-text variables ---- */
+/*
+ * wrangler.toml's [vars] are part of the script's binding set. This upload
+ * replaces the complete set on every run, so they have to travel in the metadata
+ * as well: leaving them out silently turns the Turnstile challenge off (the site
+ * key is a var), drops the dashboard allowlist and resets the R2 quota guard to
+ * its defaults on the next deploy. Only the simple `KEY = "value"` subset used by
+ * this file's [vars] section is parsed; a commented-out entry stays unset.
+ */
+function readWranglerVars(file) {
+  const vars = []
+  let inVars = false
+  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (/^\[vars\]$/i.test(trimmed)) {
+      inVars = true
+      continue
+    }
+    if (inVars && /^\[/.test(trimmed)) break
+    if (!inVars || trimmed === '' || trimmed.startsWith('#')) continue
+    const match = /^([A-Za-z0-9_]+)\s*=\s*"([^"]*)"\s*$/.exec(trimmed)
+    if (match) vars.push({ type: 'plain_text', name: match[1], text: match[2] })
+  }
+  return vars
+}
+const wranglerVars = readWranglerVars(path.join(root, 'wrangler.toml'))
+step('vars: ' + (wranglerVars.map((entry) => entry.name).join(', ') || '(none)'))
+
 /* ---- the script itself ---- */
 const moduleSource = fs.readFileSync(path.join(root, 'worker', 'src', 'index.js'), 'utf8')
 const metadata = {
@@ -224,11 +279,24 @@ const metadata = {
     { type: 'durable_object_namespace', name: 'ROOM', class_name: 'Room' },
     ...(hasR2 ? [{ type: 'r2_bucket', name: 'FILES', bucket_name: BUCKET }] : []),
     { type: 'assets', name: 'ASSETS' },
+    /* Non-secret deployment settings: Turnstile keys/hostnames, the dashboard
+       allowlist and the R2 quota. */
+    ...wranglerVars,
     /* The value travels in the metadata here; the /secrets call below repeats it
        so the dashboard lists it as a secret rather than an inline binding. */
     { type: 'secret_text', name: 'ADMIN_PASSWORD', text: adminPassword },
   ],
-  assets: { jwt: completionToken },
+  assets: {
+    jwt: completionToken,
+    /* The same router settings wrangler derives from [assets]: every request
+       goes through the Worker first (so /api/* and /ws can never be shadowed),
+       and the Worker's own handleAsset does the index.html fallback. */
+    config: {
+      html_handling: 'auto-trailing-slash',
+      not_found_handling: 'none',
+      run_worker_first: true,
+    },
+  },
 }
 
 const putScript = (meta) => {

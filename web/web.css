@@ -147,6 +147,16 @@ body {
   backdrop-filter: blur(6px);
 }
 
+/*
+ * .btn is display: inline-flex, and that author rule beats the UA's
+ * [hidden] { display: none }. A gate control that is hidden until it is needed
+ * (the same-widget 重新验证 button) would otherwise be visible from the first
+ * frame.
+ */
+.web-gate [hidden] {
+  display: none !important;
+}
+
 .web-gate-card {
   width: min(380px, 100%);
   display: flex;

@@ -32,6 +32,12 @@ npx wrangler secret put TURNSTILE_SECRET_KEY # optional: turns human verificatio
 npx wrangler deploy
 ```
 
+On the development machine this project was built on, wrangler's own Cloudflare
+API client cannot reach api.cloudflare.com, so the repository uses
+`node scripts/deploy.mjs` (a direct REST upload). It reads the `[vars]` from
+`wrangler.toml`, sets each asset's Content-Type from its extension, and leaves
+the existing secrets (`TURNSTILE_SECRET_KEY`, `ROOM_TOKEN`) alone.
+
 Run npm run build from the repository root first: the ASSETS binding points at
 dist/ and wrangler refuses to start without it. For local work, npx wrangler
 dev runs the Worker, the Durable Object, the bucket and the assets in the local
