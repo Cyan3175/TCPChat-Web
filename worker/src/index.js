@@ -5389,10 +5389,25 @@ async function handleMigrateJ29(request, env) {
     if (page.messages.length === 0) {
       return json({ ok: true, done: true, imported: 0, skipped: 0, nextAfterSeq: afterSeq, hasMore: false });
     }
-    const imported = await readInternalJson(await callRoom(env, target.room, '/internal/import-messages', {
+    const importResponse = await callRoom(env, target.room, '/internal/import-messages', {
       messages: page.messages,
-    }));
-    if (!imported || imported.ok !== true) return json({ ok: false, code: 'import_failed' }, 500);
+    });
+    let imported = null;
+    let importText = '';
+    try {
+      importText = await importResponse.text();
+      imported = JSON.parse(importText);
+    } catch {
+      imported = null;
+    }
+    if (!importResponse.ok || !imported || imported.ok !== true) {
+      return json({
+        ok: false,
+        code: 'import_failed',
+        status: importResponse.status,
+        targetBody: importText.slice(0, 500),
+      }, 500);
+    }
     const lastSeq = Number(page.messages[page.messages.length - 1].seq) || afterSeq;
     return json({
       ok: true,
