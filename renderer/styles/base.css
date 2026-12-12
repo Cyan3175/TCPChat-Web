@@ -440,6 +440,10 @@ a:hover {
 
 .menu {
   position: fixed;
+  /* Override the popover UA styles (inset: 0 + margin: auto would centre it);
+     overlays.js sets left/top itself once it has measured the panel. */
+  inset: auto;
+  margin: 0;
   z-index: 300;
   min-width: 172px;
   padding: 4px;

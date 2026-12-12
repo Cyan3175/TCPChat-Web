@@ -2746,7 +2746,13 @@ async function postJson(path, payload, token) {
     body = null
   }
   if (!response.ok || !body || body.ok !== true) {
-    throw new Error((body && body.error) || 'HTTP ' + response.status)
+    const error = new Error((body && body.error) || 'HTTP ' + response.status)
+    /* The login card distinguishes "the human check passed but the credentials
+       did not" (a status from the Worker, whose human-proof cookie was just
+       set) from "the challenge itself failed" by these two fields. */
+    error.status = response.status
+    if (body && typeof body.code === 'string') error.code = body.code
+    throw error
   }
   return body
 }
@@ -4491,6 +4497,11 @@ function loadPublicConfig() {
         return {
           turnstileSiteKey:
             body && typeof body.turnstileSiteKey === 'string' ? body.turnstileSiteKey : '',
+          /* The Worker's own, signed proof that this browser solved a challenge
+             in the last few minutes (an HttpOnly cookie the page cannot read).
+             The gate and the login card use it instead of showing a second
+             challenge. */
+          humanVerified: body && body.humanVerified === true,
         }
       } catch {
         return { turnstileSiteKey: '' }
@@ -4523,8 +4534,14 @@ function loadTurnstileScript() {
  * The boot gate solves the challenge once when the site is opened. The token
  * is then reused by the login card, so a fresh visit needs exactly one
  * verification instead of one for the gate and another for the form.
+ *
+ * `human` is the server's answer to a different question: this browser already
+ * solved a challenge and still holds the Worker's signed, short-lived
+ * human-proof cookie. With it the gate is skipped, a failed password or a taken
+ * nickname does not need a new widget, and the login request may go out without
+ * a token at all.
  */
-const turnstileState = { token: '', widget: null }
+const turnstileState = { token: '', widget: null, human: false }
 
 /**
  * Full-screen human-verification gate shown on every site open.
@@ -4537,6 +4554,17 @@ const turnstileState = { token: '', widget: null }
 async function solveTurnstileGate() {
   const config = await loadPublicConfig()
   const siteKey = config.turnstileSiteKey
+  /*
+   * This browser solved a challenge on this deployment only minutes ago: the
+   * Worker's signed cookie is still live, so a page open (a reload, a return
+   * from another tab, a fresh tab that shares the cookie) must not ask again.
+   * The login/register request carries the cookie; `human` tells the login card
+   * that no widget is needed either.
+   */
+  if (config.humanVerified) {
+    turnstileState.human = true
+    return ''
+  }
   if (!siteKey) return ''
 
   const scriptReady = await Promise.race([
@@ -4704,8 +4732,11 @@ async function askForAccount(reason) {
   const config = await loadPublicConfig()
   const siteKey = config.turnstileSiteKey
   /* Do not let a slow or unreachable challenge domain hide the login form
-     forever: wait a bounded time, then show the card with an honest error. */
-  const scriptReady = siteKey
+     forever: wait a bounded time, then show the card with an honest error. A
+     browser that already carries the Worker's human-proof cookie needs no
+     widget, so it does not wait for the challenge script at all; the script is
+     fetched on demand if that proof later turns out to be gone. */
+  const scriptReady = siteKey && !turnstileState.human
     ? await Promise.race([
         loadTurnstileScript(),
         new Promise((resolve) => setTimeout(() => resolve(false), 10000)),
@@ -4745,17 +4776,25 @@ async function askForAccount(reason) {
        reads: who, secret, prove you are a person, submit.
 
        The site-open gate already solved the challenge once, so its token is
-       reused here and no second widget is rendered. Only when there is no
-       shared token (e.g. a mid-session re-login long after it expired) does
-       this card render a fresh one. */
+       reused here and no second widget is rendered. A browser that solved a
+       challenge in the last few minutes (the Worker's signed human-proof
+       cookie) needs no widget at all. Only when neither proof exists — a
+       re-login after the window, or a challenge that failed — does this card
+       render one. */
     const sharedToken = turnstileState.token || ''
     let turnstileToken = sharedToken
     let turnstileWidget = null
+    /* The server has already accepted a human check from this browser. The
+       cookie is HttpOnly, so this flag is how the card knows a tokenless
+       request is allowed (and that a credentials failure must not turn into a
+       second challenge). */
+    let humanPassed = turnstileState.human === true
     const turnstileBox = document.createElement('div')
     turnstileBox.className = 'web-turnstile'
     /* The box is always in the card when Turnstile is configured. It stays
-       hidden (`:empty`) when the site-open token is reused, and is filled with
-       a fresh widget when that token is rejected and a re-solve is needed. */
+       hidden (`:empty`) until a widget is really needed: a shared token or the
+       human-proof cookie covers this card, and a widget nobody has to solve is
+       worse than no widget. */
     if (siteKey) card.append(turnstileBox)
 
     const button = document.createElement('button')
@@ -4764,7 +4803,9 @@ async function askForAccount(reason) {
 
     const hint = gateHint(card)
 
-    if (siteKey && !sharedToken && scriptReady) {
+    /** Render the card's widget once; returns it (or null when unavailable). */
+    const renderLoginWidget = () => {
+      if (!siteKey || turnstileWidget !== null || !window.turnstile) return turnstileWidget
       try {
         turnstileWidget = window.turnstile.render(turnstileBox, {
           sitekey: siteKey,
@@ -4789,35 +4830,38 @@ async function askForAccount(reason) {
       } catch {
         turnstileWidget = null
       }
+      return turnstileWidget
     }
-    /** Render a fresh login widget when the shared token was rejected. */
+    if (siteKey && !sharedToken && !humanPassed && scriptReady) renderLoginWidget()
+
+    /*
+     * Render a fresh login widget when it is really needed (a rejected shared
+     * token, an expired human cookie, a challenge that failed).
+     *
+     * The script is loaded here on demand rather than up front: a browser that
+     * arrives with a live human-proof cookie has no widget to solve, so making
+     * it wait for challenges.cloudflare.com before the login form appears would
+     * be a cost with no purpose. If the cookie turns out to have expired, this
+     * is where the one widget is fetched and rendered.
+     */
+    let widgetLoad = null
     const ensureLoginWidget = () => {
-      if (!siteKey || !scriptReady || turnstileWidget !== null || !window.turnstile) return
-      try {
-        turnstileWidget = window.turnstile.render(turnstileBox, {
-          sitekey: siteKey,
-          action: 'login',
-          size: 'flexible',
-          theme: 'auto',
-          callback: (token) => {
-            const value = String(token || '')
-            turnstileToken = value
-            turnstileState.token = value
-          },
-          'expired-callback': () => {
-            turnstileToken = ''
-            turnstileState.token = ''
-          },
-          'error-callback': () => {
-            turnstileToken = ''
-            turnstileState.token = ''
-          },
-        })
-      } catch {
-        turnstileWidget = null
+      if (turnstileWidget !== null) return Promise.resolve(turnstileWidget)
+      if (window.turnstile) {
+        renderLoginWidget()
+        return Promise.resolve(turnstileWidget)
       }
+      if (!siteKey) return Promise.resolve(null)
+      if (!widgetLoad) {
+        widgetLoad = Promise.race([
+          loadTurnstileScript(),
+          new Promise((resolve) => setTimeout(() => resolve(false), 10000)),
+        ]).then((ready) => (ready ? renderLoginWidget() : null))
+      }
+      return widgetLoad
     }
-    /* Tokens are single use: every failed attempt must start a fresh widget. */
+    /* Tokens are single use: only a failed challenge must start a fresh widget.
+       A failed password or registration is not a failed challenge. */
     const resetTurnstile = () => {
       turnstileToken = ''
       if (turnstileWidget === null || !window.turnstile) return
@@ -4861,16 +4905,14 @@ async function askForAccount(reason) {
         passwordInput.focus()
         return
       }
-      if (siteKey) {
-        if (turnstileToken === '') {
-          ensureLoginWidget()
-          if (!scriptReady || turnstileWidget === null) {
-            hint.textContent = '人机验证加载失败，请刷新页面重试。'
-            return
-          }
-          hint.textContent = '请先完成人机验证。'
+      if (siteKey && turnstileToken === '' && !humanPassed) {
+        await ensureLoginWidget()
+        if (turnstileWidget === null) {
+          hint.textContent = '人机验证加载失败，请刷新页面重试。'
           return
         }
+        hint.textContent = '请先完成人机验证。'
+        return
       }
       button.disabled = true
       hint.textContent = mode === 'login' ? '正在登录…' : '正在注册…'
@@ -4879,13 +4921,29 @@ async function askForAccount(reason) {
         wrap.remove()
         resolve(account)
       } catch (err) {
-        resetTurnstile()
         const message = err && err.message ? err.message : '失败，请重试'
-        /* A rejected shared token must be dropped and re-solved with a fresh
-           widget rather than reused. */
-        if (turnstileState.token && /人机验证/.test(message)) {
+        const status = Number(err && err.status) || 0
+        const code = err && typeof err.code === 'string' ? err.code : ''
+        if (/人机验证/.test(message)) {
+          /* The challenge itself was missing, expired or rejected: drop every
+             copy of it and show one fresh widget. */
+          humanPassed = false
+          turnstileState.human = false
           turnstileState.token = ''
-          ensureLoginWidget()
+          resetTurnstile()
+          void ensureLoginWidget()
+        } else if (status >= 400 && code !== 'seewo_device' && code !== 'invalid_input') {
+          /* The Worker answered the credentials/limit step, which means its
+             siteverify step already passed and it installed the signed
+             human-proof cookie on this response. The token itself is now
+             spent, so drop it; the retry goes through the cookie instead of a
+             second human check. seewo_'s device refusal and an invalid
+             nickname/password shape are answered before Turnstile, so that
+             token is still unused and is kept. */
+          humanPassed = true
+          turnstileState.human = true
+          turnstileState.token = ''
+          turnstileToken = ''
         }
         hint.textContent = message
         passwordInput.select()

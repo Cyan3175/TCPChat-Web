@@ -42,17 +42,61 @@ export function openMenu(items, event) {
 
   document.body.append(menu)
 
-  // Keep the menu inside the window.
+  /*
+   * Anchor the menu at the pointer first, then measure, then finalise.
+   *
+   * The panel is put into the browser's top layer below (the popover API). The
+   * top layer is what makes the menu reliably clickable: a plain z-index menu is
+   * painted above the message input most of the time, but the composer is a
+   * stacking context of its own (and, in the glass styles, carries
+   * backdrop-filter), and themed layers such as the toast stack can sit above
+   * z-index 300. Whenever that happens the visible menu loses the click to the
+   * message box underneath it. A top-layer popover is above every stacking
+   * context in the page, so that cannot happen.
+   */
+  const originX = Number.isFinite(event?.clientX) ? event.clientX : 8
+  const originY = Number.isFinite(event?.clientY) ? event.clientY : 8
+  menu.style.left = `${originX}px`
+  menu.style.top = `${originY}px`
+
+  // Keep the menu inside the window, and off the message input.
   const rect = menu.getBoundingClientRect()
-  const x = Math.min(event.clientX, window.innerWidth - rect.width - 8)
-  const y = Math.min(event.clientY, window.innerHeight - rect.height - 8)
+  let x = Math.min(originX, window.innerWidth - rect.width - 8)
+  let y = Math.min(originY, window.innerHeight - rect.height - 8)
+  const composer = document.getElementById('composer')
+  const composerTop = composer ? composer.getBoundingClientRect().top : window.innerHeight
+  /* When the list above the input is tall enough, end the menu at its top edge:
+     an overlap with the input is exactly the strip where a click could land in
+     the message box. A short phone list has no room, so it keeps its position
+     and relies on the top layer alone. */
+  if (composerTop - rect.height - 8 >= 8) y = Math.min(y, composerTop - rect.height - 8)
   menu.style.left = `${Math.max(8, x)}px`
   menu.style.top = `${Math.max(8, y)}px`
 
+  /* `manual` keeps every dismissal decision in this module (Escape, click-away,
+     window blur). A browser without the popover API keeps the z-index fallback
+     above and simply renders the menu in normal flow order. */
+  if (typeof menu.showPopover === 'function') {
+    menu.setAttribute('popover', 'manual')
+    try {
+      menu.showPopover()
+    } catch {
+      menu.removeAttribute('popover')
+    }
+  }
+
   activeMenu = menu
 
+  /* A pointerdown that starts inside the menu is not a click-away, even if a
+     browser retargets it (popovers can be retargeted to the element that opened
+     them). Keeping it from bubbling also means no page handler can act on the
+     same press. */
+  const swallowPointer = (e) => e.stopPropagation()
+  menu.addEventListener('pointerdown', swallowPointer)
+
   const onPointerDown = (e) => {
-    if (menu.contains(e.target)) return
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : []
+    if (path.includes(menu) || menu.contains(e.target)) return
     closeMenu()
   }
   const onKey = (e) => {
@@ -82,8 +126,18 @@ export function closeMenu() {
     activeCleanup = null
   }
   if (activeMenu) {
-    activeMenu.remove()
+    const menu = activeMenu
     activeMenu = null
+    /* Removing an open popover also removes it from the top layer, but hiding
+       it first is the documented path and keeps older Chromium happy. */
+    try {
+      if (typeof menu.hidePopover === 'function' && menu.matches(':popover-open')) {
+        menu.hidePopover()
+      }
+    } catch {
+      /* not a popover / already closed */
+    }
+    menu.remove()
   }
 }
 

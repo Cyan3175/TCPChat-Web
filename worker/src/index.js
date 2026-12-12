@@ -45,7 +45,10 @@
  * before it can create or open an account, while GET /api/config relays the
  * public site key only when both halves of the pair are configured (a site key
  * alone is left unpublished so a local dev server cannot render an unsolvable
- * widget). With no secret set the challenge is off on purpose — that is how
+ * widget). The answer also carries `humanVerified`, which lets a browser skip
+ * the site-open gate for the few minutes its signed human-proof cookie lasts;
+ * a refused password or taken nickname therefore never asks for a second
+ * challenge. With no secret set the challenge is off on purpose — that is how
  * local development and the regression suites run — and the cookie-only
  * restore/logout routes are never challenged.
  *
@@ -318,6 +321,24 @@ const TURNSTILE_TIMEOUT_MS = 5000;
  * answered from a cache or replayed long after it was minted is refused.
  */
 const TURNSTILE_MAX_AGE_MS = 10 * 60 * 1000;
+
+/**
+ * How long one solved challenge stands in for the next one, and the cookie that
+ * carries that proof.
+ *
+ * A Turnstile token is single-use and Cloudflare expires it after five minutes.
+ * One token is exactly enough for the first register/login attempt, but the
+ * same challenge also has to survive a typo in the password, a nickname that is
+ * already taken or a rate-limit answer: those consume the token at siteverify
+ * and used to leave the login card asking for a second human check. The proof
+ * below is a stateless, HttpOnly cookie minted only after a real token passed,
+ * so a retry in the next few minutes does not need another challenge. It is
+ * signed with the Turnstile secret (HMAC-SHA256), so no row has to be stored
+ * and the value cannot be forged.
+ */
+const HUMAN_COOKIE_NAME = 'tcpchat_human';
+const HUMAN_COOKIE_MAX_AGE = 15 * 60;
+const HUMAN_COOKIE_VERSION = 'tcpchat-human-v1';
 
 /**
  * The hostnames a token may have been minted for, from TURNSTILE_HOSTNAMES.
@@ -2234,6 +2255,123 @@ function isTurnstileSkippedIp(env, request) {
   return entries.some((entry) => ipMatchesSkip(ip, entry));
 }
 
+/** The message both sides sign: one version tag and the expiry seconds. */
+function humanCookieMacText(expires) {
+  return HUMAN_COOKIE_VERSION + '|' + expires;
+}
+
+/** HMAC-SHA256 of one expiry, keyed by this deployment's Turnstile secret. */
+async function humanCookieMac(env, expires) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(turnstileSecret(env)),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const signature = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    new TextEncoder().encode(humanCookieMacText(expires)),
+  );
+  return toHex(new Uint8Array(signature));
+}
+
+/**
+ * The Set-Cookie value that installs a fresh human-proof cookie.
+ *
+ * Same attributes as the other server cookies: HttpOnly, SameSite=Lax, path / and
+ * Secure on https. Max-Age is the short window documented on
+ * HUMAN_COOKIE_MAX_AGE, so the browser drops it even if the server never sees it
+ * again.
+ *
+ * @param {Request} request
+ * @param {Record<string, any>} env
+ * @returns {Promise<string>}
+ */
+async function humanCookieHeader(request, env) {
+  const expires = Math.floor(Date.now() / 1000) + HUMAN_COOKIE_MAX_AGE;
+  const parts = [
+    HUMAN_COOKIE_NAME + '=' + expires + '.' + (await humanCookieMac(env, expires)),
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=' + HUMAN_COOKIE_MAX_AGE,
+  ];
+  if (new URL(request.url).protocol === 'https:') parts.push('Secure');
+  return parts.join('; ');
+}
+
+/** Lowercase hex to bytes, or null when the text is not lowercase hex. */
+function fromHex(text) {
+  if (typeof text !== 'string' || text.length === 0 || text.length % 2 !== 0) return null;
+  if (!/^[0-9a-f]+$/.test(text)) return null;
+  const bytes = new Uint8Array(text.length / 2);
+  for (let index = 0; index < bytes.length; index += 1) {
+    bytes[index] = Number.parseInt(text.slice(index * 2, index * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+/**
+ * Is this request carrying a live, correctly signed human-proof cookie?
+ *
+ * A missing cookie, an expiry in the past (or implausibly far in the future), a
+ * malformed value and a wrong signature all answer false; only a request that
+ * itself solved a challenge can mint the cookie, so the only thing being trusted
+ * here is this deployment's own signature.
+ *
+ * @param {Request} request
+ * @param {Record<string, any>} env
+ * @returns {Promise<boolean>}
+ */
+async function humanCookieValid(request, env) {
+  if (turnstileSecret(env) === '') return false;
+  const raw = cookieValue(request.headers.get('Cookie'), HUMAN_COOKIE_NAME);
+  if (!raw) return false;
+  const dot = raw.indexOf('.');
+  if (dot <= 0) return false;
+  const expires = Number(raw.slice(0, dot));
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isInteger(expires) || expires <= now) return false;
+  if (expires > now + HUMAN_COOKIE_MAX_AGE + 60) return false;
+  const given = fromHex(raw.slice(dot + 1));
+  if (!given) return false;
+  let expected;
+  try {
+    expected = fromHex(await humanCookieMac(env, expires));
+  } catch {
+    return false;
+  }
+  if (!expected) return false;
+  return constantTimeEquals(given, expected);
+}
+
+/**
+ * Attach the human-proof cookie to one auth answer when the request solved a
+ * fresh challenge.
+ *
+ * It is attached to refused credential answers too — a wrong password, a taken
+ * nickname, a rate-limit answer — because the human check is exactly what passed
+ * there; only the account step failed. That is the point: the next attempt must
+ * not ask for a second challenge. A skipped IP and an unconfigured secret never
+ * mint the cookie, and neither does a reused cookie (fresh === false).
+ *
+ * @param {Response} response
+ * @param {Request} request
+ * @param {Record<string, any>} env
+ * @param {{ ok: true, skipped: boolean, fresh?: boolean }|null} turnstile
+ * @returns {Promise<Response>}
+ */
+async function withHumanProof(response, request, env, turnstile) {
+  if (!turnstile || turnstile.fresh !== true) return response;
+  try {
+    return withSetCookie(response, await humanCookieHeader(request, env));
+  } catch {
+    return response;
+  }
+}
+
 /**
  * Verify one Turnstile token with Cloudflare's siteverify endpoint.
  *
@@ -2251,7 +2389,7 @@ function isTurnstileSkippedIp(env, request) {
  * @param {Record<string, any>} env
  * @param {unknown} token
  * @param {string} expectedAction the action the widget was rendered with
- * @returns {Promise<{ ok: true, skipped: boolean }|{ ok: false, status: number, error: string }>}
+ * @returns {Promise<{ ok: true, skipped: boolean, fresh?: boolean }|{ ok: false, status: number, error: string }>}
  */
 async function verifyTurnstile(request, env, token, expectedAction = 'login') {
   const secret = turnstileSecret(env);
@@ -2272,6 +2410,15 @@ async function verifyTurnstile(request, env, token, expectedAction = 'login') {
   // An explicitly configured IP (or CIDR) is exempt from every challenge, so
   // the owner's own machine is never asked to prove it is a person.
   if (isTurnstileSkippedIp(env, request)) return { ok: true, skipped: true };
+  /*
+   * A browser that solved a challenge on this deployment in the last few
+   * minutes already carries the server's own signed proof. Accept it in place
+   * of the (single-use) token so a failed password or a taken nickname does not
+   * turn one human check into two. This is not "skipped": the per-IP/per-name
+   * throttle below still runs, so the cookie only replaces the challenge, never
+   * the rate limit.
+   */
+  if (await humanCookieValid(request, env)) return { ok: true, skipped: false, fresh: false };
   // The token comes from a client body, so it is bounded and string-checked before
   // it is sent anywhere: a missing, blank, huge or non-string value is a failed
   // challenge, not a network call.
@@ -2346,7 +2493,7 @@ async function verifyTurnstile(request, env, token, expectedAction = 'login') {
       return { ok: false, status: 403, error: '人机验证失败，请重试' };
     }
   }
-  return { ok: true, skipped: false };
+  return { ok: true, skipped: false, fresh: true };
 }
 
 /**
@@ -2588,7 +2735,12 @@ async function handleApi(request, env, url, cors, ctx) {
     if (request.method !== 'GET') return fail('method not allowed', 405);
     // A skipped IP is told there is no widget at all: the owner's own machine
     // never renders a challenge, and never needs one.
-    return json({ ok: true, turnstileSiteKey: isTurnstileSkippedIp(env, request) ? '' : publicTurnstileSiteKey(env) });
+    const turnstileSiteKey = isTurnstileSkippedIp(env, request) ? '' : publicTurnstileSiteKey(env);
+    // humanVerified is the caller's own cookie state, not a secret: the page uses
+    // it to skip the site-open gate when this browser solved a challenge a few
+    // minutes ago. It is false without the matching signature.
+    const humanVerified = await humanCookieValid(request, env);
+    return json({ ok: true, turnstileSiteKey, humanVerified });
   }
   if (url.pathname === '/api/room/open') {
     return withCors(await handleRoomOpen(request, env), cors);
@@ -2674,8 +2826,8 @@ async function handleRegister(request, env) {
   const body = await readJsonBody(request);
   if (!body) return fail('body must be a JSON object', 400);
   const name = accountNameOf(body.name);
-  if (!name) return fail('昵称需为 1-32 个字符且不含控制字符', 400);
-  if (!validAccountPassword(body.password)) return fail('密码需为 6-200 个字符', 400);
+  if (!name) return json({ ok: false, code: 'invalid_input', error: '昵称需为 1-32 个字符且不含控制字符' }, 400);
+  if (!validAccountPassword(body.password)) return json({ ok: false, code: 'invalid_input', error: '密码需为 6-200 个字符' }, 400);
   /* seewo_ accounts are classroom devices only: refuse to create one elsewhere
      before Turnstile costs the caller a challenge. */
   const restricted = seewoDeviceProblem(request, name, body.device);
@@ -2686,12 +2838,12 @@ async function handleRegister(request, env) {
   if (turnstile.ok !== true) return fail(turnstile.error, turnstile.status);
   // One solved challenge must not buy unlimited account creation.
   const limited = await authThrottle(request, env, 'register', name, turnstile);
-  if (limited) return limited;
+  if (limited) return withHumanProof(limited, request, env, turnstile);
   // A new account is signed in like any other: the fresh session installs the
   // keep-signed-in browser cookie (and clears a stale admin cookie, since a new
   // account is never a dashboard admin).
   const response = await callAuth(env, '/auth/account/register', { name, password: body.password });
-  return withLoginCookies(response, request, env);
+  return withHumanProof(await withLoginCookies(response, request, env), request, env, turnstile);
 }
 
 /**
@@ -2712,7 +2864,7 @@ async function handleLogin(request, env) {
   const body = await readJsonBody(request);
   if (!body) return fail('body must be a JSON object', 400);
   const name = accountNameOf(body.name);
-  if (!name || typeof body.password !== 'string') return fail('昵称或密码不对', 401);
+  if (!name || typeof body.password !== 'string') return json({ ok: false, code: 'invalid_input', error: '昵称或密码不对' }, 401);
   /* The seewo_ device gate is checked before Turnstile and before the password:
      a disallowed environment is refused whatever the credentials are. */
   const restricted = seewoDeviceProblem(request, name, body.device);
@@ -2724,9 +2876,9 @@ async function handleLogin(request, env) {
   if (turnstile.ok !== true) return fail(turnstile.error, turnstile.status);
   // A solved challenge buys one attempt, not an unlimited password guess.
   const limited = await authThrottle(request, env, 'login', name, turnstile);
-  if (limited) return limited;
+  if (limited) return withHumanProof(limited, request, env, turnstile);
   const response = await callAuth(env, '/auth/account/login', { name, password: body.password });
-  return withLoginCookies(response, request, env);
+  return withHumanProof(await withLoginCookies(response, request, env), request, env, turnstile);
 }
 
 /**

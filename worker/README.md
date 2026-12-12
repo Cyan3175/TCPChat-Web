@@ -569,7 +569,7 @@ GET    /api/auth/restore  (Cookie: tcpchat_keep)                -> { ok, name, a
 GET    /api/auth/profile  (Bearer account token)                -> { ok, name, admin, avatar, avatarUpdatedAt }
 POST   /api/auth/profile  (Bearer account token) { "avatar": data URL | null | "" }
                                                                 -> { ok, avatar }
-GET    /api/config        (no token, public)                    -> { ok, turnstileSiteKey }
+GET    /api/config        (no token, public)                    -> { ok, turnstileSiteKey, humanVerified }
 POST   /api/room/open     (Bearer account token) { "password": "..." }
                                                                 -> { ok, token, name, admin, room }
 GET    /api/rooms         (Bearer account token)                -> { ok, rooms }
@@ -785,15 +785,18 @@ already-verified keep-signed-in browser without another challenge, and logout,
 room routes, admin routes and the R2/file routes never ask for a token.
 
 The browser gets the widget key from `GET /api/config` (public, token-less,
-`Cache-Control: no-store`): `{ "ok": true, "turnstileSiteKey": "<key>" }`. The key
-is published **only when both halves of the pair are configured** (non-empty after
-trim); otherwise the answer is `{ "ok": true, "turnstileSiteKey": "" }`. That
+`Cache-Control: no-store`): `{ "ok": true, "turnstileSiteKey": "<key>", "humanVerified": <boolean> }`.
+The key is published **only when both halves of the pair are configured**
+(non-empty after trim); otherwise the answer is
+`{ "ok": true, "turnstileSiteKey": "", "humanVerified": false }`. That
 pairing is what keeps a local `wrangler dev` — which inherits
 `TURNSTILE_SITE_KEY` from `wrangler.toml` but has no secret in `.dev.vars` — from
 rendering a real production widget on localhost that cannot solve (the widget only
 runs on its own domain) while the server would skip verification anyway. The
 response contains only that public key; the secret never appears in a response and
 is only ever sent to Cloudflare inside the siteverify request body.
+`humanVerified` is the caller's own cookie state (see
+[One challenge per browser](#one-challenge-per-browser)), not a secret.
 
 | env | kind | meaning |
 | --- | --- | --- |
@@ -828,19 +831,54 @@ deployment out.
 When the secret is set, a request is processed as:
 
 1. the body is validated first (name/password shape), then `turnstileToken` is
-   checked: it must be a non-blank string of at most 2048 characters;
+   checked: it must be a non-blank string of at most 2048 characters — unless the
+   browser already carries a live human-proof cookie (see below), in which case
+   no token is required;
 2. the Worker POSTs `secret`, `response` (the token) and, when the request has
    one, `remoteip` (`CF-Connecting-IP`) to
    `https://challenges.cloudflare.com/turnstile/v0/siteverify` as
    `application/x-www-form-urlencoded`, with a 5 second timeout;
 3. only `success === true` continues to the account object. A refused challenge
-   never creates an account, a session row or a cookie.
+   never creates an account, a session row or a cookie;
+4. a request that really solved a challenge gets the human-proof cookie on the
+   answer, including when the credentials are then refused (wrong password,
+   taken nickname, 429). The next attempt from that browser therefore does not
+   need a second challenge.
 
 | situation | status | body |
 | --- | --- | --- |
-| token missing, blank, non-string, or over 2048 chars | 400 | `{ "ok": false, "error": "请完成人机验证" }` |
+| no human-proof cookie and the token is missing, blank, non-string, or over 2048 chars | 400 | `{ "ok": false, "error": "请完成人机验证" }` |
 | Cloudflare answered `success !== true` | 403 | `{ "ok": false, "error": "人机验证失败，请重试" }` |
 | siteverify unreachable, aborted or unparsable | 503 | `{ "ok": false, "error": "人机验证服务暂时不可用，请重试" }` |
+
+### One challenge per browser
+
+A Turnstile token is single-use and Cloudflare expires it after five minutes. The
+site-open gate and the login card share one token, which is exactly enough for
+the first register/login attempt — but a typo in the password or a taken nickname
+consumes it too, and before this cookie the retry asked for a second human check.
+Users read that as "登录界面需要第二次人机验证".
+
+After a token really passes siteverify, the Worker also sets:
+
+```
+Set-Cookie: tcpchat_human=<expiry-seconds>.<hmac-sha256-hex>; Path=/; HttpOnly; SameSite=Lax; Max-Age=900[; Secure]
+```
+
+The value is signed with `TURNSTILE_SECRET_KEY` (HMAC over
+`tcpchat-human-v1|<expiry>`), so it is stateless and cannot be forged; a missing,
+malformed, expired, too-far-future or wrongly signed value is simply no proof and
+the token is required again. The cookie only replaces the challenge: the per-IP
+and per-name limits in `authThrottle` still run on every cookie-backed attempt,
+and the password comparison still happens. A deployment with no secret never
+issues it. A test-key secret issues it like any other (with a publicly known
+signing key, which is acceptable because the whole challenge is already test-mode
+in that configuration).
+
+`GET /api/config` answers `humanVerified: true` when the request carries a live
+cookie. The client uses that to skip the site-open gate and to keep the login card
+free of a widget for the 15 minutes; `POST /api/auth/login` and
+`POST /api/auth/register` accept the cookie in place of a token.
 
 Failure is logged as Cloudflare's `error-codes` only — never the secret and never
 the token. Cloudflare publishes test keys so local runs need no real widget:

@@ -292,7 +292,10 @@
           body = null
         }
         if (!response.ok || !body || body.ok !== true) {
-          throw new Error((body && body.error) || 'HTTP ' + response.status)
+          const error = new Error((body && body.error) || 'HTTP ' + response.status)
+          error.status = response.status
+          if (body && typeof body.code === 'string') error.code = body.code
+          throw error
         }
         return body
       }
@@ -570,11 +573,18 @@
          The dashboard login is the same account login as the chat gate, so a
          deployment with human verification configured needs a token here too.
          The server verifies it; this only collects it. With no site key (local
-         development) no widget is rendered and the form is exactly as before. */
+         development) no widget is rendered and the form is exactly as before.
+
+         /api/config also says whether this browser already carries the Worker's
+         signed human-proof cookie (solved a challenge in the last few minutes).
+         Then no widget is rendered and a failed password is retried through the
+         cookie, so one human check never turns into two. */
       let turnstileToken = ''
       let turnstileWidget = null
       let turnstileReady = true
       let turnstileExpected = false
+      let turnstileHuman = false
+      let turnstileSiteKey = ''
 
       function resetTurnstile() {
         turnstileToken = ''
@@ -586,27 +596,13 @@
         }
       }
 
-      async function loadTurnstile() {
+      function ensureTurnstileWidget() {
+        if (!turnstileSiteKey || !turnstileReady || turnstileWidget !== null || !window.turnstile) return
         try {
-          const response = await fetch('/api/config', { headers: { Accept: 'application/json' } })
-          const config = response.ok ? await response.json() : null
-          const siteKey = config && typeof config.turnstileSiteKey === 'string' ? config.turnstileSiteKey : ''
-          if (!siteKey) return
-          turnstileExpected = true
-          turnstileReady = await new Promise((resolve) => {
-            if (window.turnstile) return resolve(true)
-            const script = document.createElement('script')
-            script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
-            script.async = true
-            script.onload = () => resolve(Boolean(window.turnstile))
-            script.onerror = () => resolve(false)
-            document.head.append(script)
-          })
-          if (!turnstileReady) return
           const box = $('admin-turnstile')
           box.hidden = false
           turnstileWidget = window.turnstile.render(box, {
-            sitekey: siteKey,
+            sitekey: turnstileSiteKey,
             action: 'login',
             size: 'flexible',
             theme: 'auto',
@@ -621,6 +617,34 @@
             },
           })
         } catch {
+          turnstileWidget = null
+        }
+      }
+
+      async function loadTurnstile() {
+        try {
+          const response = await fetch('/api/config', { headers: { Accept: 'application/json' } })
+          const config = response.ok ? await response.json() : null
+          const siteKey = config && typeof config.turnstileSiteKey === 'string' ? config.turnstileSiteKey : ''
+          if (!siteKey) return
+          turnstileExpected = true
+          turnstileSiteKey = siteKey
+          if (config && config.humanVerified === true) {
+            turnstileHuman = true
+            return
+          }
+          turnstileReady = await new Promise((resolve) => {
+            if (window.turnstile) return resolve(true)
+            const script = document.createElement('script')
+            script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
+            script.async = true
+            script.onload = () => resolve(Boolean(window.turnstile))
+            script.onerror = () => resolve(false)
+            document.head.append(script)
+          })
+          if (!turnstileReady) return
+          ensureTurnstileWidget()
+        } catch {
           /* Leave the form usable; the server's error explains enforcement. */
         }
       }
@@ -633,7 +657,7 @@
           sayLogin('昵称和密码都要填', true)
           return
         }
-        if (turnstileExpected) {
+        if (turnstileExpected && !turnstileHuman) {
           if (!turnstileReady || turnstileWidget === null) {
             sayLogin('人机验证加载失败，请刷新页面重试', true)
             return
@@ -654,7 +678,11 @@
             headers: {},
           })
           if (!account.admin) {
-            resetTurnstile()
+            /* Credentials were right (so the challenge passed and its cookie is
+               installed); the account is simply not an operator. No reason for
+               another human check. */
+            turnstileHuman = true
+            turnstileToken = ''
             sayLogin('这个账号不是管理员', true)
             return
           }
@@ -665,8 +693,23 @@
           sayLogin('')
           await load()
         } catch (err) {
-          resetTurnstile()
-          sayLogin(err.message, true)
+          const message = err && err.message ? err.message : '登录失败'
+          const status = Number(err && err.status) || 0
+          if (/人机验证/.test(message)) {
+            /* The challenge itself failed or expired: one fresh widget. A page
+               that trusted the human cookie never fetched the script, so load
+               it now instead of leaving the form unable to render a widget. */
+            turnstileHuman = false
+            resetTurnstile()
+            if (window.turnstile) ensureTurnstileWidget()
+            else void loadTurnstile()
+          } else if (status >= 400 && err.code !== 'seewo_device' && err.code !== 'invalid_input') {
+            /* The password/account step failed after siteverify passed; the
+               human-proof cookie covers the retry. */
+            turnstileHuman = true
+            turnstileToken = ''
+          }
+          sayLogin(message, true)
         } finally {
           $('signin').disabled = false
         }
