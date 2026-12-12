@@ -5123,6 +5123,27 @@ async function migrationAllMessages(env, room) {
   return null;
 }
 
+/** Attachment path -> number of source messages that reference it. */
+async function migrationAttachments(env, room) {
+  const messages = await migrationAllMessages(env, room);
+  if (!messages) return null;
+  const map = new Map();
+  for (const row of messages) {
+    let payload = null;
+    try {
+      payload = JSON.parse(row.payload);
+    } catch {
+      payload = null;
+    }
+    const path = payload && payload.attach && typeof payload.attach.path === 'string'
+      ? payload.attach.path
+      : '';
+    if (!path) continue;
+    map.set(path, (map.get(path) || 0) + 1);
+  }
+  return map;
+}
+
 /**
  * POST /api/_migrate-j29 { mode }: the one-time operator migration.
  *
@@ -5165,6 +5186,8 @@ async function handleMigrateJ29(request, env) {
     }
     const sourceMessages = await migrationAllMessages(env, source.room);
     if (!sourceMessages) return json({ ok: false, code: 'messages_unreadable' }, 500);
+    const attachments = await migrationAttachments(env, source.room);
+    if (!attachments) return json({ ok: false, code: 'attachments_unreadable' }, 500);
     const sourceNames = new Set(sourceFiles.files.map((file) => file.name));
     const targetNames = new Set(targetFiles.files.map((file) => file.name));
     const collisions = [];
@@ -5174,21 +5197,19 @@ async function handleMigrateJ29(request, env) {
         collisions.push(file.name);
       }
     }
-    const missingAttachments = new Set();
-    let attachments = 0;
-    for (const row of sourceMessages) {
-      let payload = null;
-      try {
-        payload = JSON.parse(row.payload);
-      } catch {
-        payload = null;
-      }
-      const path = payload && payload.attach && typeof payload.attach.path === 'string'
-        ? payload.attach.path
-        : '';
-      if (!path) continue;
-      attachments += 1;
-      if (!sourceNames.has(path)) missingAttachments.add(path);
+    const missingAttachments = [];
+    let attachmentMessages = 0;
+    for (const [path, refs] of attachments) {
+      attachmentMessages += refs;
+      if (sourceNames.has(path)) continue;
+      let object = null;
+      if (env.FILES) object = await env.FILES.head(source.room + '/' + path);
+      missingAttachments.push({
+        name: path,
+        refs,
+        size: object ? Number(object.size) || 0 : 0,
+        sourceObject: Boolean(object),
+      });
     }
     return json({
       ok: true,
@@ -5207,17 +5228,14 @@ async function handleMigrateJ29(request, env) {
         files: targetFiles.files.length,
       },
       sourceMessages: sourceMessages.length,
-      attachmentMessages: attachments,
+      attachmentMessages,
       collisions,
-      missingAttachments: [...missingAttachments],
+      missingAttachments,
     });
   }
 
   if (mode === 'files') {
     if (!env.FILES) return json({ ok: false, code: 'files_binding_missing' }, 500);
-    if (sourceFiles.files.length === 0) {
-      return json({ ok: true, done: true, moved: 0, remaining: 0 });
-    }
     const wantedLimit = Number(body.fileLimit);
     const fileLimit = Number.isSafeInteger(wantedLimit) && wantedLimit > 0 ? Math.min(wantedLimit, 5) : 2;
     const maxBytes = 60 * 1024 * 1024;
@@ -5276,12 +5294,82 @@ async function handleMigrateJ29(request, env) {
       bytes += size;
     }
     const after = await migrationRoomFiles(env, source.room);
+    if (!after) return json({ ok: false, code: 'source_files_unreadable' }, 500);
+    if (after.files.length > 0) {
+      return json({ ok: true, moved, missing, warnings, remaining: after.files.length });
+    }
+
+    /* All ledger-backed files moved. An attachment whose ledger row was already
+       lost may still have bytes in R2; adopt those into the target so no file
+       silently disappears with the source room. */
+    const attachments = await migrationAttachments(env, source.room);
+    if (!attachments) return json({ ok: false, code: 'attachments_unreadable' }, 500);
+    const targetNow = await migrationRoomFiles(env, target.room);
+    if (!targetNow) return json({ ok: false, code: 'target_files_unreadable' }, 500);
+    const targetNames = new Set(targetNow.files.map((file) => file.name));
+    const adopted = [];
+    const unrecoverable = [];
+    let adoptRemaining = 0;
+    for (const [path, refs] of attachments) {
+      if (targetNames.has(path)) continue;
+      if (adopted.length >= fileLimit) {
+        const head = await env.FILES.head(source.room + '/' + path);
+        if (head) adoptRemaining += 1;
+        else unrecoverable.push(path);
+        continue;
+      }
+      const targetHead = await env.FILES.head(target.room + '/' + path);
+      if (targetHead) {
+        unrecoverable.push(path);
+        continue;
+      }
+      const head = await env.FILES.head(source.room + '/' + path);
+      if (!head) {
+        unrecoverable.push(path);
+        continue;
+      }
+      const object = await env.FILES.get(source.room + '/' + path);
+      if (!object) {
+        unrecoverable.push(path);
+        continue;
+      }
+      try {
+        await env.FILES.put(target.room + '/' + path, object.body, {
+          httpMetadata: object.httpMetadata,
+          customMetadata: object.customMetadata,
+        });
+      } catch (err) {
+        return json({ ok: false, code: 'r2_adopt_copy_failed', file: path, error: String(err) }, 500);
+      }
+      const adoptedRow = await readInternalJson(await callIndex(env, '/index/files/adopt', {
+        room: target.room,
+        name: path,
+        size: Number(head.size) || 0,
+        contentType: contentTypeFor(path),
+        refs,
+      }));
+      if (!adoptedRow || adoptedRow.ok !== true) {
+        try { await env.FILES.delete(target.room + '/' + path); } catch { /* best effort */ }
+        return json({ ok: false, code: 'ledger_adopt_failed', file: path, ledger: adoptedRow }, 500);
+      }
+      try {
+        await env.FILES.delete(source.room + '/' + path);
+      } catch {
+        warnings.push({ file: path, warning: 'source_delete_failed' });
+      }
+      adopted.push(path);
+      targetNames.add(path);
+    }
     return json({
       ok: true,
       moved,
       missing,
       warnings,
-      remaining: after ? after.files.length : -1,
+      remaining: 0,
+      adopted,
+      adoptRemaining,
+      unrecoverable,
+      done: adoptRemaining === 0,
     });
   }
 
@@ -5353,6 +5441,31 @@ async function handleMigrateJ29(request, env) {
     if (missing.length > 0) {
       return json({ ok: false, code: 'messages_missing', checked, missing: missing.slice(0, 50) }, 409);
     }
+    /* 2b. Every attachment path referenced by a copied message must resolve to a
+       target file (ledger row and, for the ordinary path, an R2 object). An
+       attachment whose bytes were already gone in the source can only be
+       accepted with an explicit allowMissingFiles flag; the finish answer lists
+       them so the operator sees what was unrecoverable. */
+    const attachments = await migrationAttachments(env, source.room);
+    if (!attachments) return json({ ok: false, code: 'attachments_unreadable' }, 500);
+    const targetFilesNow = await migrationRoomFiles(env, target.room);
+    if (!targetFilesNow || targetFilesNow.truncated) {
+      return json({ ok: false, code: 'target_files_unreadable' }, 500);
+    }
+    const targetFileNames = new Set(targetFilesNow.files.map((file) => file.name));
+    const missingAttachments = [];
+    for (const path of attachments.keys()) {
+      if (targetFileNames.has(path)) continue;
+      missingAttachments.push(path);
+    }
+    if (missingAttachments.length > 0 && body.allowMissingFiles !== true) {
+      return json({
+        ok: false,
+        code: 'attachments_missing',
+        attachmentMessages: attachments.size,
+        missingAttachments,
+      }, 409);
+    }
     /* 3. Every source member must be on BIG群's membership list. Do not stamp a
        join watermark: the imported messages were appended after their existing
        BIG群 watermark and must stay visible to them. */
@@ -5384,6 +5497,7 @@ async function handleMigrateJ29(request, env) {
         messages: checked,
         members: sourceMembers.length,
         addedMembers,
+        allowedMissingAttachments: missingAttachments,
       });
     }
     /* 4. All verified: dissolve J29. Its own objects are gone (the files moved),
@@ -5398,6 +5512,7 @@ async function handleMigrateJ29(request, env) {
       movedMessages: checked,
       members: sourceMembers.length,
       addedMembers,
+      allowedMissingAttachments: missingAttachments,
       dissolved: true,
     });
   }
@@ -8253,6 +8368,10 @@ export class Room {
       if (request.method !== 'POST') return fail('method not allowed', 405);
       return await this._indexFilesMove(request);
     }
+    if (url.pathname === '/index/files/adopt') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexFilesAdopt(request);
+    }
     if (url.pathname === '/index/files/stats') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
       return await this._indexFilesStats(request);
@@ -9358,6 +9477,46 @@ export class Room {
       status: String(row.status),
     }));
     return json({ ok: true, files, count: files.length, truncated });
+  }
+
+  /**
+   * /index/files/adopt: register bytes that already exist in R2 as a live file
+   * of a room, without going through the upload reservation flow.
+   *
+   * Used only by the one-time migration to rescue an attachment whose ledger row
+   * was already lost (an orphan object) before the source room is dissolved.
+   * The bytes are now counted in the target room, so storage is increased by the
+   * size; an existing target row is answered as existing rather than overwritten.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _indexFilesAdopt(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    if (!isRoomId(body.room) || !isSafeKey(body.name)) return json({ ok: false, code: 'invalid' });
+    const size = Number(body.size);
+    if (!Number.isSafeInteger(size) || size < 0 || size > MAX_UPLOAD_BYTES) {
+      return json({ ok: false, code: 'invalid' });
+    }
+    const key = body.room + '/' + body.name;
+    const existing = [...this.sql.exec('SELECT status FROM files WHERE key = ?', key)];
+    if (existing.length > 0) return json({ ok: true, existing: true, status: String(existing[0].status) });
+    const refs = Number(body.refs);
+    this.sql.exec(
+      'INSERT INTO files (key, room, name, size, content_type, uploader, created_at, status, last_access_at, sha256, refs) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?, \'live\', NULL, NULL, ?)',
+      key,
+      body.room,
+      body.name,
+      size,
+      typeof body.contentType === 'string' ? body.contentType.slice(0, 200) : '',
+      typeof body.uploader === 'string' ? body.uploader.slice(0, 200) : '',
+      new Date().toISOString(),
+      Number.isSafeInteger(refs) && refs > 0 ? refs : 1,
+    );
+    this.sql.exec('UPDATE file_usage SET storage_bytes = storage_bytes + ? WHERE id = 1', size);
+    return json({ ok: true, existing: false });
   }
 
   /**
