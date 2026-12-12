@@ -10223,7 +10223,9 @@ export class Room {
    * @returns {Promise<Response>}
    */
   async _internalImportMessages(request) {
-    const body = await readJsonBody(request);
+    /* A migration batch is measured in megabytes, far above the 16 KB auth-body
+       cap readJsonBody uses; this private route reads under its own cap. */
+    const body = await readJsonBodyCapped(request, 8 * 1024 * 1024);
     if (!body) return fail('body must be a JSON object', 400);
     const list = Array.isArray(body.messages) ? body.messages.slice(0, 200) : [];
     let imported = 0;
@@ -10285,7 +10287,7 @@ export class Room {
    * @returns {Promise<Response>}
    */
   async _internalHasMessages(request) {
-    const body = await readJsonBody(request);
+    const body = await readJsonBodyCapped(request, 1024 * 1024);
     if (!body) return fail('body must be a JSON object', 400);
     const names = Array.isArray(body.remoteNames)
       ? body.remoteNames.filter((name) => typeof name === 'string' && name.length > 0 && name.length <= 200)
