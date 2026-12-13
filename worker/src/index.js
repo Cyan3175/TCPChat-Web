@@ -9666,6 +9666,21 @@ export class Room {
     );
   }
 
+  /** Recompute the sidebar time after a delete or clear, when the newest
+   *  message may no longer be the one the index still points at. */
+  _noteLastMessage() {
+    const instance = this.ctx && this.ctx.id ? String(this.ctx.id.name || '') : '';
+    const room = instance.startsWith('room:') ? instance.slice('room:'.length) : '';
+    if (!isRoomId(room) || !this.ctx || typeof this.ctx.waitUntil !== 'function') return;
+    const rows = [...this.sql.exec('SELECT time FROM messages ORDER BY time DESC LIMIT 1')];
+    const at = rows.length > 0 && rows[0].time != null ? String(rows[0].time) : null;
+    this.ctx.waitUntil(
+      callIndex(this.env, '/index/activity', { room, at, set: true })
+        .then((response) => response.text())
+        .catch(() => {}),
+    );
+  }
+
   /** POST /api/messages */
   async _add(request) {
     // The Worker has already checked the session and attached the identity;
@@ -9767,6 +9782,7 @@ export class Room {
     const removed = this._count();
     this.sql.exec('DELETE FROM messages');
     this.sql.exec('DELETE FROM deleted');
+    this._noteLastMessage();
     this._broadcast({ type: 'messages-reset' });
     return removed;
   }
@@ -9835,6 +9851,7 @@ export class Room {
       remoteName,
       new Date().toISOString(),
     );
+    this._noteLastMessage();
     this._broadcast({ type: 'message-removed', remoteName });
     // Best effort, and after the tombstone on purpose: the withdrawal is already
     // durable, so a bucket hiccup must not turn it into a failure the client
