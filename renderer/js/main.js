@@ -47,6 +47,7 @@ import {
 } from './search.js'
 import { configureSettings, openSettings } from './settings-ui.js'
 import { closeMenu, isMenuOpen, showToast } from './overlays.js'
+import { installControlMotion } from './control-motion.js'
 
 /**
  * Zoom bounds. Mirrored from the main process (which clamps persisted values)
@@ -1191,6 +1192,7 @@ async function boot() {
   initResizeHandles()
   initShortcuts()
   initContentInteractions()
+  installControlMotion()
 
   subscribe()
 

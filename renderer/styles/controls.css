@@ -197,6 +197,7 @@ html[data-ui='site'] :is(
     .file-card,
     .bg-recent-item,
     .web-room-joinmode-option,
+    .switch,
     .md .code-block .banner .copy,
     .md .box > .box-title
   ) {
@@ -225,7 +226,8 @@ html[data-ui='site'] :is(
     .voice .play,
     .file-card,
     .bg-recent-item,
-    .web-room-joinmode-option
+    .web-room-joinmode-option,
+    .switch
   ) {
   position: relative;
 }
@@ -252,13 +254,14 @@ html[data-ui='site'] :is(
     .file-card,
     .bg-recent-item,
     .web-room-joinmode-option,
+    .switch,
     .md .code-block .banner .copy,
     .md .box > .box-title
   )::after {
   content: '';
   position: absolute;
-  top: 50%;
-  left: 50%;
+  top: var(--ctrl-origin-y, 50%);
+  left: var(--ctrl-origin-x, 50%);
   width: 150%;
   aspect-ratio: 1;
   border-radius: 50%;
@@ -289,10 +292,10 @@ html[data-ui='site'] :is(
       .menu-item,
       .mention-item,
       .searchbar .nav,
-      .attach-video,
       .file-card,
       .bg-recent-item,
       .web-room-joinmode-option,
+      .switch,
       .md .code-block .banner .copy,
       .md .box > .box-title
     ):hover:not(:disabled):not([aria-disabled='true'])::after {
@@ -300,6 +303,45 @@ html[data-ui='site'] :is(
     transform: translate(-50%, -50%) scale(1);
     transition: transform 0.36s ease-out, opacity 0.1s ease;
   }
+}
+
+/* Touch has no :hover, so a held control marks itself while the finger is
+   down; the disc stays at the touched point instead of appearing in the
+   centre. The same rule also lets a mouse press re-origin the disc. */
+html[data-ui='site'] :is(
+    .btn,
+    button:not(.switch input),
+    [role='button'],
+    .room-item,
+    .friend-item,
+    .room-add,
+    .room-sidebar-close,
+    .room-item-del,
+    .room-signout,
+    .room-account-action,
+    .room-join-request,
+    .emoji-back,
+    .emoji-tab,
+    .emoji-item,
+    .menu-item,
+    .mention-item,
+    .searchbar .nav,
+    .voice .play,
+    .file-card,
+    .bg-recent-item,
+    .web-room-joinmode-option,
+    .web-manage-joinmode-option,
+    .switch,
+    .load-older,
+    .toast-cancel,
+    .attach-menu-btn,
+    .md .code-block .banner .copy,
+    .md .box > .box-title,
+    .titlebar-menu
+  ).is-pressing:not(:disabled):not([aria-disabled='true'])::after {
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1);
+  transition: transform 0.36s ease-out, opacity 0.1s ease;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1033,6 +1075,96 @@ html[data-ui='site'] .md .box > .box-title {
 html[data-ui='site'] .md .code-block .banner .copy:hover,
 html[data-ui='site'] .md .box > .box-title:hover {
   background: transparent;
+}
+
+/*
+ * Native form controls and media cannot render the generated disc: <input>,
+ * <select>, <img> and <video> are replaced/leaf elements. They still get the
+ * same pointer-origin motion as a small scale, so "every control animates" has
+ * no exceptions. The origin is the actual touched point, set by
+ * renderer/js/control-motion.js.
+ */
+html[data-ui='site'] :is(
+    input:not([type='radio']):not([type='checkbox']),
+    select,
+    textarea:not(.composer-input),
+    .slider,
+    .attach-image,
+    .attach-video,
+    .composer-row,
+    .web-video-stage.is-minimized
+  ) {
+  transform-origin: var(--ctrl-origin-x, 50%) var(--ctrl-origin-y, 50%);
+  --ctrl-scale-hover: 1.02;
+  --ctrl-scale-press: 1.035;
+}
+
+html[data-ui='site'] :is(input:not([type='radio']):not([type='checkbox']), select, textarea:not(.composer-input)) {
+  transition: transform 0.18s ease-out, background-color 0.2s ease, border-color 0.2s ease;
+}
+
+html[data-ui='site'] .slider,
+html[data-ui='site'] .attach-image,
+html[data-ui='site'] .attach-video,
+html[data-ui='site'] .web-video-stage.is-minimized {
+  transition: transform 0.2s ease-out;
+}
+
+html[data-ui='site'] .composer-row {
+  /* The card is nearly the full column width; a large scale would poke out of
+     the viewport, so it gets the same gesture with a smaller amplitude. */
+  --ctrl-scale-hover: 1.006;
+  --ctrl-scale-press: 1.012;
+  transition: transform 0.2s ease-out, background-color 0.2s ease, border-color 0.2s ease;
+}
+
+@media (hover: hover) {
+  html[data-ui='site'] :is(
+      input:not([type='radio']):not([type='checkbox']),
+      select,
+      textarea:not(.composer-input),
+      .slider,
+      .attach-image
+    ):not(:disabled):hover {
+    transform: scale(var(--ctrl-scale-hover));
+  }
+}
+
+html[data-ui='site'] :is(
+    input:not([type='radio']):not([type='checkbox']),
+    select,
+    textarea:not(.composer-input),
+    .slider,
+    .attach-image,
+    .attach-video,
+    .composer-row,
+    .web-video-stage.is-minimized
+  ).is-pressing:not(:disabled) {
+  transform: scale(var(--ctrl-scale-press));
+}
+
+/* The composer sits at the bottom of the chat column. Its side margins and the
+   strip under the rounded card must show the chat canvas, not a separate
+   footer fill, so the card reads as floating over the conversation. */
+html[data-ui='site'] .chat-pane {
+  background-color: var(--surface-canvas);
+  background-image: var(--site-hero-wash);
+  background-repeat: no-repeat;
+  background-size: 100% min(100vh, 1020px);
+}
+
+html[data-ui='site'] .chat-pane .msg-list {
+  background: transparent;
+}
+
+/* A long press on a message must reach the app's own menu, not iOS's callout
+   or the browser's text-selection menu. Desktop keeps normal text selection. */
+@media (hover: none), (pointer: coarse) {
+  html[data-ui='site'] :is(.msg, .msg .bubble, .msg .md) {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
 }
 
 /* Controls whose old styles lived inline in the renderer. */
