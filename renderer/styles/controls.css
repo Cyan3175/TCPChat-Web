@@ -338,7 +338,7 @@ html[data-ui='site'] :is(
     .md .code-block .banner .copy,
     .md .box > .box-title,
     .titlebar-menu
-  ).is-pressing:not(:disabled):not([aria-disabled='true'])::after {
+  ):is(.is-pressing, .is-sweeping):not(:disabled):not([aria-disabled='true'])::after {
   opacity: 1;
   transform: translate(-50%, -50%) scale(1);
   transition: transform 0.36s ease-out, opacity 0.1s ease;
@@ -368,7 +368,7 @@ html[data-ui='site'] .btn {
   cursor: pointer;
   backdrop-filter: blur(var(--site-blur-glass));
   -webkit-backdrop-filter: blur(var(--site-blur-glass));
-  transition: border-color 0.35s ease, color 0.2s ease;
+  transition: border-color 0.35s ease, color 0.36s ease-out;
   --ctl-hover-fill: var(--ctl-secondary-hover-fill);
 }
 
@@ -766,6 +766,13 @@ html[data-ui='site'] .room-member .btn-danger {
   --ctl-hover-fill: var(--ctl-danger-bg);
 }
 
+/* The disc fills red at the same time as the label turns white: the colour
+   transition runs with the 360ms expansion instead of flipping at once and
+   leaving red-on-red for the rest of the animation. */
+html[data-ui='site'] .room-member .btn-danger:hover {
+  color: var(--ctl-danger-text);
+}
+
 html[data-ui='site'] .web-manage-joinmode {
   gap: var(--ctl-gap);
 }
@@ -869,6 +876,7 @@ html[data-ui='site'] .room-item-del {
   border-radius: var(--ctl-radius-pill);
   background: transparent;
   color: var(--site-text-description);
+  transition: color 0.36s ease-out;
   --ctl-hover-fill: var(--ctl-danger-bg);
 }
 
@@ -976,6 +984,7 @@ html[data-ui='site'] .menu-item {
   font-size: var(--ctl-font);
   font-weight: var(--ctl-weight);
   line-height: var(--ctl-line);
+  transition: color 0.36s ease-out;
   --ctl-hover-fill: var(--ctl-ghost-hover-fill);
 }
 

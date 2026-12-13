@@ -66,6 +66,12 @@ const MESSAGE_SELECTOR = '.msg, .msg-day, .load-older'
 
 let installed = false
 const pressed = new Set()
+const sweeps = new WeakMap()
+
+/* A quick pass over a control starts the 360ms disc but releases :hover before
+   the disc has any visible area. Keep the disc on for one expansion even after
+   the pointer has moved on, then let the normal reverse transition run. */
+const SWEEP_HOLD_MS = 380
 
 function forbidden(control) {
   if (!control) return true
@@ -88,6 +94,17 @@ function setOrigin(control, event) {
   const y = ((event.clientY - rect.top) / rect.height) * 100
   control.style.setProperty('--ctrl-origin-x', Math.max(0, Math.min(100, x)).toFixed(2) + '%')
   control.style.setProperty('--ctrl-origin-y', Math.max(0, Math.min(100, y)).toFixed(2) + '%')
+}
+
+function startSweep(control) {
+  const previous = sweeps.get(control)
+  if (previous) clearTimeout(previous)
+  control.classList.add('is-sweeping')
+  const timer = setTimeout(() => {
+    control.classList.remove('is-sweeping')
+    sweeps.delete(control)
+  }, SWEEP_HOLD_MS)
+  sweeps.set(control, timer)
 }
 
 function releaseAll() {
@@ -113,6 +130,7 @@ export function installControlMotion() {
       if (!control) return
       if (event.relatedTarget instanceof Node && control.contains(event.relatedTarget)) return
       setOrigin(control, event)
+      if (control.matches(DISC_SELECTOR)) startSweep(control)
     },
     { capture: true, passive: true },
   )

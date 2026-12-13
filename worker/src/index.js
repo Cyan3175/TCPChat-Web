@@ -2789,6 +2789,15 @@ async function handleApi(request, env, url, cors, ctx) {
     const humanVerified = await humanCookieValid(request, env);
     return json({ ok: true, turnstileSiteKey, humanVerified });
   }
+  /* Temporary deploy-time repair: rewrite every room's sidebar time from its
+     own newest stored message. Removed after the one production run. */
+  if (url.pathname === '/api/_sync-room-times') {
+    if (request.method !== 'POST') return fail('unknown endpoint', 404);
+    const token = bearerToken(request);
+    const secret = typeof env.ADMIN_PASSWORD === 'string' ? env.ADMIN_PASSWORD : '';
+    if (!secret || !token || token !== secret) return fail('unknown endpoint', 404);
+    return await syncRoomTimes(env);
+  }
   if (url.pathname === '/api/room/open') {
     return withCors(await handleRoomOpen(request, env), cors);
   }
@@ -3404,7 +3413,7 @@ async function handleRoomNameCheck(request, env) {
 }
 
 /**
- * GET /api/rooms: the rooms this account may open, newest activity first.
+ * GET /api/rooms: the rooms this account may open, last message/file first.
  *
  * Two sources are joined here, and neither is authoritative for both halves: the
  * account object knows which rooms the account added, and the index knows which
@@ -3474,7 +3483,7 @@ async function handleRoomList(env, token) {
       title: typeof entry.title === 'string' ? entry.title : '',
       createdAt: String(entry.createdAt ?? ''),
       lastSeen: String(entry.lastSeen ?? ''),
-      lastActivity: String(entry.lastActivity || entry.lastSeen || ''),
+      lastActivity: String(entry.lastActivity || ''),
       joinedAt: String(membership.joinedAt ?? ''),
       owner: ownerNameOf(entry),
       isOwner,
@@ -3486,11 +3495,70 @@ async function handleRoomList(env, token) {
       pendingJoinRequests: canManage ? Number(entry.pending) || 0 : 0,
     });
   }
+  /* Order is the room's last message/file time only. Opening or managing a
+     room, and being on BIG群's list, change nothing: BIG群 takes the same
+     position as every other room. */
   rooms.sort((left, right) =>
-    Number(right.reserved) - Number(left.reserved)
-      || String(right.lastActivity).localeCompare(String(left.lastActivity))
+    String(right.lastActivity).localeCompare(String(left.lastActivity))
       || String(left.room).localeCompare(String(right.room)));
   return json({ ok: true, rooms });
+}
+
+/**
+ * Temporary repair used once for the switch to message-only sidebar times.
+ *
+ * The old last_activity also moved on renames, membership and join-request
+ * changes; this rewrites each room row to the room object's own newest message
+ * time (or null for an empty room). It is token-gated by the deployment admin
+ * password and is removed from the source after the run.
+ *
+ * @param {Record<string, any>} env
+ * @returns {Promise<Response>}
+ */
+async function syncRoomTimes(env) {
+  const indexed = await readInternalJson(await getInternal(indexStub(env), '/index/rooms'));
+  if (!indexed || indexed.ok !== true || !Array.isArray(indexed.rooms)) {
+    return fail('index unavailable', 500);
+  }
+  const results = [];
+  for (const entry of indexed.rooms) {
+    if (!entry || !isRoomId(entry.room)) continue;
+    let stats = null;
+    try {
+      stats = await readInternalJson(
+        await roomStub(env, entry.room).fetch('https://room/internal/stats', { method: 'GET' }),
+      );
+    } catch {
+      stats = null;
+    }
+    const at = stats && stats.ok === true && typeof stats.lastTime === 'string' && stats.lastTime !== ''
+      ? stats.lastTime
+      : null;
+    const updated = await readInternalJson(await callIndex(env, '/index/activity', {
+      room: entry.room,
+      at,
+      set: true,
+    }));
+    const after = await readInternalJson(
+      await getInternal(indexStub(env), '/index/get?room=' + encodeURIComponent(entry.room)),
+    );
+    const stored = after && after.ok === true && after.room
+      ? after.room.lastActivity
+      : undefined;
+    results.push({
+      room: entry.room,
+      at,
+      updated: Boolean(updated && updated.ok === true),
+      stored: stored === undefined ? null : stored,
+      matched: stored === at,
+    });
+  }
+  return json({
+    ok: true,
+    rooms: results.length,
+    updated: results.filter((row) => row.updated).length,
+    results,
+  });
 }
 
 /**
@@ -4140,7 +4208,6 @@ async function handleRoomMemberRemove(request, env, identity) {
   if (removed.removed !== true) return fail('该成员不在这个房间里', 404);
 
   await revokeMemberSessions(env, identity.room, name);
-  await recordRoomActivity(env, identity.room);
   return json({ ok: true });
 }
 
@@ -4260,7 +4327,6 @@ async function handleRoomJoinRequestDecide(request, env, identity) {
     if (decided.code === 'not_found') return fail('申请不存在', 404);
     return fail('服务器开小差了，请重试', 500);
   }
-  await recordRoomActivity(env, identity.room);
   return json({ ok: true, name, approved: body.approve, request: decided.request || null });
 }
 
@@ -4373,7 +4439,6 @@ async function handleRoomMemberAdd(request, env, identity) {
       return fail('服务器开小差了，请重试', 500);
     }
   }
-  await recordRoomActivity(env, identity.room);
   return json({
     ok: true,
     name: addedName,
@@ -4781,7 +4846,6 @@ async function handleAdminMemberRemove(request, env) {
   if (removed.removed !== true) return fail('该成员不在这个房间里', 404);
 
   await revokeMemberSessions(env, room, name);
-  await recordRoomActivity(env, room);
   return json({ ok: true });
 }
 
@@ -4995,31 +5059,11 @@ async function ensureBigRoom(env) {
     title: BIG_ROOM_TITLE,
     createdAt: now,
     lastSeen: now,
-    lastActivity: now,
+    lastActivity: null,
     creator: null,
     reserved: true,
     joinMode: 'free',
   };
-}
-
-/**
- * Note one room's last real change in the index.
- *
- * The room object notes its own messages through its Durable Object binding;
- * the Worker calls this for renames, membership changes and join-mode changes.
- * A failure is logged nowhere: the sidebar time is bookkeeping, not data.
- *
- * @param {Record<string, any>} env
- * @param {string} room
- * @returns {Promise<void>}
- */
-async function recordRoomActivity(env, room) {
-  if (!isRoomId(room)) return;
-  try {
-    await callIndex(env, '/index/activity', { room, at: new Date().toISOString() });
-  } catch {
-    /* the previous timestamp stays; the next change updates it */
-  }
 }
 
 /**
@@ -6411,10 +6455,10 @@ export class Room {
         created_at TEXT NOT NULL,
         last_seen TEXT NOT NULL
       )`);
-    // last_activity is the room's last real change (a message, a rename, a
-    // membership or join-mode change). last_seen stays "when somebody last
-    // opened it" for the dashboard; the sidebar shows last_activity. Both are
-    // ISO strings, so a lexicographic max is a time max.
+    // last_activity is the time of the room's last message or file. Opening,
+    // renaming or managing the room does not touch it. last_seen is the
+    // dashboard's "when somebody last opened it". Both are ISO strings, so a
+    // lexicographic max is a time max.
     try {
       this.sql.exec('ALTER TABLE rooms ADD COLUMN last_activity TEXT');
     } catch {
@@ -8000,7 +8044,7 @@ export class Room {
       body.room,
       at,
       at,
-      at,
+      null,
       title,
       creator,
       body.joinMode === 'approval' ? 'approval' : 'free',
@@ -8016,12 +8060,11 @@ export class Room {
   }
 
   /**
-   * /index/activity: note the room's last real change.
+   * /index/activity: note the room's last message/file time.
    *
-   * Opens and joins only move last_seen; this column is the room's own activity
-   * (a message, a rename, a membership or join-mode change) and is what the
-   * sidebar shows and sorts by. A later timestamp wins; an out-of-order or
-   * duplicate note never moves the time backwards.
+   * This is the only writer of the sidebar time. Opens, joins, renames,
+   * membership and join-mode changes leave it alone. A later timestamp wins; an
+   * out-of-order or duplicate note never moves the time backwards.
    *
    * @param {Request} request
    * @returns {Promise<Response>}
@@ -8030,9 +8073,15 @@ export class Room {
     const body = await readJsonBody(request);
     if (!body) return fail('body must be a JSON object', 400);
     if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
-    const at = typeof body.at === 'string' && !Number.isNaN(Date.parse(body.at))
+    const exact = body.set === true;
+    const supplied = typeof body.at === 'string' && !Number.isNaN(Date.parse(body.at))
       ? body.at
-      : new Date().toISOString();
+      : null;
+    if (exact) {
+      this.sql.exec('UPDATE rooms SET last_activity = ? WHERE room = ?', supplied, body.room);
+      return json({ ok: true });
+    }
+    const at = supplied || new Date().toISOString();
     this.sql.exec(
       'UPDATE rooms SET last_activity = CASE WHEN last_activity IS NULL OR last_activity < ? ' +
         'THEN ? ELSE last_activity END WHERE room = ?',
@@ -8086,14 +8135,6 @@ export class Room {
       return json({ ok: false, error: '系统群「BIG群」不能修改密码' });
     }
     this.sql.exec('UPDATE rooms SET join_hash = ? WHERE room = ?', body.joinHash, body.room);
-    const at = new Date().toISOString();
-    this.sql.exec(
-      'UPDATE rooms SET last_activity = CASE WHEN last_activity IS NULL OR last_activity < ? ' +
-        'THEN ? ELSE last_activity END WHERE room = ?',
-      at,
-      at,
-      body.room,
-    );
     return json({ ok: true, updated: true });
   }
 
@@ -8123,7 +8164,7 @@ export class Room {
   }
 
   /**
-   * /index/rooms: every indexed room, newest activity first.
+   * /index/rooms: every indexed room, last message/file time first.
    *
    * The Worker fans out for counts after this; the index holds no message
    * state, so this is only the membership list, its two timestamps and the
@@ -8137,7 +8178,7 @@ export class Room {
     const rows = [...this.sql.exec(
       'SELECT r.room, r.created_at, r.last_seen, r.last_activity, r.title, r.creator, r.reserved, ' +
         '(SELECT COUNT(*) FROM join_requests j WHERE j.room = r.room AND j.state = \'pending\') AS pending ' +
-        'FROM rooms r ORDER BY COALESCE(r.last_activity, r.last_seen) DESC, r.room ASC',
+        'FROM rooms r ORDER BY r.last_activity DESC, r.room ASC',
     )];
     return json({
       ok: true,
@@ -8299,14 +8340,6 @@ export class Room {
       return json({ ok: false, error: '房间名称已被使用，请换一个名称' });
     }
     this.sql.exec('UPDATE rooms SET title = ? WHERE room = ?', checked.title, body.room);
-    const at = new Date().toISOString();
-    this.sql.exec(
-      'UPDATE rooms SET last_activity = CASE WHEN last_activity IS NULL OR last_activity < ? ' +
-        'THEN ? ELSE last_activity END WHERE room = ?',
-      at,
-      at,
-      body.room,
-    );
     return json({ ok: true, updated: true });
   }
 
@@ -8332,14 +8365,6 @@ export class Room {
     this.sql.exec('UPDATE rooms SET join_mode = ? WHERE room = ?', body.mode, body.room);
     const rows = [...this.sql.exec('SELECT join_mode FROM rooms WHERE room = ?', body.room)];
     if (rows.length === 0) return json({ ok: true, updated: false, joinMode: 'free' });
-    const at = new Date().toISOString();
-    this.sql.exec(
-      'UPDATE rooms SET last_activity = CASE WHEN last_activity IS NULL OR last_activity < ? ' +
-        'THEN ? ELSE last_activity END WHERE room = ?',
-      at,
-      at,
-      body.room,
-    );
     return json({ ok: true, updated: true, joinMode: String(rows[0].join_mode) === 'approval' ? 'approval' : 'free' });
   }
 
@@ -8389,15 +8414,6 @@ export class Room {
       body.room,
       name,
       at,
-    );
-    /* A new application is a change to the room's state too: it should move the
-       room's "last change" time (the red dot is a separate signal). */
-    this.sql.exec(
-      'UPDATE rooms SET last_activity = CASE WHEN last_activity IS NULL OR last_activity < ? ' +
-        'THEN ? ELSE last_activity END WHERE room = ?',
-      at,
-      at,
-      body.room,
     );
     const rows = [...this.sql.exec('SELECT * FROM join_requests WHERE id = ?', id)];
     return json({ ok: true, duplicate: false, request: this._joinRequestOf(rows[0]) });
@@ -8471,14 +8487,6 @@ export class Room {
     const name = accountNameOf(body.name);
     if (!name) return fail('name is required', 400);
     this.sql.exec("DELETE FROM join_requests WHERE room = ? AND name = ? AND state = 'pending'", body.room, name);
-    const at = new Date().toISOString();
-    this.sql.exec(
-      'UPDATE rooms SET last_activity = CASE WHEN last_activity IS NULL OR last_activity < ? ' +
-        'THEN ? ELSE last_activity END WHERE room = ?',
-      at,
-      at,
-      body.room,
-    );
     return json({ ok: true });
   }
 
@@ -9707,7 +9715,7 @@ export class Room {
   }
 
   /**
-   * Tell the index this room changed, for the sidebar's "last change" time.
+   * Tell the index a message/file was added, for the sidebar's last-content time.
    *
    * Fire-and-forget through waitUntil: the message response must not wait on a
    * second object, and an index hiccup only leaves the displayed time older.
@@ -9786,7 +9794,6 @@ export class Room {
     if (!remoteName) return fail('remoteName must be msg_<id>.json with a valid id', 400);
     const removed = await this._withdraw(remoteName, identity);
     if (!removed) return fail('没有权限', 403);
-    this._noteActivity();
     return json({ ok: true });
   }
 
@@ -9809,7 +9816,6 @@ export class Room {
     if (!identity) return fail('未登录或登录已过期', 401);
     if (!identity.admin && !identity.owner) return fail('没有权限', 403);
     const removed = this._clearLog();
-    this._noteActivity();
     return json({ ok: true, removed });
   }
 

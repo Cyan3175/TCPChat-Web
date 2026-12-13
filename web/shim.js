@@ -575,6 +575,7 @@ function ingest(wire, remoteName, options) {
   if (!silent) {
     emit('message-added', message)
     notifyIncoming(message)
+    refreshRoomListSoon()
   }
   return message
 }
@@ -3106,6 +3107,23 @@ async function refreshRooms() {
   renderRooms()
 }
 
+/*
+ * A message changes the room's sidebar time and its position. Refresh once per
+ * burst instead of waiting for the one-minute poll: own sends and socket
+ * messages both go through ingest(), and one refresh also covers the message
+ * burst that follows a reconnect.
+ */
+let roomListSoonTimer = null
+function refreshRoomListSoon() {
+  if (botMode || !account || roomSwitching || handlingRoomGone) return
+  if (roomListSoonTimer) return
+  roomListSoonTimer = setTimeout(() => {
+    roomListSoonTimer = null
+    if (botMode || !account || roomSwitching || handlingRoomGone) return
+    refreshRooms().catch(() => {})
+  }, 600)
+}
+
 /* ------------------------------------------------------------------ */
 /* 小T — the built-in local friend                                      */
 /* ------------------------------------------------------------------ */
@@ -3716,14 +3734,6 @@ async function adoptRoom(opened, options) {
   historyHintDismissed = false
   writeLastRoom(account.name, activeRoom)
 
-  /* Opening a room counts as activity, so it moves to the top of the sidebar
-     the way the server's lastSeen ordering will on the next real refresh. */
-  const entry = rooms.find((room) => room && room.room === activeRoom)
-  if (entry) {
-    entry.lastSeen = new Date().toISOString()
-    rooms = [entry, ...rooms.filter((room) => room && room.room !== activeRoom)]
-  }
-
   setNoRoomOverlay(false)
   setComposerEnabled(true)
   /* The room that was open is gone from this page from here on: its online list
@@ -3976,7 +3986,9 @@ async function handleSelectRoom(roomId) {
  * A create/join answer already carries everything the row needs (room id, title,
  * powers). Waiting for GET /api/rooms before the room is drawn put a whole round
  * trip in front of the messages; the list refresh then runs beside the adopt and
- * replaces this optimistic row with the server's ordered one.
+ * replaces this optimistic row with the server's ordered one. The optimistic
+ * row is appended rather than prepended: joining a room is not message activity
+ * and must not jump it to the top.
  *
  * @param {object} opened the /api/rooms/add answer
  */
@@ -3984,15 +3996,15 @@ function adoptOpenedIntoRooms(opened) {
   if (!opened || typeof opened.room !== 'string' || opened.room === '') return
   if (rooms.some((room) => room && room.room === opened.room)) return
   rooms = [
+    ...rooms,
     {
       room: opened.room,
       title: typeof opened.title === 'string' ? opened.title : '',
       canManage: opened.canManage === true,
       isOwner: opened.isOwner === true,
       owner: typeof opened.owner === 'string' ? opened.owner : '',
-      lastSeen: new Date().toISOString(),
+      lastActivity: '',
     },
-    ...rooms,
   ]
   renderRooms()
 }

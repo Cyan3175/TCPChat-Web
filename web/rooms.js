@@ -200,10 +200,9 @@ export function renderRoomList(rooms, activeRoom) {
       titleRow.append(dot)
     }
     main.append(titleRow)
-    /* The time is the room's last real change (a message, a rename, a member or
-       join-mode change), not the last time this account opened it. A room with
-       no recorded change yet falls back to its last open. */
-    const meta = roomMeta(room.lastActivity || room.lastSeen)
+    /* The time is the room's last message/file. Opening or managing the room
+       does not move it, and an empty room shows no time. */
+    const meta = roomMeta(room.lastActivity)
     if (meta) main.append(el('span', 'room-item-meta', meta))
     item.append(main)
 
@@ -1499,4 +1498,3 @@ export function openNotificationPrompt(options) {
     enable.focus()
   })
 }
-
