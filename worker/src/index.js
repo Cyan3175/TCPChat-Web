@@ -2789,15 +2789,6 @@ async function handleApi(request, env, url, cors, ctx) {
     const humanVerified = await humanCookieValid(request, env);
     return json({ ok: true, turnstileSiteKey, humanVerified });
   }
-  /* Temporary deploy-time repair: rewrite every room's sidebar time from its
-     own newest stored message. Removed after the one production run. */
-  if (url.pathname === '/api/_sync-room-times') {
-    if (request.method !== 'POST') return fail('unknown endpoint', 404);
-    const token = bearerToken(request);
-    const secret = typeof env.ADMIN_PASSWORD === 'string' ? env.ADMIN_PASSWORD : '';
-    if (!secret || !token || token !== secret) return fail('unknown endpoint', 404);
-    return await syncRoomTimes(env);
-  }
   if (url.pathname === '/api/room/open') {
     return withCors(await handleRoomOpen(request, env), cors);
   }
@@ -3502,63 +3493,6 @@ async function handleRoomList(env, token) {
     String(right.lastActivity).localeCompare(String(left.lastActivity))
       || String(left.room).localeCompare(String(right.room)));
   return json({ ok: true, rooms });
-}
-
-/**
- * Temporary repair used once for the switch to message-only sidebar times.
- *
- * The old last_activity also moved on renames, membership and join-request
- * changes; this rewrites each room row to the room object's own newest message
- * time (or null for an empty room). It is token-gated by the deployment admin
- * password and is removed from the source after the run.
- *
- * @param {Record<string, any>} env
- * @returns {Promise<Response>}
- */
-async function syncRoomTimes(env) {
-  const indexed = await readInternalJson(await getInternal(indexStub(env), '/index/rooms'));
-  if (!indexed || indexed.ok !== true || !Array.isArray(indexed.rooms)) {
-    return fail('index unavailable', 500);
-  }
-  const results = [];
-  for (const entry of indexed.rooms) {
-    if (!entry || !isRoomId(entry.room)) continue;
-    let stats = null;
-    try {
-      stats = await readInternalJson(
-        await roomStub(env, entry.room).fetch('https://room/internal/stats', { method: 'GET' }),
-      );
-    } catch {
-      stats = null;
-    }
-    const at = stats && stats.ok === true && typeof stats.lastTime === 'string' && stats.lastTime !== ''
-      ? stats.lastTime
-      : null;
-    const updated = await readInternalJson(await callIndex(env, '/index/activity', {
-      room: entry.room,
-      at,
-      set: true,
-    }));
-    const after = await readInternalJson(
-      await getInternal(indexStub(env), '/index/get?room=' + encodeURIComponent(entry.room)),
-    );
-    const stored = after && after.ok === true && after.room
-      ? after.room.lastActivity
-      : undefined;
-    results.push({
-      room: entry.room,
-      at,
-      updated: Boolean(updated && updated.ok === true),
-      stored: stored === undefined ? null : stored,
-      matched: stored === at,
-    });
-  }
-  return json({
-    ok: true,
-    rooms: results.length,
-    updated: results.filter((row) => row.updated).length,
-    results,
-  });
 }
 
 /**
