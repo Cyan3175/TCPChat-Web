@@ -1336,13 +1336,14 @@ body.in-call #btn-call {
   color: var(--dsw-alias-state-business-primary);
 }
 
-/* The small accent bar under the active category, as in the system panel. */
-.emoji-tab.is-active::after {
+/* The small accent bar under the active category, as in the system panel. It
+   uses ::before because the control layer's circle animation owns ::after. */
+.emoji-tab.is-active::before {
   content: '';
   position: absolute;
   left: 9px;
   right: 9px;
-  bottom: -1px;
+  bottom: 0;
   height: 2px;
   border-radius: 2px;
   background: currentColor;

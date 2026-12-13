@@ -3032,7 +3032,21 @@ function setComposerEnabled(enabled) {
   }
   for (const id of ['btn-send', 'btn-attach', 'btn-voice', 'btn-call', 'btn-emoji']) {
     const node = document.getElementById(id)
-    if (node) node.disabled = !enabled
+    if (!node) continue
+    node.disabled = !enabled
+    /* A room becoming available must not re-enable the file buttons while the
+       R2 budget has uploads paused: the files-state path and the room path both
+       run during sign-in, and whichever finishes last used to win. */
+    if (!enabled) continue
+    if (id === 'btn-attach' || id === 'btn-voice') {
+      const paused = filesState.available === true && filesState.uploadEnabled === false
+      if (paused) {
+        node.disabled = true
+        node.title = '文件发送已暂停：' + (filesState.reason || 'R2 免费额度接近上限')
+      } else {
+        node.title = id === 'btn-attach' ? '发送文件' : '语音消息'
+      }
+    }
   }
   if (!enabled) {
     const reply = document.getElementById('composer-reply')

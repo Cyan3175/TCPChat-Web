@@ -117,34 +117,6 @@ export function isWebHost() {
 /* ------------------------------------------------------------------ */
 
 /**
- * Look of the attachment ⋮ button.
- *
- * Deliberately inline: the control is added by the renderer and must not depend
- * on — or add to — the stylesheet, which another change may be editing at the
- * same time. 40×40 is the smallest comfortable touch target; the circle is
- * semi-transparent so it reads on pictures as well as on bubbles.
- */
-const MENU_BUTTON_STYLE = {
-  width: '40px',
-  height: '40px',
-  minWidth: '40px',
-  minHeight: '40px',
-  display: 'grid',
-  placeItems: 'center',
-  padding: '0',
-  border: '0',
-  borderRadius: '50%',
-  background: 'rgb(0 0 0 / 45%)',
-  color: '#fff',
-  fontSize: '20px',
-  lineHeight: '1',
-  cursor: 'pointer',
-  flex: 'none',
-  touchAction: 'manipulation',
-  WebkitTapHighlightColor: 'transparent',
-}
-
-/**
  * Build the ⋮ button that opens one attachment's action menu.
  *
  * The button owns every event it receives (pointer, click, context menu) and
@@ -170,7 +142,7 @@ function attachMenuButton(remoteName, attach, openMenu, style = {}) {
     title: '更多操作',
     'aria-label': '附件更多操作',
     text: '⋮',
-    style: { ...MENU_BUTTON_STYLE, ...style },
+    style,
   })
   let down = null
   let lastOpened = 0

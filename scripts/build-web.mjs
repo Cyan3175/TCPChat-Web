@@ -72,7 +72,7 @@ fs.mkdirSync(path.join(out, 'styles'), { recursive: true })
 /* Only the one UI style this build ships (DeepSeek's official site set) plus the
    structural sheets it builds on. The renderer's glass/deepseek/harness sets are
    not part of the web client any more, so they are neither linked nor copied. */
-for (const file of ['tokens.css', 'base.css', 'markdown.css', 'app.css', 'site.css']) {
+for (const file of ['tokens.css', 'base.css', 'markdown.css', 'app.css', 'site.css', 'controls.css']) {
   copy(path.join(renderer, 'styles', file), path.join(out, 'styles', file))
 }
 copy(path.join(root, 'web', 'web.css'), path.join(out, 'web.css'))

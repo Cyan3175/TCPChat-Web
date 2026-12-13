@@ -599,21 +599,6 @@ async function sendFileList(files, origin) {
       text: '取消',
       title: '取消发送文件',
       'aria-label': '取消发送文件',
-      style: {
-        flex: 'none',
-        minWidth: '56px',
-        minHeight: '40px',
-        marginLeft: '12px',
-        padding: '0 14px',
-        border: '0',
-        borderRadius: '999px',
-        background: 'rgb(255 255 255 / 18%)',
-        color: 'inherit',
-        font: 'inherit',
-        cursor: 'pointer',
-        touchAction: 'manipulation',
-        WebkitTapHighlightColor: 'transparent',
-      },
     })
     cancelButton.addEventListener('click', (event) => {
       event.preventDefault()
