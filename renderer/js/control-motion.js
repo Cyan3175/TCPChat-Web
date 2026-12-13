@@ -67,11 +67,13 @@ const MESSAGE_SELECTOR = '.msg, .msg-day, .load-older'
 let installed = false
 const pressed = new Set()
 const sweeps = new WeakMap()
+const sweeping = new Set()
 
-/* A quick pass over a control starts the 360ms disc but releases :hover before
-   the disc has any visible area. Keep the disc on for one expansion even after
-   the pointer has moved on, then let the normal reverse transition run. */
-const SWEEP_HOLD_MS = 380
+/* A quick pass starts the 360ms disc and releases :hover before it has a
+   visible area. Keep the disc running for the actual dwell time (plus one small
+   frame guard), then reverse from whatever size was reached: a flick expands
+   only a little, a longer pause expands more, and a normal hover expands fully. */
+const MIN_SWEEP_MS = 40
 
 function forbidden(control) {
   if (!control) return true
@@ -97,19 +99,46 @@ function setOrigin(control, event) {
 }
 
 function startSweep(control) {
-  const previous = sweeps.get(control)
-  if (previous) clearTimeout(previous)
+  const state = sweeps.get(control)
+  if (state) {
+    if (state.timer) {
+      clearTimeout(state.timer)
+      state.timer = null
+    }
+    return
+  }
   control.classList.add('is-sweeping')
-  const timer = setTimeout(() => {
+  sweeping.add(control)
+  sweeps.set(control, { started: performance.now(), timer: null })
+}
+
+function endSweep(control) {
+  const state = sweeps.get(control)
+  if (!state) return
+  const elapsed = performance.now() - state.started
+  const wait = Math.max(0, MIN_SWEEP_MS - elapsed)
+  if (state.timer) clearTimeout(state.timer)
+  state.timer = setTimeout(() => {
     control.classList.remove('is-sweeping')
     sweeps.delete(control)
-  }, SWEEP_HOLD_MS)
-  sweeps.set(control, timer)
+    sweeping.delete(control)
+  }, wait)
 }
 
 function releaseAll() {
   for (const control of pressed) control.classList.remove('is-pressing')
   pressed.clear()
+}
+
+function releaseTouchSweeps(event) {
+  if (!event || (event.pointerType !== 'touch' && event.pointerType !== 'pen')) return
+  for (const control of [...sweeping]) {
+    const state = sweeps.get(control)
+    if (state && state.timer) clearTimeout(state.timer)
+    control.classList.remove('is-sweeping')
+    sweeps.delete(control)
+    sweeping.delete(control)
+  }
 }
 
 /**
@@ -136,6 +165,17 @@ export function installControlMotion() {
   )
 
   document.addEventListener(
+    'pointerout',
+    (event) => {
+      const control = findControl(event.target)
+      if (!control) return
+      if (event.relatedTarget instanceof Node && control.contains(event.relatedTarget)) return
+      if (control.matches(DISC_SELECTOR)) endSweep(control)
+    },
+    { capture: true, passive: true },
+  )
+
+  document.addEventListener(
     'pointerdown',
     (event) => {
       if (event.pointerType === 'mouse' && event.button !== 0) return
@@ -149,9 +189,21 @@ export function installControlMotion() {
   )
 
   for (const type of ['pointerup', 'pointercancel']) {
-    window.addEventListener(type, releaseAll, true)
+    window.addEventListener(type, (event) => {
+      releaseAll()
+      releaseTouchSweeps(event)
+    }, true)
   }
-  window.addEventListener('blur', releaseAll)
+  window.addEventListener('blur', () => {
+    releaseAll()
+    for (const control of [...sweeping]) {
+      const state = sweeps.get(control)
+      if (state && state.timer) clearTimeout(state.timer)
+      control.classList.remove('is-sweeping')
+      sweeps.delete(control)
+      sweeping.delete(control)
+    }
+  })
 
   /* The bubble has its own contextmenu handler (which preventDefaults and opens
      the app menu), but the message can be long-pressed on its head, avatar or
