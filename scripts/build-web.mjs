@@ -14,6 +14,7 @@
  */
 
 import * as esbuild from 'esbuild'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -118,6 +119,32 @@ if (fs.existsSync(katex)) {
 
 fs.mkdirSync(path.join(out, 'assets'), { recursive: true })
 copy(path.join(renderer, 'assets', 'icon.png'), path.join(out, 'assets', 'icon.png'))
+
+/*
+ * Content-hash the CSS and JS links in the built page.
+ *
+ * An unchanged URL plus `Cache-Control: max-age=0, must-revalidate` is not
+ * enough in practice: a browser tab restored after a shutdown (or an edge that
+ * still holds the old object) can keep the previous stylesheet and run the old
+ * animations until a hard refresh. A hash in the query makes every build's
+ * stylesheet and bundle a new URL, so an ordinary reload cannot mix a new page
+ * with an old animation. The source index.html stays unversioned; only dist is
+ * rewritten.
+ */
+const indexFile = path.join(out, 'index.html')
+if (fs.existsSync(indexFile)) {
+  const html = fs.readFileSync(indexFile, 'utf8')
+  const versioned = html.replace(
+    /(href|src)="\.\/([^"?]+\.(?:css|js))"/g,
+    (match, attribute, relative) => {
+      const file = path.join(out, relative)
+      if (!fs.existsSync(file)) return match
+      const hash = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').slice(0, 12)
+      return `${attribute}="./${relative}?v=${hash}"`
+    },
+  )
+  fs.writeFileSync(indexFile, versioned)
+}
 
 const size = (dir) => {
   let total = 0

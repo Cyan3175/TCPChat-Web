@@ -379,6 +379,23 @@ for (const hostname of HOSTNAMES) {
     if (!records || records.length === 0) {
       step('DNS for ' + hostname + ' is missing: add a proxied AAAA 100:: record in the dashboard')
     }
+
+    /* The page's asset links are content-hashed by scripts/build-web.mjs, but the
+       HTML itself has an unchanged URL. Purge the edge copy so a reload after a
+       deploy gets the page that references the new hashes, not the previous
+       stylesheet. A token without cache_purge still deploys; it only misses this
+       convenience. */
+    try {
+      await api('POST', '/zones/' + zone.id + '/purge_cache', {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          files: ['https://' + hostname + '/', 'https://' + hostname + '/index.html'],
+        }),
+      })
+      step('cache purged for ' + hostname)
+    } catch (err) {
+      step('cache purge skipped for ' + hostname + ': ' + err.message)
+    }
   } catch (err) {
     step('route ' + pattern + ' FAILED: ' + err.message)
   }
