@@ -266,80 +266,35 @@ function buildDialog(state) {
 
   const glassStatus = h('span', { class: 'caption', id: 'set-glass-status', text: '' })
 
-  body.append(
-    h('div', { class: 'settings-group' }, [
-      h('div', { class: 'settings-group-title', text: IS_WEB ? '背景' : '液态玻璃' }),
-      ...(IS_WEB
-        ? []
-        : [
-            /*
-             * No switch here: turning glass on and off is now the 液态玻璃 entry
-             * in 界面风格, and two controls for one setting is a way to leave them
-             * disagreeing. What is left below only matters once it is on.
-             */
-            h('div', {
-              class: 'caption',
-              text: '开关在「外观 → 界面风格」里选「液态玻璃」。下面几项只在开启后起作用。',
-            }),
-            h('div', { class: 'field' }, [
-              h('div', { class: 'field-label', text: '玻璃质量' }),
-              h('div', { class: 'settings-row' }, [qualityRange, qualityLabel]),
-              h('div', { class: 'caption', text: '质量越高，模糊半径、边缘位移与色散越强' }),
-            ]),
-          ]),
-      h('div', { class: 'field' }, [
-        h('div', { class: 'field-label', text: '普通主题背景' }),
+  if (!IS_WEB) {
+    body.append(
+      h('div', { class: 'settings-group' }, [
+        h('div', { class: 'settings-group-title', text: '液态玻璃' }),
         /*
-         * Laid out like the desktop's own background page: a preview of what is
-         * set, the pictures used recently, a way to reach a new one, and the fit
-         * mode. That is the shape anyone who has changed a wallpaper already
-         * knows, so none of it needs explaining.
+         * No switch here: turning glass on and off is now the 液态玻璃 entry
+         * in 界面风格, and two controls for one setting is a way to leave them
+         * disagreeing. What is left below only matters once it is on.
          */
-        h('div', { class: 'bg-preview-frame' }, [
-          h('img', { class: 'bg-preview', id: 'set-bg-preview', alt: '' }),
-          h('div', { class: 'bg-preview-empty', id: 'set-bg-empty', text: '未选择背景' }),
-        ]),
-        h('div', { class: 'bg-recent-head', text: '最近使用的图像' }),
-        h('div', { class: 'bg-recent', id: 'set-bg-recent' }),
-        h('div', { class: 'settings-row' }, [
-          h('button', { class: 'btn', id: 'set-bg-pick', type: 'button', text: '选择图片…' }),
-          h('button', { class: 'btn', id: 'set-bg-clear', type: 'button', text: '清除' }),
-        ]),
-        h('div', { class: 'field' }, [
-          h('div', { class: 'field-label', text: '适应模式' }),
-          h(
-            'select',
-            { class: 'input bg-fit', id: 'set-bg-fit' },
-            [
-              ['cover', '填充'],
-              ['contain', '适应'],
-              ['fill', '拉伸'],
-              ['none', '居中'],
-              ['repeat', '平铺'],
-            ].map(([value, label]) => h('option', { value, text: label })),
-          ),
-        ]),
         h('div', {
           class: 'caption',
-          text: IS_WEB
-            ? '图片原样显示，不加任何叠加；消息气泡自己有底色，所以文字仍然看得清。'
-            : '只在关闭液态玻璃时显示。图片原样显示，不加任何叠加；消息气泡自己有底色，所以文字仍然看得清。',
+          text: '开关在「外观 → 界面风格」里选「液态玻璃」。下面几项只在开启后起作用。',
         }),
+        h('div', { class: 'field' }, [
+          h('div', { class: 'field-label', text: '玻璃质量' }),
+          h('div', { class: 'settings-row' }, [qualityRange, qualityLabel]),
+          h('div', { class: 'caption', text: '质量越高，模糊半径、边缘位移与色散越强' }),
+        ]),
+        h('div', { class: 'settings-row' }, [
+          h('button', { class: 'btn', id: 'set-glass-retry', type: 'button', text: '重建玻璃面板' }),
+          h('span', {
+            class: 'caption',
+            text: '分辨率或显示器变化后可以点这个重新贴合，不用重启',
+          }),
+        ]),
+        h('div', { class: 'settings-row' }, [glassStatus]),
       ]),
-      ...(IS_WEB
-        ? []
-        : [
-            h('div', { class: 'settings-row' }, [
-              h('button', { class: 'btn', id: 'set-glass-retry', type: 'button', text: '重建玻璃面板' }),
-              h('span', {
-                class: 'caption',
-                text: '分辨率或显示器变化后可以点这个重新贴合，不用重启',
-              }),
-            ]),
-            h('div', { class: 'settings-row' }, [glassStatus]),
-          ]),
-    ]),
-  )
+    )
+  }
 
   // ---- about: desktop only ----
   /*
@@ -503,87 +458,6 @@ export async function openSettings(state) {
     glassStatus.textContent = describe(after)
     glassStatus.style.color = after.active === false && after.supported ? 'var(--dsw-alias-state-warn-label)' : ''
   })
-
-  /*
-   * The backdrop is applied the moment it is chosen rather than on Save, because
-   * the point of picking a picture is seeing whether you like it behind your
-   * messages. It also means Cancel cannot un-choose it, so the card shows what is
-   * in use and offers Clear.
-   */
-  const bgPreview = dialog.querySelector('#set-bg-preview')
-  const bgEmpty = dialog.querySelector('#set-bg-empty')
-  const bgRecents = dialog.querySelector('#set-bg-recent')
-  const bgFit = dialog.querySelector('#set-bg-fit')
-
-  function paintBackground({ preview, recents, fit }) {
-    if (bgPreview) {
-      // Remove the attribute rather than setting src to '' — an empty src
-      // resolves to the page URL and the browser tries to decode the document.
-      if (preview) bgPreview.src = preview
-      else bgPreview.removeAttribute('src')
-    }
-    /*
-     * The .hidden class, not the [hidden] attribute.
-     *
-     * Both elements carry an explicit display — block and flex — and an explicit
-     * display beats the UA stylesheet's [hidden] { display: none }. The class in
-     * base.css is marked !important and is what the rest of the app already uses;
-     * the attribute silently did nothing here, which is how "未选择背景" ended up
-     * printed across a picture that was plainly selected.
-     */
-    bgPreview?.classList.toggle('hidden', !preview)
-    bgEmpty?.classList.toggle('hidden', Boolean(preview))
-    if (bgFit && fit) bgFit.value = fit
-    if (!bgRecents) return
-    clear(bgRecents)
-    if (!recents?.length) {
-      bgRecents.append(h('div', { class: 'caption', text: '还没有用过图片' }))
-      return
-    }
-    for (const item of recents) {
-      bgRecents.append(
-        h('button', {
-          class: 'bg-recent-item',
-          type: 'button',
-          title: item.name,
-          onclick: async () => {
-            const result = await window.tcpchat.app.useBackground(item.path)
-            if (!result?.ok) {
-              showToast(result?.error || '这张图片用不了', true)
-              return
-            }
-            paintBackground(await window.tcpchat.app.backgroundRecents())
-          },
-        }, [h('img', { src: item.thumb, alt: item.name })]),
-      )
-    }
-  }
-
-  async function refreshBackground() {
-    paintBackground(await window.tcpchat.app.backgroundRecents())
-  }
-
-  void refreshBackground()
-
-  dialog.querySelector('#set-bg-pick').addEventListener('click', async () => {
-    const result = await window.tcpchat.app.pickBackground()
-    if (result?.canceled) return
-    if (!result?.ok) {
-      showToast(result?.error || '这张图片用不了', true)
-      return
-    }
-    await refreshBackground()
-  })
-
-  dialog.querySelector('#set-bg-clear').addEventListener('click', async () => {
-    await window.tcpchat.app.clearBackground()
-    await refreshBackground()
-  })
-
-  bgFit?.addEventListener('change', async () => {
-    await window.tcpchat.app.setBackgroundFit(bgFit.value)
-  })
-
 
   dialog.querySelector('#set-save').addEventListener('click', async () => {
     const patch = collect()

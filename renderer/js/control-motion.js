@@ -39,7 +39,6 @@ const DISC_SELECTOR = [
   '.searchbar .nav',
   '.voice .play',
   '.file-card',
-  '.bg-recent-item',
   '.web-room-joinmode-option',
   '.web-manage-joinmode-option',
   '.load-older',

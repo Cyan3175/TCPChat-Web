@@ -281,17 +281,12 @@ html[data-ui='harness'] .msg-list {
 /* The selected row in the preview is a flat hsla(0,0%,100%,.08) wash at an 8u
    corner, which is what the product's own hover token already is in dark. The
    one thing it adds is the blue: #7aaaff marks the active folder. */
-html[data-ui='harness'] .menu-item,
-html[data-ui='harness'] .bg-recent-item {
+html[data-ui='harness'] .menu-item {
   border-radius: var(--harness-radius-row);
 }
 
 html[data-ui='harness'] .titlebar-actions .btn.is-active {
   color: var(--harness-active);
-}
-
-html[data-ui='harness'] .bg-recent-item:hover {
-  border-color: var(--harness-active);
 }
 
 /* 2px of solid #5686fe at a 2px offset — the pause control's focus ring, which

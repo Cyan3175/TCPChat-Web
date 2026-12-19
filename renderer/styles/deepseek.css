@@ -32,7 +32,6 @@ html[data-ui='deepseek'] {
 }
 
 html[data-ui='deepseek'] .btn,
-html[data-ui='deepseek'] .bg-recent-item,
 html[data-ui='deepseek'] .tag,
 html[data-ui='deepseek'] .switch-track {
   border-radius: 999px;

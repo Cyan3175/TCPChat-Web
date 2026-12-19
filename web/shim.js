@@ -85,9 +85,6 @@ const DEFAULTS = {
    */
   keepSignedIn: true,
   launchAtLogin: false,
-  plainBackgroundFit: 'cover',
-  plainBackgroundPath: '',
-  plainBackgroundRecent: [],
 }
 
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico', 'avif'])
@@ -5291,33 +5288,6 @@ function applyZoom(level) {
   if (document.body.style.zoom) document.body.style.zoom = ''
 }
 
-/* ------------------------------------------------------------------ */
-/* Background picture — the plain theme's backdrop, kept in the browser */
-/* ------------------------------------------------------------------ */
-
-const BACKGROUND_KEY = 'tcpchat.web.background'
-
-function readBackground() {
-  return readJson(BACKGROUND_KEY, { url: '', path: '', fit: settings.plainBackgroundFit || 'cover' })
-}
-
-function writeBackground(value) {
-  try {
-    localStorage.setItem(BACKGROUND_KEY, JSON.stringify(value))
-  } catch {
-    /* a picture too large for the quota simply is not kept */
-  }
-}
-
-function fileToDataUrl(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result || ''))
-    reader.onerror = () => reject(reader.error || new Error('读取失败'))
-    reader.readAsDataURL(file)
-  })
-}
-
 function pickFile(accept, multiple) {
   return new Promise((resolve) => {
     const input = document.createElement('input')
@@ -5852,45 +5822,6 @@ const api = {
       }
     },
     openMicSettings: async () => ({ ok: false }),
-    background: async () => {
-      const stored = readBackground()
-      return { url: stored.url || null, path: stored.path || '', fit: stored.fit || 'cover' }
-    },
-    backgroundRecents: async () => {
-      const stored = readBackground()
-      return stored.url ? [{ url: stored.url, path: stored.path || '' }] : []
-    },
-    pickBackground: async () => {
-      const files = await pickFile('image/*', false)
-      if (!files.length) return { ok: false, canceled: true }
-      const url = await fileToDataUrl(files[0])
-      const value = { url, path: files[0].name, fit: settings.plainBackgroundFit || 'cover' }
-      writeBackground(value)
-      settings.plainBackgroundPath = files[0].name
-      saveSettings()
-      return { ok: true, url, path: files[0].name }
-    },
-    useBackground: async (file) => {
-      const stored = readBackground()
-      if (!stored.url) return { ok: false, error: '这张图已经不在浏览器里了' }
-      settings.plainBackgroundPath = String(file || stored.path)
-      saveSettings()
-      return { ok: true, url: stored.url, path: settings.plainBackgroundPath }
-    },
-    setBackgroundFit: async (fit) => {
-      const stored = readBackground()
-      stored.fit = String(fit || 'cover')
-      writeBackground(stored)
-      settings.plainBackgroundFit = stored.fit
-      saveSettings()
-      return { ok: true, fit: stored.fit }
-    },
-    clearBackground: async () => {
-      writeBackground({ url: '', path: '', fit: 'cover' })
-      settings.plainBackgroundPath = ''
-      saveSettings()
-      return { ok: true }
-    },
     platform: 'web',
   },
 
@@ -6277,19 +6208,10 @@ function installInputModality() {
 }
 
 /**
- * The chat picture is decoration.
- *
- * The layer already has pointer-events: none, which keeps the <img> out of hit
- * testing; this also makes the empty message-list area over it stop offering the
- * browser's image/page context menu. Right-clicking a message is untouched —
- * that is the app's own message menu.
+ * The empty message-list area does not offer a browser context menu.
+ * Right-clicking a message is untouched — that is the app's own message menu.
  */
-function suppressBackgroundContextMenu() {
-  const image = document.getElementById('plain-bg-img')
-  if (image) {
-    image.draggable = false
-    image.addEventListener('dragstart', (event) => event.preventDefault())
-  }
+function suppressEmptyListContextMenu() {
   const list = document.getElementById('msg-list')
   if (!list) return
   list.addEventListener('contextmenu', (event) => {
@@ -6306,7 +6228,7 @@ function installShim() {
      does not leave web.css's pre-verification hide-rule in place forever. */
   document.body.dataset.human = 'ready'
   installInputModality()
-  suppressBackgroundContextMenu()
+  suppressEmptyListContextMenu()
   /* Apply the saved zoom before the renderer's first paint, so a reload at a
      non-default zoom does not show one frame of the 100% layout. */
   applyZoom(Number(settings.zoomLevel) || 0)

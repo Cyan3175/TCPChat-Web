@@ -339,55 +339,6 @@ function applyFont() {
   else delete document.documentElement.dataset.customFont
 }
 
-/*
- * Plain-theme backdrop.
- *
- * The picture is the user's own, chosen in settings, and arrives as a data URL.
- * The first attempt at this feature served the desktop wallpaper over a custom
- * scheme and the image request never completed; a data URL has no scheme,
- * handler or CSP entry to get wrong.
- *
- * Only shown in the plain theme: under glass #app is a translucent tint over the
- * native panel, so the layer would read through and put the picture behind the
- * desktop mirror.
- */
-let plainBackgroundUrl = null
-let plainBackgroundFit = 'cover'
-
-async function applyPlainBackground() {
-  const layer = document.getElementById('plain-bg')
-  const img = document.getElementById('plain-bg-img')
-  if (!layer || !img) return
-
-  if (plainBackgroundUrl === null) {
-    try {
-      const info = await window.tcpchat.app.background()
-      plainBackgroundUrl = info?.url ?? ''
-      plainBackgroundFit = info?.fit ?? 'cover'
-    } catch {
-      plainBackgroundUrl = ''
-    }
-  }
-
-  const want = Boolean(plainBackgroundUrl) && document.body.dataset.glass !== 'on'
-  if (want) {
-    if (img.getAttribute('src') !== plainBackgroundUrl) img.src = plainBackgroundUrl
-    // The fit mode is an object-fit keyword, so it goes straight through.
-    img.style.objectFit = plainBackgroundFit
-    img.style.objectPosition = 'center'
-    layer.hidden = false
-    document.body.dataset.plainBg = 'on'
-  } else {
-    layer.hidden = true
-    document.body.dataset.plainBg = ''
-  }
-}
-
-/** Forget the cached data URL so the next apply re-reads from the main process. */
-function invalidatePlainBackground() {
-  plainBackgroundUrl = null
-}
-
 function applyZoom() {
   const level = zoomLevel()
   /*
@@ -596,8 +547,6 @@ function applyGlassMode() {
   paintStatus()
   if (mode === 'on') syncBubblePanels()
   else clearBubblePanels()
-  // The backdrop belongs to the plain theme, so the mode change decides it.
-  applyPlainBackground()
   /* Glass can make the body translucent; the status-bar strip keeps the
      palette's opaque fallback instead of sampling the window again. */
   syncSystemChrome()
@@ -1040,18 +989,6 @@ function subscribe() {
     applyFont()
     applyZoom()
     paintToolbar()
-    // Picking or clearing a backdrop comes through here; drop the cached data
-    // URL so the next apply reads the new one instead of reusing the old.
-    if (previous?.plainBackgroundPath !== settings.plainBackgroundPath) {
-      invalidatePlainBackground()
-      applyPlainBackground()
-    }
-    // The fit mode is not in the settings snapshot the renderer keeps, so it is
-    // read back with the image rather than compared here.
-    if (previous?.plainBackgroundFit !== settings.plainBackgroundFit) {
-      invalidatePlainBackground()
-      applyPlainBackground()
-    }
     if (previous && previous.chatFolder !== settings.chatFolder) resetMessages(state.messages)
   })
 
