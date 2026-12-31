@@ -968,17 +968,15 @@ the same room are stored and counted once when the upload is buffered (up to
 counts, so the object survives while any message points at it.
 
 Attachment keys must be 1-200 characters of letters, digits, dot, underscore or
-hyphen, with no slash, no backslash, no .. and no leading dot. Uploads over
-100 MB are refused with 413 before anything is written or reserved, and the
-client checks the same limit locally before it opens a connection. Bodies above
-25 MB are streamed straight into R2 instead of being buffered: a 100 MB buffer
-would approach a Worker isolate's 128 MB memory limit. The streamed path has no
-content address, so it is **not deduplicated** (the old 25 MB limit means every
-upload that was previously accepted keeps the buffered, deduped path). A zone's
-Cloudflare plan also caps a single request body (100 MB on Free/Pro, 200 MB on
-Business, more on Enterprise), so 100 MB is the largest limit that still fits
-Free/Pro without multipart uploads; a larger app limit would need a higher plan
-or a multipart implementation, which this API does not have. Bytes are served
+hyphen, with no slash, no backslash, no .. and no leading dot. There is no
+application-level per-file size limit: files larger than the single-request path
+are uploaded with the R2 multipart routes (`/api/files/upload/init`, `part`,
+`complete`, `abort`), which the web client uses above 8 MiB in 5 MiB parts.
+Actual bounds are the storage quota / rolling storage cap, Cloudflare's
+single-request body limit, and R2's own limits (5 TiB per object, 10,000 parts).
+The single-PUT path buffers small bodies (up to 25 MB) so they can be hashed and
+deduplicated; larger bodies are streamed straight into R2 and are **not
+deduplicated**, because the bytes are never all in memory at once. Bytes are served
 with the content type of their extension, with
 `Content-Disposition: attachment; filename="<display name>"` and with
 Cache-Control: private, max-age=31536000, immutable —

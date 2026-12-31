@@ -179,22 +179,14 @@ const MAX_MESSAGE_BYTES = 1024 * 1024;
 const MAX_CALL_SIGNAL_BYTES = 64 * 1024;
 
 /**
- * 100 MB is the largest attachment this API accepts, and it is also the single
- * request-body ceiling of a Free/Pro Cloudflare zone, so the limit can actually
- * be reached there without multipart uploads.
+ * Uploads have no application-level per-file size limit. The remaining bounds
+ * are the storage quota, Cloudflare's request-body ceiling and R2's own object
+ * limits; larger files are sent as multipart parts by the client.
  *
- * The Worker cannot hold a body that large: an isolate has 128 MB of memory.
- * Uploads above MAX_BUFFERED_UPLOAD_BYTES are therefore streamed straight into
- * R2, and only the small path is buffered so it can be hashed.
- */
-const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
-
-/**
- * The buffered-upload ceiling. A body up to this size is read into memory,
- * hashed for content dedupe and then written to R2. Anything larger is streamed
- * and is not deduplicated, because the bytes are never all in memory at once.
- * 25 MB was the old single-request limit, so every upload that worked before
- * keeps the exact same code path (and dedupe behaviour).
+ * The Worker cannot hold a whole body in memory (an isolate has 128 MB), so this
+ * is only the buffered-upload threshold: a body up to this size is read into
+ * memory, hashed for content dedupe and written to R2; anything larger is
+ * streamed straight into R2 and is not deduplicated.
  */
 const MAX_BUFFERED_UPLOAD_BYTES = 25 * 1024 * 1024;
 
@@ -5310,13 +5302,6 @@ async function routeApi(request, env, url, identity, ctx) {
   return roomStub(env, identity.room).fetch(withIdentity(request, identity));
 }
 
-/** The one wording for an upload that crosses the size limit. */
-function uploadTooLargeMessage(size) {
-  const limitMb = Math.floor(MAX_UPLOAD_BYTES / (1024 * 1024));
-  const actual = Number.isSafeInteger(size) && size >= 0 ? '（' + size + ' 字节）' : '';
-  return '附件大小超过单个文件 ' + limitMb + ' MB 上限' + actual + '，未上传';
-}
-
 /**
  * Read a body while refusing to let it outgrow `cap`.
  *
@@ -5401,8 +5386,8 @@ async function rollbackFileReservation(env, room, name) {
  * happen to upload the same file name apart.
  *
  * A PUT up to MAX_BUFFERED_UPLOAD_BYTES is buffered and hashed; a larger one is
- * streamed into R2 and cannot be deduplicated. Both paths are refused above
- * MAX_UPLOAD_BYTES before anything is reserved or written.
+ * streamed into R2 and cannot be deduplicated. There is no application-level
+ * per-file cap; the storage quota and the platform's request-body limits apply.
  *
  * @param {Request} request
  * @param {Record<string, any>} env
@@ -5429,16 +5414,13 @@ async function handleFile(request, env, url, identity) {
     const lengthHeader = request.headers.get('Content-Length');
     const declared = lengthHeader === null ? NaN : Number(lengthHeader);
     const hasDeclared = Number.isSafeInteger(declared) && declared >= 0;
-    if (hasDeclared && declared > MAX_UPLOAD_BYTES) {
-      return fail(uploadTooLargeMessage(declared), 413);
-    }
 
     /*
      * Small bodies are buffered so the Worker can hash them and dedupe identical
-     * content. A large one is streamed to R2 instead: a 100 MB buffer would
-     * approach the isolate's 128 MB memory limit before the size check ever ran. The
-     * streamed path has no content address (and therefore no dedupe); it still
-     * gets an exact size because Content-Length is what selects that path.
+     * content. A large one is streamed to R2 instead: a large buffer would
+     * approach the isolate's 128 MB memory limit. The streamed path has no
+     * content address (and therefore no dedupe); it still gets an exact size
+     * because Content-Length is what selects that path.
      */
     const streamed = hasDeclared && declared > MAX_BUFFERED_UPLOAD_BYTES;
     let bytes = null;
@@ -5449,12 +5431,9 @@ async function handleFile(request, env, url, identity) {
         : await readBodyCapped(request, MAX_BUFFERED_UPLOAD_BYTES);
       if (bytes === null) {
         return fail(
-          '附件超过 ' + Math.floor(MAX_BUFFERED_UPLOAD_BYTES / (1024 * 1024)) + ' MB 时必须提供 Content-Length 才能上传，未上传',
+          '上传请求必须提供 Content-Length 才能发送，未上传',
           411,
         );
-      }
-      if (bytes.byteLength > MAX_UPLOAD_BYTES) {
-        return fail(uploadTooLargeMessage(bytes.byteLength), 413);
       }
       // Content address of the bytes that would be stored. It is computed here,
       // from the actual body, never taken from a client header: a forged hash
@@ -5541,9 +5520,7 @@ async function handleFile(request, env, url, identity) {
         // The failed put/delete already reports the problem; the ledger is next.
       }
       await rollbackFileReservation(env, room, name);
-      return storedSize > MAX_UPLOAD_BYTES
-        ? fail(uploadTooLargeMessage(storedSize), 413)
-        : fail('上传的字节数与声明的大小不一致，请重试', 400);
+      return fail('上传的字节数与声明的大小不一致，请重试', 400);
     }
 
     const committed = await readInternalJson(await callIndex(env, '/index/files/commit', { room, name }));
@@ -5712,8 +5689,8 @@ async function handleFileUploadInit(request, env, identity, ctx) {
   const name = typeof body.name === 'string' ? body.name : '';
   if (!isSafeKey(name)) return fail('file name must be 1-200 characters of letters, digits, dot, underscore or hyphen', 400);
   const size = Number(body.size);
-  if (!Number.isSafeInteger(size) || size < 0 || size > MAX_UPLOAD_BYTES) {
-    return fail('file size must be between 0 and ' + MAX_UPLOAD_BYTES + ' bytes', 400);
+  if (!Number.isSafeInteger(size) || size < 0) {
+    return fail('file size must be a non-negative integer', 400);
   }
   if (!env.FILES) return fail('server misconfigured: the FILES bucket is not bound', 500);
   if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(sweepStaleMultipart(env));
@@ -5780,14 +5757,12 @@ async function handleFileUploadPart(request, env, url, identity) {
   const lengthHeader = request.headers.get('Content-Length');
   const declared = lengthHeader === null ? NaN : Number(lengthHeader);
   const hasDeclared = Number.isSafeInteger(declared) && declared >= 0;
-  if (hasDeclared && declared > MAX_UPLOAD_BYTES) return fail(uploadTooLargeMessage(declared), 413);
   const bytes = hasDeclared
     ? new Uint8Array(await request.arrayBuffer())
     : await readBodyCapped(request, MAX_BUFFERED_UPLOAD_BYTES);
   if (bytes === null) {
-    return fail('附件超过 ' + Math.floor(MAX_BUFFERED_UPLOAD_BYTES / (1024 * 1024)) + ' MB 时必须提供 Content-Length 才能上传，未上传', 411);
+    return fail('上传请求必须提供 Content-Length 才能发送，未上传', 411);
   }
-  if (bytes.byteLength > MAX_UPLOAD_BYTES) return fail(uploadTooLargeMessage(bytes.byteLength), 413);
   const size = bytes.byteLength;
   if (!env.FILES) return fail('server misconfigured: the FILES bucket is not bound', 500);
   const upload = await readInternalJson(await callIndex(env, '/index/files/mpu-part-reserve', { uploadId, partNumber, size }));
@@ -8581,7 +8556,6 @@ export class Room {
     return {
       ok: true,
       month: usage.month || currentUtcMonth(),
-      maxUploadBytes: MAX_UPLOAD_BYTES,
       storageBytes: usage.storageBytes,
       storageLimit: limits.storageLimit,
       storageCap: limits.storageCap,
@@ -8638,7 +8612,7 @@ export class Room {
     this._fileSweepStalePending();
     if (!isRoomId(body.room) || !isSafeKey(body.name)) return json({ ok: false, code: 'invalid' });
     const size = Number(body.size);
-    if (!Number.isSafeInteger(size) || size < 0 || size > MAX_UPLOAD_BYTES) {
+    if (!Number.isSafeInteger(size) || size < 0) {
       return json({ ok: false, code: 'invalid' });
     }
     // The Worker always sends the content address it computed from the buffered
@@ -8971,7 +8945,7 @@ export class Room {
     this._fileSweepStalePending();
     if (!isRoomId(body.room) || !isSafeKey(body.name)) return json({ ok: false, code: 'invalid' });
     const size = Number(body.size);
-    if (!Number.isSafeInteger(size) || size < 0 || size > MAX_UPLOAD_BYTES) {
+    if (!Number.isSafeInteger(size) || size < 0) {
       return json({ ok: false, code: 'invalid' });
     }
     const uploadId = typeof body.uploadId === 'string' ? body.uploadId : '';
@@ -9031,7 +9005,7 @@ export class Room {
     const partNumber = Number(body.partNumber);
     const size = Number(body.size);
     if (uploadId === '' || !Number.isSafeInteger(partNumber) || partNumber < 1) return json({ ok: false, code: 'invalid' });
-    if (!Number.isSafeInteger(size) || size < 0 || size > MAX_UPLOAD_BYTES) return json({ ok: false, code: 'invalid' });
+    if (!Number.isSafeInteger(size) || size < 0) return json({ ok: false, code: 'invalid' });
     const upload = [...this.sql.exec('SELECT status, room, name, part_count FROM multipart_uploads WHERE upload_id = ?', uploadId)];
     if (upload.length === 0 || String(upload[0].status) !== 'open') return json({ ok: false, code: 'not_found' });
     const partCount = Number(upload[0].part_count) || 0;

@@ -29,8 +29,6 @@ let onStatus = () => {}
 /* Whether files may be sent right now: true, or the host's Chinese reason when
    the R2 budget has paused uploads. */
 let onCanSendFiles = () => true
-/* The host's largest attachment in bytes; 0 until the host reports one. */
-let onFileLimit = () => 0
 /* Whether this account may @mention (every room member). */
 let onCanMention = () => false
 /* The open room's member names, for the @mention picker. */
@@ -41,44 +39,6 @@ let onMentionMembers = async () => []
  * case the toast keeps its old text-only form.
  */
 let onCancelSend = null
-
-/**
- * Fallback ceiling when the host has not reported one yet. The web host puts the
- * Worker's value in state.files.maxUploadBytes (100 MiB); the desktop host keeps
- * its own limit and does not pass File objects through this path.
- */
-const MAX_FILE_BYTES = 100 * 1024 * 1024
-
-/**
- * Human size for the pre-upload refusal, rounded UP to one decimal.
- *
- * Rounding up matters for the boundary: 100 MiB + 1 byte must not render as
- * "100.0 MB" next to a "100 MB" limit, or the refusal looks wrong.
- */
-function fileSizeText(bytes) {
-  const n = Number(bytes)
-  if (!Number.isFinite(n) || n < 0) return '未知大小'
-  if (n < 1024) return `${Math.trunc(n)} B`
-  const roundUp = (value, places) => (Math.ceil(value * 10 ** places) / 10 ** places).toFixed(places)
-  if (n < 1024 * 1024) return `${roundUp(n / 1024, 1)} KB`
-  if (n < 1024 * 1024 * 1024) return `${roundUp(n / (1024 * 1024), 1)} MB`
-  return `${roundUp(n / (1024 * 1024 * 1024), 2)} GB`
-}
-
-function maxFileBytes() {
-  const advertised = Number(onFileLimit())
-  return Number.isSafeInteger(advertised) && advertised > 0 ? advertised : MAX_FILE_BYTES
-}
-
-/** One line naming the files a send will skip, and why. */
-function tooLargeText(items, maxBytes) {
-  const shown = items
-    .slice(0, 3)
-    .map(({ file, size }) => `「${file.name || '文件'}」${fileSizeText(size)}`)
-    .join('、')
-  const rest = items.length > 3 ? ` 等 ${items.length} 个文件` : ''
-  return `${shown}${rest}，超过单个文件上限 ${humanSize(maxBytes)}，未发送`
-}
 
 const input = () => document.getElementById('composer-input')
 const sendBtn = () => document.getElementById('btn-send')
@@ -343,7 +303,6 @@ export function configureComposer(handlers) {
   onSendVoice = handlers.onSendVoice ?? onSendVoice
   onStatus = handlers.onStatus ?? onStatus
   onCanSendFiles = handlers.canSendFiles ?? onCanSendFiles
-  onFileLimit = handlers.fileLimit ?? onFileLimit
   onCanMention = handlers.canMention ?? onCanMention
   onMentionMembers = handlers.mentionMembers ?? onMentionMembers
   onCancelSend = handlers.cancelSend ?? onCancelSend
@@ -550,27 +509,7 @@ async function sendFileList(files, origin) {
     return
   }
 
-  /*
-   * Check every file's own size before opening a single connection. The Worker
-   * would refuse an oversized file with a 413, but finding that out only after
-   * the progress toast says "正在发送" is the confusing part. Files that fit are
-   * sent; the rest are reported in the same final summary.
-   */
-  const maxBytes = maxFileBytes()
-  const oversized = []
-  const queue = []
-  for (const file of list) {
-    const size = Number(file && file.size)
-    if (Number.isFinite(size) && size > maxBytes) oversized.push({ file, size })
-    else queue.push(file)
-  }
-  if (queue.length === 0) {
-    const message = tooLargeText(oversized, maxBytes)
-    onStatus(message)
-    showToast(message, true, 8000)
-    return
-  }
-
+  const queue = list
   filesSending = true
   paintFileButtons(true)
   /* One toast, updated in place: it stays visible for the whole upload (the
@@ -623,10 +562,7 @@ async function sendFileList(files, origin) {
     progress.style.pointerEvents = 'auto'
     progress.append(progressText, cancelButton)
   }
-  const results = oversized.map(({ file, size }) => ({
-    ok: false,
-    error: `「${file.name || '文件'}」${fileSizeText(size)}，超过单个文件上限 ${humanSize(maxBytes)}，未发送`,
-  }))
+  const results = []
   try {
     for (let index = 0; index < queue.length; index += 1) {
       /* A cancel already asked the host to abort; do not start another upload. */

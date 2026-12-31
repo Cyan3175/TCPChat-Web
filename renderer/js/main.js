@@ -1074,10 +1074,6 @@ async function boot() {
       if (files.uploadEnabled !== false) return true
       return filesPausedReason()
     },
-    /* The Worker advertises its 100 MB attachment ceiling in the same stats
-       object; the composer checks a picked/pasted/dropped file against it
-       before starting an upload. */
-    fileLimit: () => state.files?.maxUploadBytes,
     /* Every room member may mention every other member and 所有人. */
     canMention: () => true,
     mentionMembers: () => window.tcpchat.chat.members(),

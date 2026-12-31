@@ -653,14 +653,6 @@ async function apiJson(path, options) {
  */
 
 /**
- * Largest attachment the Worker accepts. The live value comes from
- * /api/files-status (maxUploadBytes); this fallback keeps the pre-upload check
- * working before the first answer, or when the status call fails. It must match
- * the Worker's MAX_UPLOAD_BYTES — 100 MiB.
- */
-const MAX_UPLOAD_BYTES = 100 * 1024 * 1024
-
-/**
  * Size of one multipart part. R2 requires every part except the last to be at
  * least 5 MiB; the Worker gets `partCount` in /upload/init, which is what makes a
  * short final part legal. 5 MiB stays well under Cloudflare's request-body
@@ -688,30 +680,6 @@ const UPLOAD_TIMEOUT_MS = 120000
 
 /** How often an upload progress callback may fire, at most (Safari layout storms). */
 const UPLOAD_PROGRESS_INTERVAL_MS = 250
-
-/**
- * Human size for an upload refusal, rounded UP to one decimal: 100 MiB + 1 byte
- * must not render as "100.0 MB" next to a "100 MB" limit.
- */
-function uploadSizeText(bytes) {
-  const n = Number(bytes)
-  if (!Number.isFinite(n) || n < 0) return '未知大小'
-  if (n < 1024) return `${Math.trunc(n)} B`
-  const roundUp = (value, places) => (Math.ceil(value * 10 ** places) / 10 ** places).toFixed(places)
-  if (n < 1024 * 1024) return `${roundUp(n / 1024, 1)} KB`
-  if (n < 1024 * 1024 * 1024) return `${roundUp(n / (1024 * 1024), 1)} MB`
-  return `${roundUp(n / (1024 * 1024 * 1024), 2)} GB`
-}
-
-/** The configured limit as the UI names it: exactly "100 MB", not "100.0 MB". */
-function uploadLimitText(bytes) {
-  const n = Number(bytes)
-  if (!Number.isFinite(n) || n <= 0) return uploadSizeText(n)
-  if (n >= 1024 * 1024 * 1024) return `${Math.trunc(n / (1024 * 1024 * 1024))} GB`
-  if (n >= 1024 * 1024) return `${Math.trunc(n / (1024 * 1024))} MB`
-  if (n >= 1024) return `${Math.trunc(n / 1024)} KB`
-  return `${Math.trunc(n)} B`
-}
 
 /** The error shape the upload paths use for "the user cancelled this". */
 function abortError(message) {
@@ -1050,7 +1018,6 @@ function defaultFilesState() {
     reason: '',
     reasons: [],
     percent: 0,
-    maxUploadBytes: MAX_UPLOAD_BYTES,
     storage: { used: 0, limit: 0, cap: 0, percent: 0 },
     files: { live: 0, pending: 0, orphan: 0 },
     classA: { used: 0, limit: 0, cap: 0, percent: 0 },
@@ -1079,7 +1046,6 @@ function filesStateFromStats(stats) {
   const reasons = Array.isArray(stats.reasons)
     ? stats.reasons.filter((reason) => typeof reason === 'string' && reason !== '')
     : []
-  const advertisedMax = Number(stats.maxUploadBytes)
   return {
     available: true,
     month: typeof stats.month === 'string' ? stats.month : '',
@@ -1088,7 +1054,6 @@ function filesStateFromStats(stats) {
     reason: reasons[0] || '',
     reasons,
     percent: Number(stats.percent) || 0,
-    maxUploadBytes: Number.isSafeInteger(advertisedMax) && advertisedMax > 0 ? advertisedMax : MAX_UPLOAD_BYTES,
     storage: {
       used: Number(stats.storageBytes) || 0,
       limit: Number(stats.storageLimit) || 0,
@@ -1113,7 +1078,6 @@ function filesSignatureOf(files) {
     files.downloadEnabled,
     files.reason,
     files.percent,
-    files.maxUploadBytes,
     files.storage.used,
     files.files.live,
     files.classA.used,
@@ -1639,24 +1603,6 @@ async function uploadAttachment(file, kind, durationMs, onProgress, record) {
   const name = safeDisplayName(file.name || 'file')
   const remoteName = 'att_' + Date.now() + '_' + randomHex(3) + '_' + objectKeyExtension(name, file.type)
 
-  /*
-   * Refuse an oversized file before reading a single byte. The check is local,
-   * so a 100 MB (or larger) file never has to be loaded into the page or sent
-   * to the server just to be told it does not fit. The composer pre-filters the
-   * normal picker/paste/drop flows too; this guard is what covers a direct
-   * chat.sendFiles() call.
-   */
-  const maxBytes =
-    filesState.available && Number.isSafeInteger(filesState.maxUploadBytes) && filesState.maxUploadBytes > 0
-      ? filesState.maxUploadBytes
-      : MAX_UPLOAD_BYTES
-  if (Number.isFinite(file.size) && file.size > maxBytes) {
-    throw new Error(
-      '「' + name + '」大小 ' + uploadSizeText(file.size) +
-      '，超过单个文件上限 ' + uploadLimitText(maxBytes) + '，未发送',
-    )
-  }
-
   /* Near the R2 free tier the Worker refuses the PUT; refuse it here first so a
      paused feature does not even send a request, and so the user gets the same
      Chinese reason the server would have sent. */
@@ -1702,11 +1648,11 @@ async function uploadAttachment(file, kind, durationMs, onProgress, record) {
     throw err
   }
   if (response.status !== 200) {
-    /* A 413 can come from the Worker (JSON, the explicit 100 MB message) or from
-       Cloudflare itself when the zone's plan caps the request body (HTML, no
-       Worker ever runs). The fallback keeps the second case understandable. */
+    /* A 413 can come from the Worker or from Cloudflare itself when the zone's
+       plan caps a single request body (HTML, no Worker ever runs). The fallback
+       keeps the second case understandable. */
     const fallback = response.status === 413
-      ? '文件太大，超过服务器允许的单文件上限'
+      ? '文件发送失败：服务器拒绝了本次请求（413）'
       : '文件发送失败'
     const message = response.body && typeof response.body.error === 'string' && response.body.error
       ? response.body.error
