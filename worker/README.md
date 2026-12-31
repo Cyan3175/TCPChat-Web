@@ -88,6 +88,14 @@ See [Human verification (Turnstile)](#human-verification-turnstile) for the
 enforcement points, the pairing rules, the error statuses and the Cloudflare test
 keys that make local testing possible without a real widget.
 
+`TURNSTILE_ENABLED` is the master switch for the whole feature. The deployed
+`wrangler.toml` currently sets it to `"false"`: the site-open gate, the
+login/register widget and the `/admin` widget are all off, while every line of
+the Turnstile implementation, the site key, the hostname list and the
+`TURNSTILE_SECRET_KEY` secret stay in place. Change the value to `"true"` and
+redeploy to restore the challenges; leaving the variable absent keeps the
+historical behaviour (the challenge is driven by the key pair above).
+
 ## Accounts, rooms and auth
 
 Accounts live in one dedicated Durable Object, the instance named `auth`, using
@@ -859,12 +867,21 @@ is only ever sent to Cloudflare inside the siteverify request body.
 | --- | --- | --- |
 | `TURNSTILE_SITE_KEY` | `[vars]`, public | widget key relayed by `/api/config` only when the secret is also set; empty when unset |
 | `TURNSTILE_SECRET_KEY` | Worker secret | verification secret; **unset means the challenge is off** |
+| `TURNSTILE_ENABLED` | `[vars]`, master switch | `"false"` (or `0`/`off`/`no`) turns every challenge off while the code and keys stay; `"true"` or absent keeps the historical behaviour |
 
 ### Human verification (Turnstile)
 
 Set the site key in `wrangler.toml` `[vars]` (or Dashboard → Variables) and the
 secret with `npx wrangler secret put TURNSTILE_SECRET_KEY`: they are one
 deployment step. Local runs can pass both with `wrangler dev --var`.
+
+When `TURNSTILE_ENABLED` is explicitly false-y, `/api/config` publishes no site
+key and always answers `humanVerified: false`, no human-proof cookie is accepted
+or minted, and register/login run without a token; the site-open gate and the
+`/admin` widget disappear with them. On a deployment that still has a secret
+(production) the per-IP/per-name `authThrottle` keeps running, so the switch
+removes the challenge only. Everything below describes the enabled state
+(`"true"` or the variable absent).
 
 The two halves are deliberately not interchangeable:
 

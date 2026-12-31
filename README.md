@@ -152,10 +152,18 @@ cookie，所以刷新页面会自动换一个新的登录令牌、不用再输�
 
 ## 人机验证
 
-登录和注册（包括管理后台 `/admin` 的登录表单）默认要过 **Cloudflare Turnstile**
-人机验证——浏览器完成验证后拿到的一次性 token 会随登录请求发给 Worker，Worker
-再到 Cloudflare 校验，没通过就拒绝，防止脚本批量注册或撞库。已经登录的会话、以及
-刷新页面后的自动恢复不需要重复验证。
+> **当前状态：已关闭，代码保留备用。** 线上部署在 `wrangler.toml` 里设置了
+> `TURNSTILE_ENABLED = "false"`：打开页面不会再弹开屏验证，登录/注册卡片和
+> 管理后台 `/admin` 也不再出现验证组件。Turnstile 的全部实现代码、站点 key、
+> hostname 校验配置和 Worker secret 都原样保留。以后要恢复验证：把
+> `TURNSTILE_ENABLED` 改回 `"true"`，重新执行 `npm run build` 和
+> `node scripts/deploy.mjs` 即可，无需重新配置密钥。
+
+开启人机验证时，登录和注册（包括管理后台 `/admin` 的登录表单）要过 **Cloudflare
+Turnstile** 人机验证——浏览器完成验证后拿到的一次性 token 会随登录请求发给
+Worker，Worker 再到 Cloudflare 校验，没通过就拒绝，防止脚本批量注册或撞库。已经
+登录的会话、以及刷新页面后的自动恢复不需要重复验证。下面描述的都是**开启时**的
+行为：
 
 - 页面从 `GET /api/config` 读取 Turnstile 的站点 key，在登录卡片里渲染验证组件；
   浏览器需要能访问 `challenges.cloudflare.com` 才能显示它；
@@ -187,8 +195,10 @@ cookie，所以刷新页面会自动换一个新的登录令牌、不用再输�
   并对页面响应发送 HSTS；同时禁止本站页面被其他站点用 iframe 嵌入
   （`frame-ancestors 'none'` / `X-Frame-Options: DENY`），避免点击劫持
   让人替别人完成验证；
-- 生产配置：Worker 变量 `TURNSTILE_SITE_KEY`（公开站点 key，可写在 `wrangler.toml`
-  的 `[vars]`）+ secret `TURNSTILE_SECRET_KEY`（`npx wrangler secret put`）；
+- 生产配置：`TURNSTILE_ENABLED`（总开关，`"true"` 开启 / `"false"` 关闭；留空按
+  旧行为，即配好 key 对就开启）+ 变量 `TURNSTILE_SITE_KEY`（公开站点 key，写在
+  `wrangler.toml` 的 `[vars]`）+ secret `TURNSTILE_SECRET_KEY`（`npx wrangler secret put`）；
+  关闭时这些密钥和配置都不需要删除；
 - **本地开发**两个 key 都不设置时，页面不显示验证、服务端也跳过校验，行为和以前
   完全一样（自动化回归测试也跑在这种模式下）。
 

@@ -103,6 +103,14 @@ DASHBOARD_ADMINS = "Cyanclay"
 # never placed in this file. Register and login are refused without a valid
 # token when the secret is present; with neither key set (local development)
 # the check is skipped and the old token-free flow is kept for the tests.
+#
+# TURNSTILE_ENABLED is the master switch for the whole feature. The current
+# deployment turns human verification OFF with "false" while keeping every bit
+# of the implementation, the keys and the secret in place. Set it back to
+# "true" and redeploy to restore the site-open, login/register and /admin
+# challenges. When the variable is absent or blank the feature keeps its
+# historical behaviour (on once both halves of the key pair are configured).
+TURNSTILE_ENABLED = "false"
 TURNSTILE_SITE_KEY = "0x4AAAAAAGKNVB4OcnTC6ZtL"
 
 # Turnstile hostnames allowed to have minted a token. When this is set (and the

@@ -4754,7 +4754,7 @@ const turnstileState = { token: '', widget: null, human: false }
 /**
  * Drop the static first-paint card in web/index.html.
  *
- * It says "正在准备人机验证…" while app.js loads. As soon as this module knows
+ * It says "正在载入…" while app.js loads. As soon as this module knows
  * whether a widget is needed — or renders the real gate — the placeholder has
  * done its job and must not paint behind the real card.
  */

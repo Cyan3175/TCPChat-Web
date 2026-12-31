@@ -93,18 +93,20 @@
   </head>
   <body data-glass="off" data-web="on">
     <!--
-      The opening human check owns the first paint.
+      The boot card owns the first paint.
 
       This static card is what a visitor sees before app.js has even executed:
-      #app is hidden by web.css until boot.js has run the Turnstile check (or the
-      deployment has no challenge and the check resolves immediately). The shim
-      replaces this placeholder with the real verification card, so an
-      unverified visitor never sees the chat interface flash first.
+      #app is hidden by web.css until boot.js has run the opening check. When
+      the deployment has human verification switched on, the shim replaces
+      this placeholder with the real Turnstile card, so an unverified visitor
+      never sees the chat interface flash first. When it is switched off (the
+      current deployment), the check resolves immediately and the card is
+      removed before the chat interface is shown.
     -->
     <div id="web-boot-gate" class="web-boot-gate" aria-live="polite">
       <div class="web-boot-card">
         <h1>TCP Chat</h1>
-        <p class="web-boot-note">正在准备人机验证…</p>
+        <p class="web-boot-note">正在载入…</p>
       </div>
     </div>
 

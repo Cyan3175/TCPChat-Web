@@ -2210,6 +2210,25 @@ function turnstileSecret(env) {
 }
 
 /**
+ * Whether the human-verification feature is switched on for this deployment.
+ *
+ * `TURNSTILE_ENABLED` is the deployment's on/off switch for the whole feature.
+ * Absent, null or blank keeps the historical behaviour (on once the site key
+ * and secret are configured); an explicit false-y value ("false", "0", "off",
+ * "no", case-insensitive) turns the challenge off everywhere while the entire
+ * Turnstile implementation and configuration stay in the code, so restoring it
+ * is only a matter of setting this variable back to "true" and redeploying.
+ *
+ * @param {Record<string, any>} env
+ * @returns {boolean}
+ */
+function turnstileEnabled(env) {
+  const raw = env.TURNSTILE_ENABLED;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return true;
+  return !/^(0|false|off|no)$/i.test(String(raw).trim());
+}
+
+/**
  * The site key the browser may be told about, or '' when it must not render one.
  *
  * The key and the secret are one deployment pair, so the public config publishes
@@ -2226,6 +2245,9 @@ function turnstileSecret(env) {
  * @returns {string}
  */
 function publicTurnstileSiteKey(env) {
+  /* A deployment with human verification switched off never renders a widget,
+     even though the site key and the production secret are still configured. */
+  if (!turnstileEnabled(env)) return '';
   const siteKey = turnstileSiteKey(env);
   if (siteKey === '') return '';
   return turnstileSecret(env) === '' ? '' : siteKey;
@@ -2365,6 +2387,7 @@ function fromHex(text) {
  * @returns {Promise<boolean>}
  */
 async function humanCookieValid(request, env) {
+  if (!turnstileEnabled(env)) return false;
   if (turnstileSecret(env) === '') return false;
   const raw = cookieValue(request.headers.get('Cookie'), HUMAN_COOKIE_NAME);
   if (!raw) return false;
@@ -2431,6 +2454,19 @@ async function withHumanProof(response, request, env, turnstile) {
  * @returns {Promise<{ ok: true, skipped: boolean, fresh?: boolean }|{ ok: false, status: number, error: string }>}
  */
 async function verifyTurnstile(request, env, token, expectedAction = 'login') {
+  /*
+   * The deployment's explicit off switch: no token is required and no
+   * human-proof cookie is minted (fresh:false), so stale proofs cannot outlive
+   * the switch. When a secret is still configured the per-IP/per-name auth
+   * throttle keeps running (skipped:false), so turning the challenge off does
+   * not also remove brute-force limits on the real site. Locally (no secret)
+   * the result stays skipped, exactly as it was before the switch existed.
+   */
+  if (!turnstileEnabled(env)) {
+    return turnstileSecret(env) === ''
+      ? { ok: true, skipped: true }
+      : { ok: true, skipped: false, fresh: false };
+  }
   const secret = turnstileSecret(env);
   if (secret === '') {
     /*
