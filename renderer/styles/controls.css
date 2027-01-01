@@ -682,6 +682,46 @@ html[data-ui='site'] .select {
   background-repeat: no-repeat;
 }
 
+/* The font combobox shares the select frame, but its triangle is a real child
+   (always visible, even while the editable input has focus). Suppress the
+   native select's gradient arrow on this one wrapper. */
+html[data-ui='site'] .font-picker.select {
+  padding-right: 34px;
+  background-image: none;
+  cursor: text;
+}
+
+html[data-ui='site'] .font-picker-input::placeholder {
+  color: var(--site-text-placeholder);
+}
+
+html[data-ui='site'] .font-picker.select:focus-within {
+  outline: none;
+  border-color: var(--ctl-input-focus);
+  background-color: var(--site-bg-input-hover);
+  background-image: none;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ctl-focus) 16%, transparent);
+}
+
+html[data-ui='site'] .font-picker-list {
+  border-color: var(--site-border-subtle);
+  border-radius: var(--ctl-radius-row);
+  box-shadow: var(--site-shadow-dropdown);
+}
+
+html[data-ui='site'] .font-picker-option {
+  border-radius: var(--ctl-radius-row);
+}
+
+html[data-ui='site'] .font-picker-option:hover,
+html[data-ui='site'] .font-picker-option.is-active {
+  background: var(--ctl-row-hover-fill);
+}
+
+html[data-ui='site'] .font-picker-option.is-selected {
+  color: var(--site-brand);
+}
+
 /* ------------------------------------------------------------------ */
 /* Gate card and dialog cards                                         */
 /* ------------------------------------------------------------------ */

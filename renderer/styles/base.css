@@ -282,6 +282,127 @@ a:hover {
 }
 
 /*
+ * Font picker: an editable combobox sharing the select's frame. Its triangle is
+ * a real child, so it is always painted (the datalist arrow was hover-only in
+ * Chromium), and its list is a normal in-dialog element that cannot silently
+ * refuse to open.
+ */
+.select.font-picker {
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding-right: 34px;
+  background-image: none;
+  cursor: text;
+}
+
+.font-picker-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: text;
+  user-select: text;
+}
+
+.font-picker-input::placeholder {
+  color: var(--dsw-alias-label-caption);
+}
+
+.font-picker-arrow {
+  position: absolute;
+  top: 50%;
+  right: 16px;
+  width: 0;
+  height: 0;
+  border-top: 5px solid currentColor;
+  border-right: 5px solid transparent;
+  border-left: 5px solid transparent;
+  transform: translateY(-50%);
+  opacity: 0.78;
+  pointer-events: none;
+}
+
+.font-picker:focus-within {
+  outline: none;
+  border-color: var(--dsw-alias-state-business-primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 22%, transparent);
+}
+
+.font-picker-list {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  left: 0;
+  z-index: 60;
+  max-height: 220px;
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  box-shadow: var(--dsw-elevation-prominent, 0 18px 48px rgba(0, 0, 0, 0.24));
+}
+
+.font-picker-list[hidden] {
+  display: none;
+}
+
+.font-picker-list.is-above {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+
+.font-picker-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: var(--dsw-radius-sm);
+  font-size: 13px;
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+.font-picker-option:hover,
+.font-picker-option.is-active {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.font-picker-option.is-selected {
+  color: var(--dsw-alias-state-business-primary);
+  font-weight: 600;
+}
+
+.font-picker-option-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.font-picker-option-note {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.font-picker-empty {
+  padding: 7px 10px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+}
+
+/*
  * Text selection. DSH tints it with --dsw-alias-bg-document-selection (40% of
  * its blue over whatever is behind); the app had no rule at all and inherited
  * the browser default, which is the one visible place the port did not reach.

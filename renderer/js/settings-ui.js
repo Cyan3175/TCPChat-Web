@@ -168,16 +168,32 @@ function buildDialog(state) {
 
   // ---- appearance ----
   const fontInput = h('input', {
-    class: 'input',
+    class: 'font-picker-input',
     id: 'set-font',
     type: 'text',
-    list: 'font-list',
     value: state.fontFamily ?? '',
     placeholder: '留空 = 系统默认字体',
     autocomplete: 'off',
+    spellcheck: 'false',
+    role: 'combobox',
+    'aria-autocomplete': 'list',
+    'aria-haspopup': 'listbox',
+    'aria-expanded': 'false',
+    'aria-controls': 'font-list',
   })
-  const fontList = h('datalist', { id: 'font-list' })
-  for (const family of FALLBACK_FONTS) fontList.append(h('option', { value: family }))
+  const fontList = h('div', {
+    class: 'font-picker-list',
+    id: 'font-list',
+    role: 'listbox',
+    'aria-label': '界面字体',
+    hidden: true,
+  })
+  const fontArrow = h('span', { class: 'font-picker-arrow', 'aria-hidden': 'true' })
+  const fontPickerWrap = h('div', { class: 'select font-picker', id: 'set-font-picker' }, [
+    fontInput,
+    fontArrow,
+    fontList,
+  ])
 
   const fontPreview = h('div', {
     class: 'font-preview',
@@ -185,9 +201,236 @@ function buildDialog(state) {
     text: '中文示例 Aa Bb 0123 — The quick brown fox',
   })
   const applyPreview = () => {
-    fontPreview.style.fontFamily = fontInput.value.trim() || 'var(--dsw-font-family)'
+    const family = fontInput.value.trim()
+    fontPreview.style.fontFamily = family
+      ? `"${family.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}", var(--dsw-font-family-fallback)`
+      : 'var(--dsw-font-family)'
   }
   fontInput.addEventListener('input', applyPreview)
+
+  /*
+   * Editable font combobox.
+   *
+   * The old text input + <datalist> relied on Chromium's datalist popup, which
+   * has no reliable arrow and sometimes refuses to open at all. This wrapper
+   * keeps the free-text input (so a font name can still be typed) but paints its
+   * own triangle and opens a real in-dialog list on every focus/click. The
+   * fallback families are present from the first frame; installed fonts are
+   * merged in asynchronously and re-render the open list when they arrive.
+   */
+  const fontOptions = []
+  const fontKeys = new Set()
+  const addFontOption = (family, note = '') => {
+    const value = String(family ?? '').trim()
+    if (value === '') return false
+    const key = value.toLowerCase()
+    if (fontKeys.has(key)) return false
+    fontKeys.add(key)
+    fontOptions.push({ value, note })
+    return true
+  }
+  for (const family of FALLBACK_FONTS) addFontOption(family)
+  if (state.fontFamily) addFontOption(state.fontFamily)
+
+  let fontListOpen = false
+  let fontFilter = ''
+  let fontActive = 0
+  let fontVisible = []
+  let suppressFontOpen = false
+  let fontScroller = null
+  const onFontScroll = () => closeFontList()
+
+  const onFontOutside = (event) => {
+    if (!fontPickerWrap.contains(event.target)) closeFontList()
+  }
+
+  function closeFontList() {
+    if (!fontListOpen) return false
+    fontListOpen = false
+    fontList.hidden = true
+    fontPickerWrap.classList.remove('is-open')
+    fontInput.setAttribute('aria-expanded', 'false')
+    fontInput.removeAttribute('aria-activedescendant')
+    document.removeEventListener('pointerdown', onFontOutside, true)
+    if (fontScroller) {
+      fontScroller.removeEventListener('scroll', onFontScroll)
+      fontScroller = null
+    }
+    window.removeEventListener('resize', onFontScroll)
+    return true
+  }
+
+  function renderFontList(selectCurrent = false) {
+    if (!fontListOpen) return
+    const value = fontInput.value.trim()
+    const current = value.toLowerCase()
+    const items = []
+    if (fontFilter === '') items.push({ value: '', label: '系统默认（留空）', note: '' })
+    for (const option of fontOptions) {
+      if (fontFilter === '' || option.value.toLowerCase().includes(fontFilter)) {
+        items.push({ value: option.value, label: option.value, note: option.note })
+      }
+    }
+    if (fontFilter !== '' && !fontOptions.some((option) => option.value.toLowerCase() === current)) {
+      items.unshift({ value, label: value, note: '自定义字体' })
+    }
+    if (selectCurrent) {
+      const selected = items.findIndex((item) => item.value.toLowerCase() === current)
+      fontActive = selected >= 0 ? selected : 0
+    }
+    if (fontActive >= items.length) fontActive = Math.max(0, items.length - 1)
+    fontVisible = items
+    fontList.textContent = ''
+    items.forEach((item, index) => {
+      const selected = item.value.toLowerCase() === current
+      const row = h(
+        'div',
+        {
+          class:
+            'font-picker-option' +
+            (index === fontActive ? ' is-active' : '') +
+            (selected ? ' is-selected' : ''),
+          id: 'font-option-' + index,
+          role: 'option',
+          'aria-selected': selected ? 'true' : 'false',
+        },
+        [
+          h('span', { class: 'font-picker-option-name', text: item.label }),
+          item.note ? h('span', { class: 'font-picker-option-note', text: item.note }) : null,
+        ],
+      )
+      row.addEventListener('mousedown', (event) => event.preventDefault())
+      row.addEventListener('click', (event) => {
+        /* The picker sits inside a <label class="field">; without this the
+           label activation would click/focus the input after the choice and
+           immediately reopen the list. */
+        event.preventDefault()
+        event.stopPropagation()
+        chooseFont(item.value)
+      })
+      fontList.append(row)
+    })
+    if (items.length === 0) {
+      fontList.append(h('div', { class: 'font-picker-empty', text: '没有匹配的字体' }))
+      fontInput.removeAttribute('aria-activedescendant')
+    } else {
+      fontInput.setAttribute('aria-activedescendant', 'font-option-' + fontActive)
+      const activeEl = fontList.querySelector('.is-active')
+      if (activeEl) {
+        const top = activeEl.offsetTop
+        const bottom = top + activeEl.offsetHeight
+        if (top < fontList.scrollTop) fontList.scrollTop = top
+        else if (bottom > fontList.scrollTop + fontList.clientHeight) {
+          fontList.scrollTop = bottom - fontList.clientHeight
+        }
+      }
+    }
+  }
+
+  /*
+   * Keep the list inside the modal body's scroll viewport: open downward when
+   * there is room, otherwise flip above the field and cap its height to the
+   * available side. Without this the modal body clips a long list near the
+   * bottom of the dialog.
+   */
+  function positionFontList() {
+    const scroller = fontPickerWrap.closest('.modal-body')
+    const bounds = scroller ? scroller.getBoundingClientRect() : { top: 0, bottom: window.innerHeight }
+    const rect = fontPickerWrap.getBoundingClientRect()
+    const below = bounds.bottom - rect.bottom - 8
+    const above = rect.top - bounds.top - 8
+    const placeAbove = below < 160 && above > below
+    const space = Math.max(90, placeAbove ? above : below)
+    fontList.classList.toggle('is-above', placeAbove)
+    fontList.style.maxHeight = Math.min(220, Math.floor(space)) + 'px'
+  }
+
+  function openFontList(resetFilter = false) {
+    if (resetFilter) fontFilter = ''
+    if (!fontListOpen) {
+      fontListOpen = true
+      fontList.hidden = false
+      fontPickerWrap.classList.add('is-open')
+      fontInput.setAttribute('aria-expanded', 'true')
+      document.addEventListener('pointerdown', onFontOutside, true)
+      fontScroller = fontPickerWrap.closest('.modal-body')
+      if (fontScroller) fontScroller.addEventListener('scroll', onFontScroll, { passive: true })
+      window.addEventListener('resize', onFontScroll)
+      positionFontList()
+    }
+    renderFontList(resetFilter)
+  }
+
+  function chooseFont(value) {
+    fontInput.value = value
+    applyPreview()
+    closeFontList()
+    if (document.activeElement !== fontInput) {
+      /* Focus normally opens the list, but choosing an option must leave it
+         closed even when the click did not already focus the input. */
+      suppressFontOpen = true
+      fontInput.focus({ preventScroll: true })
+      suppressFontOpen = false
+    }
+  }
+
+  fontInput.addEventListener('focus', () => {
+    if (suppressFontOpen) return
+    openFontList(true)
+  })
+  fontInput.addEventListener('click', () => {
+    if (!fontListOpen) openFontList(true)
+  })
+  fontInput.addEventListener('input', () => {
+    fontFilter = fontInput.value.trim().toLowerCase()
+    fontActive = 0
+    if (!fontListOpen) openFontList(false)
+    else renderFontList()
+  })
+  fontInput.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      if (!fontListOpen) {
+        openFontList(true)
+        return
+      }
+      if (fontVisible.length > 0) {
+        const delta = event.key === 'ArrowDown' ? 1 : -1
+        fontActive = (fontActive + delta + fontVisible.length) % fontVisible.length
+        renderFontList()
+      }
+      return
+    }
+    if (event.key === 'Enter' && fontListOpen && fontVisible.length > 0) {
+      event.preventDefault()
+      chooseFont(fontVisible[fontActive].value)
+      return
+    }
+    if (event.key === 'Tab') closeFontList()
+  })
+  fontPickerWrap.addEventListener('mousedown', (event) => {
+    if (event.target === fontInput || fontList.contains(event.target)) return
+    event.preventDefault()
+    fontInput.focus()
+    openFontList(true)
+  })
+  fontPickerWrap.addEventListener('focusout', (event) => {
+    if (event.relatedTarget instanceof Node && fontPickerWrap.contains(event.relatedTarget)) return
+    closeFontList()
+  })
+
+  const fontPicker = {
+    addFonts(families) {
+      let added = false
+      for (const family of families) {
+        if (addFontOption(family)) added = true
+      }
+      if (added && fontListOpen) renderFontList()
+      return added
+    },
+    closeList: closeFontList,
+    isOpen: () => fontListOpen,
+  }
 
   const themeSelect = h('select', { class: 'select', id: 'set-theme' }, [
     h('option', { value: '0', text: '跟随系统' }),
@@ -234,7 +477,7 @@ function buildDialog(state) {
   body.append(
     h('div', { class: 'settings-group' }, [
       h('div', { class: 'settings-group-title', text: '外观' }),
-      field('界面字体', h('div', {}, [fontInput, fontList]), '下拉选择本机字体，也可以直接输入字体名；留空使用系统默认'),
+      field('界面字体', fontPickerWrap, '点击右侧三角形展开字体列表，也可以直接输入字体名；留空使用系统默认'),
       fontPreview,
       field('主题', themeSelect),
       h('div', { class: 'field' }, [
@@ -361,7 +604,7 @@ function buildDialog(state) {
     ]),
   ])
 
-
+  dialog._fontPicker = fontPicker
   return dialog
 }
 
@@ -397,17 +640,21 @@ export async function openSettings(state) {
   // never waits on it.
   void queryFontFamilies().then((families) => {
     if (!families.length) return
-    const datalist = dialog.querySelector('#font-list')
-    if (!datalist) return
-    for (const family of families) datalist.append(h('option', { value: family }))
+    dialog._fontPicker?.addFonts(families)
   })
 
   const close = () => {
+    dialog._fontPicker?.closeList?.()
     mask.remove()
     window.removeEventListener('keydown', onKey, true)
   }
   const onKey = (event) => {
     if (event.key === 'Escape') {
+      if (dialog._fontPicker?.isOpen?.()) {
+        dialog._fontPicker.closeList()
+        event.stopPropagation()
+        return
+      }
       event.stopPropagation()
       close()
     }
