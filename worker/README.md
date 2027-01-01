@@ -988,12 +988,16 @@ Attachment keys must be 1-200 characters of letters, digits, dot, underscore or
 hyphen, with no slash, no backslash, no .. and no leading dot. There is no
 application-level per-file size limit: files larger than the single-request path
 are uploaded with the R2 multipart routes (`/api/files/upload/init`, `part`,
-`complete`, `abort`), which the web client uses above 8 MiB in 5 MiB parts.
+`complete`, `abort`), which the web client uses above 8 MiB in 8 MiB parts
+(growing up to 64 MiB for extremely large files so the 10,000-part limit holds).
 Actual bounds are the storage quota / rolling storage cap, Cloudflare's
 single-request body limit, and R2's own limits (5 TiB per object, 10,000 parts).
 The single-PUT path buffers small bodies (up to 25 MB) so they can be hashed and
 deduplicated; larger bodies are streamed straight into R2 and are **not
-deduplicated**, because the bytes are never all in memory at once. Bytes are served
+deduplicated**, because the bytes are never all in memory at once. Multipart
+parts up to 12 MiB (the web client's normal 8 MiB part) are buffered and handed
+to R2 as bytes — the fast path; only the larger parts used by enormous files
+are streamed, so those cannot exhaust the isolate's memory. Bytes are served
 with the content type of their extension, with
 `Content-Disposition: attachment; filename="<display name>"` and with
 Cache-Control: private, max-age=31536000, immutable —
@@ -1060,9 +1064,18 @@ characters and path separators in `attach.name` at message validation time.
 
 Files above the single-request ceiling use R2 multipart uploads: `POST
 /api/files/upload/init { name, size, partCount }`, then `PUT
-/api/files/upload/part?uploadId=&partNumber=` per 5 MiB part (parts may be sent
-concurrently; the index ledger serialises its writes), `POST
+/api/files/upload/part?uploadId=&partNumber=` per 8 MiB part (parts may be sent
+concurrently — the web client runs four at a time on desktop and two on iOS; the
+index ledger serialises only its small reserve/commit bookkeeping), `POST
 /api/files/upload/complete`, and `POST /api/files/upload/abort` for cancellation.
+The Worker reserves the part's Class A write before storing it. Parts up to
+`MAX_BUFFERED_MPU_PART_BYTES` (12 MiB) are read into memory and passed to R2's
+`uploadPart` as bytes, which is the fastest path; a larger part must carry a
+Content-Length and is streamed from `request.body` instead, so the parts that
+enormous files grow into cannot approach the isolate's 128 MB memory limit. A
+caller without Content-Length is buffered under the 25 MB ceiling and must
+supply a length above that.
+
 The Worker records the ledger row in `multipart_uploads` and reserves the full
 size at init, so the quota guard accounts for an upload that is still in flight.
 `partCount` is recorded so the final part may be shorter than 5 MiB (R2's

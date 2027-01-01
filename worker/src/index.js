@@ -191,6 +191,15 @@ const MAX_CALL_SIGNAL_BYTES = 64 * 1024;
 const MAX_BUFFERED_UPLOAD_BYTES = 25 * 1024 * 1024;
 
 /**
+ * Multipart parts up to this size are buffered before R2's uploadPart; larger
+ * parts are streamed from request.body. The web client's normal part is 8 MiB
+ * (four in flight), so ordinary uploads take the fast buffered path while a
+ * multi-hundred-GB file's growing parts cannot approach the isolate's 128 MB
+ * memory limit.
+ */
+const MAX_BUFFERED_MPU_PART_BYTES = 12 * 1024 * 1024;
+
+/**
  * R2 multipart upload: every part except the last must be at least this big.
  * The client sends fixed-size parts well above this, so a part below the
  * minimum is a client bug the index refuses before R2 would.
@@ -5773,9 +5782,11 @@ async function handleFileUploadInit(request, env, identity, ctx) {
 /**
  * PUT /api/files/upload/part?uploadId=...&partNumber=...: upload one chunk.
  *
- * The part body is the raw chunk (under the request-body ceiling). The ledger
- * reserves the Class A write before the R2 part is stored, so a refusal never
- * reaches R2.
+ * The part body is the raw chunk (under the request-body ceiling). Normal parts
+ * (up to MAX_BUFFERED_MPU_PART_BYTES) are buffered and handed to R2 as bytes;
+ * larger parts are streamed from request.body once their Content-Length has
+ * been recorded. The ledger reserves the Class A write before the R2 part is
+ * stored, so a refusal never reaches R2.
  *
  * @param {Request} request
  * @param {Record<string, any>} env
@@ -5793,13 +5804,20 @@ async function handleFileUploadPart(request, env, url, identity) {
   const lengthHeader = request.headers.get('Content-Length');
   const declared = lengthHeader === null ? NaN : Number(lengthHeader);
   const hasDeclared = Number.isSafeInteger(declared) && declared >= 0;
-  const bytes = hasDeclared
-    ? new Uint8Array(await request.arrayBuffer())
-    : await readBodyCapped(request, MAX_BUFFERED_UPLOAD_BYTES);
-  if (bytes === null) {
-    return fail('上传请求必须提供 Content-Length 才能发送，未上传', 411);
+  /* Normal 8 MiB parts take the fast buffered path. A larger part (only huge
+     files grow past 12 MiB) goes straight from the request stream to R2: it
+     needs a declared length, which the browser's XHR always sends. */
+  const streamed = hasDeclared && declared > MAX_BUFFERED_MPU_PART_BYTES;
+  let bytes = null;
+  if (!streamed) {
+    bytes = hasDeclared
+      ? new Uint8Array(await request.arrayBuffer())
+      : await readBodyCapped(request, MAX_BUFFERED_UPLOAD_BYTES);
+    if (bytes === null) {
+      return fail('上传请求必须提供 Content-Length 才能发送，未上传', 411);
+    }
   }
-  const size = bytes.byteLength;
+  const size = streamed ? declared : bytes.byteLength;
   if (!env.FILES) return fail('server misconfigured: the FILES bucket is not bound', 500);
   const upload = await readInternalJson(await callIndex(env, '/index/files/mpu-part-reserve', { uploadId, partNumber, size }));
   if (!upload) return fail('服务器开小差了，请重试', 500);
@@ -5821,7 +5839,10 @@ async function handleFileUploadPart(request, env, url, identity) {
   let etag = '';
   try {
     const mpu = await env.FILES.resumeMultipartUpload(objectKey, uploadId);
-    const part = await mpu.uploadPart(partNumber, bytes);
+    const part = await mpu.uploadPart(
+      partNumber,
+      streamed ? (request.body ?? new Uint8Array(0)) : bytes,
+    );
     etag = part && typeof part.etag === 'string' ? part.etag : '';
   } catch (err) {
     console.error('r2 multipart part failed for ' + objectKey + ' part ' + partNumber + ': ' + (err && err.message ? err.message : String(err)));

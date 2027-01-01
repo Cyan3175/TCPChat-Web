@@ -653,30 +653,37 @@ async function apiJson(path, options) {
  */
 
 /**
- * Size of one multipart part. R2 requires every part except the last to be at
- * least 5 MiB; the Worker gets `partCount` in /upload/init, which is what makes a
- * short final part legal. 5 MiB stays well under Cloudflare's request-body
- * ceiling and keeps a phone's per-PUT memory small.
+ * Multipart part sizing.
+ *
+ * R2 requires every part except the last to be at least 5 MiB, and Cloudflare
+ * caps one Worker request body (100 MB on Free/Pro, more on higher plans). The
+ * old client used the 5 MiB minimum for every file, so a 100 MiB upload was 20
+ * requests and 40 serialised ledger round-trips. The default part is now 8 MiB
+ * (13 parts for 100 MiB), which cuts that overhead while keeping each part small
+ * enough for the Worker to buffer it comfortably. For extremely large files the
+ * part grows (up to 64 MiB) so the total never exceeds R2's 10,000 part limit;
+ * the Worker streams those rare oversized parts instead of buffering them.
  */
-const UPLOAD_CHUNK_BYTES = 5 * 1024 * 1024
-
-/** R2 multipart's minimum part size, written down where the part size is chosen. */
-/* (A part is UPLOAD_CHUNK_BYTES = 5 MiB, the R2 minimum; the Worker gets
-   `partCount` so a short final part is legal.) */
+const UPLOAD_CHUNK_MIN_BYTES = 5 * 1024 * 1024
+const UPLOAD_CHUNK_TARGET_BYTES = 8 * 1024 * 1024
+const UPLOAD_CHUNK_MAX_BYTES = 64 * 1024 * 1024
+const UPLOAD_MAX_PARTS = 10000
 
 /**
- * Files above this size are uploaded as R2 multipart even though one PUT could
- * still carry them: a single 25 MiB buffered PUT is the path that made Safari
- * look frozen, and multipart is resumable per part. Smaller files keep the one
- * durable deduped PUT (the e2e suites assert exactly one PUT for them).
+ * Files above this size use R2 multipart so several parts are in flight at
+ * once (and WebKit, whose single-PUT path made big uploads look frozen, always
+ * uses multipart). Smaller files keep the one durable deduped PUT: one request
+ * is faster than init + one part + complete, and the e2e suites assert exactly
+ * one PUT for them.
  */
 const MULTIPART_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024
 
 /** A JSON API call that has not answered by then is reported as a timeout. */
 const JSON_TIMEOUT_MS = 20000
 
-/** One upload part that has not finished by then is reported as a timeout. */
-const UPLOAD_TIMEOUT_MS = 120000
+/** One upload part that has not finished by then is reported as a timeout.
+    Sized for an 8 MiB part on a slow link (the old 5 MiB ceiling was 120 s). */
+const UPLOAD_TIMEOUT_MS = 180000
 
 /** How often an upload progress callback may fire, at most (Safari layout storms). */
 const UPLOAD_PROGRESS_INTERVAL_MS = 250
@@ -973,18 +980,34 @@ function throttledProgress(onProgress) {
   }
 }
 
-/** The multipart parts of one upload, at the fixed part size. */
+/** The size of one part: 8 MiB, scaled up only for files over 80 GB. */
+function uploadPartBytesFor(total) {
+  let size = UPLOAD_CHUNK_TARGET_BYTES
+  if (total > UPLOAD_MAX_PARTS * size) {
+    size = Math.ceil(total / UPLOAD_MAX_PARTS)
+    size = Math.ceil(size / (1024 * 1024)) * 1024 * 1024
+  }
+  return Math.min(UPLOAD_CHUNK_MAX_BYTES, Math.max(UPLOAD_CHUNK_MIN_BYTES, size))
+}
+
+/** The multipart parts of one upload. */
 function uploadPartsOf(total) {
+  const chunkBytes = uploadPartBytesFor(total)
   const parts = []
-  for (let offset = 0; offset < total; offset += UPLOAD_CHUNK_BYTES) {
-    parts.push({ start: offset, end: Math.min(offset + UPLOAD_CHUNK_BYTES, total) })
+  for (let offset = 0; offset < total; offset += chunkBytes) {
+    parts.push({ start: offset, end: Math.min(offset + chunkBytes, total) })
   }
   return parts
 }
 
-/** How many multipart parts may be in flight at once (iOS is more conservative). */
+/**
+ * How many multipart parts may be in flight at once.
+ *
+ * Four parallel streams keep a high-latency link busy without opening enough
+ * HTTP/2 streams (or browser XHRs) to risk edge throttling; iOS stays at two.
+ */
 function uploadPartConcurrency() {
-  return isIosWebKit() ? 2 : 3
+  return isIosWebKit() ? 2 : 4
 }
 
 /**
@@ -1691,12 +1714,12 @@ async function uploadAttachment(file, kind, durationMs, onProgress, record) {
  * Upload one file as R2 multipart, parts in flight concurrently.
  *
  * Flow: init (the Worker opens the multipart upload; `partCount` is what lets a
- * short final part pass), then N part PUTs concurrently (3 at a time, 2 on
- * iOS — the Worker's ledger serialises writes, so keeping the number small keeps
- * the completes in order without queueing a phone's memory), then one complete.
- * On cancellation or failure the upload is aborted so no partial multipart state
- * or reserved bytes are left behind, and an object that was completed by a send
- * that then turned stale is deleted.
+ * short final part pass), then N 8 MiB part PUTs concurrently (4 at a time, 2 on
+ * iOS; the Worker buffers these normal parts and its ledger serialises only the
+ * small reserve/commit bookkeeping), then one complete. On cancellation or
+ * failure the upload is aborted so no partial multipart state or reserved bytes
+ * are left behind, and an object that was completed by a send that then turned
+ * stale is deleted.
  *
  * @param {File|Blob} file
  * @param {number} kind
@@ -1729,6 +1752,27 @@ async function uploadAttachmentChunked(file, kind, durationMs, remoteName, name,
 
     const completed = []
     let nextPart = 0
+    /*
+     * Progress across concurrent parts. Each XHR reports only its own bytes, so
+     * forwarding that directly made the percentage jump backwards whenever a
+     * worker started the next part. Sum each part's latest loaded bytes and
+     * speed into one monotonic total instead.
+     */
+    const loadedByPart = new Array(parts.length).fill(0)
+    const speedByPart = new Array(parts.length).fill(0)
+    let loadedTotal = 0
+    let speedTotal = 0
+    const reportProgress = (index, loaded, speed) => {
+      const part = parts[index]
+      const partBytes = part.end - part.start
+      const nextLoaded = Math.max(0, Math.min(partBytes, Number(loaded) || 0))
+      loadedTotal += nextLoaded - loadedByPart[index]
+      loadedByPart[index] = nextLoaded
+      const nextSpeed = Number.isFinite(speed) && speed > 0 ? speed : 0
+      speedTotal += nextSpeed - speedByPart[index]
+      speedByPart[index] = nextSpeed
+      if (onProgress) onProgress(loadedTotal, total, Math.max(0, speedTotal))
+    }
     const partWorker = async () => {
       for (;;) {
         if (uploadIsStale(record)) throw abortError()
@@ -1743,13 +1787,16 @@ async function uploadAttachmentChunked(file, kind, durationMs, remoteName, name,
           chunk,
           authHeaders({ 'Content-Type': 'application/octet-stream' }),
           (loaded, partTotal, speed) => {
-            if (onProgress) onProgress(part.start + loaded, total, speed)
+            reportProgress(index, loaded, speed)
           },
           { signal, timeoutMs: UPLOAD_TIMEOUT_MS },
         )
         if (partResponse.status !== 200) {
           throw new Error((partResponse.body && partResponse.body.error) || '文件发送失败')
         }
+        /* XHR normally reports the final byte before onload, but a tiny part
+           may finish without a progress event: account for its full size once. */
+        reportProgress(index, part.end - part.start, 0)
         completed.push({
           partNumber,
           etag: partResponse.body && typeof partResponse.body.etag === 'string' ? partResponse.body.etag : '',
