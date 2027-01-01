@@ -227,8 +227,9 @@
        * The R2 free-tier card.
        *
        * The Worker keeps the ledger; this only reports it, so the operator can
-       * see how close the account is before the automatic pause kicks in. A
-       * deployment without the route hides the card instead of showing zeros.
+       * see how close the account is to the storage safety line (where the
+       * oldest attachment data is evicted) or a write/read pause. A deployment
+       * without the route hides the card instead of showing zeros.
        */
       async function loadFiles() {
         const card = $('files-card')
@@ -263,6 +264,13 @@
             humanBytes(body.storageCap) +
             '）'
           target.append(line)
+          if (Number(body.storageBytes) >= Number(body.storageCap)) {
+            const note = document.createElement('p')
+            note.className = 'hint'
+            note.style.margin = '0'
+            note.textContent = '已达到存储安全线：新上传会自动清理最早上传的附件数据，聊天记录保留。'
+            target.append(note)
+          }
 
           const grid = document.createElement('div')
           grid.className = 'stats'

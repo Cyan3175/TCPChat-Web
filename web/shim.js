@@ -1080,7 +1080,7 @@ function filesStateFromStats(stats) {
     storage: {
       used: Number(stats.storageBytes) || 0,
       limit: Number(stats.storageLimit) || 0,
-      cap: Number(stats.storageRoll) || Number(stats.storageCap) || 0,
+      cap: Number(stats.storageCap) || Number(stats.storageRoll) || 0,
       percent: Number(stats.storagePercent) || 0,
     },
     files: {

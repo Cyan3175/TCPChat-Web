@@ -990,8 +990,9 @@ application-level per-file size limit: files larger than the single-request path
 are uploaded with the R2 multipart routes (`/api/files/upload/init`, `part`,
 `complete`, `abort`), which the web client uses above 8 MiB in 8 MiB parts
 (growing up to 64 MiB for extremely large files so the 10,000-part limit holds).
-Actual bounds are the storage quota / rolling storage cap, Cloudflare's
-single-request body limit, and R2's own limits (5 TiB per object, 10,000 parts).
+Actual bounds are the storage safety line (where the oldest live attachment
+data is evicted, see below), Cloudflare's single-request body limit, and R2's
+own limits (5 TiB per object, 10,000 parts).
 The single-PUT path buffers small bodies (up to 25 MB) so they can be hashed and
 deduplicated; larger bodies are streamed straight into R2 and are **not
 deduplicated**, because the bytes are never all in memory at once. Multipart
@@ -1105,7 +1106,9 @@ file_usage(id INTEGER PRIMARY KEY CHECK (id = 1), month TEXT,
 
 `files` has one row per object key. `status` is `pending` (reserved, the PUT has
 not committed yet), `live` (stored) or `orphan` (a pending reservation that never
-committed; its bytes stay counted). `sha256` is the Worker-computed content
+committed; its bytes stay counted), or `expired` (the R2 object was evicted at
+the storage safety line; the row stays so its message still renders, but the
+bytes are gone and no longer counted). `sha256` is the Worker-computed content
 address of the bytes and `refs` counts the uploaded messages that reference the
 object; both are added to an existing table with the swallowed duplicate-column
 `ALTER`, and rows from before this release keep `sha256 = NULL` and `refs = 1`
@@ -1140,13 +1143,17 @@ Each PUT is three steps:
    an answer of `{ ok, deduped:true, name:<existing row name>, size, stats }`, with
    no row, no bytes and no Class A operation (see
    [Content dedupe and reference counts](#content-dedupe-and-reference-counts)).
-   Otherwise the decision: refuse when
-   `storage_bytes + size > storageCap` (`R2 免费存储额度即将用尽`) or
-   `class_a + 1 > classACap` (`R2 写入操作额度即将用尽`); refuse a duplicate key;
-   otherwise insert a `pending` row with `sha256` and `refs = 1`, add the size to
-   storage and count the coming Class A operation. The object answers an HTTP 200
-   *decision* (`{ ok, deduped:false, stats }` or `{ ok:false, code }`), which the
-   Worker turns into 400/409/503.
+   Otherwise: refuse a duplicate key; refuse when
+   `class_a + 1 > classACap` (`R2 写入操作额度即将用尽`, latching the write pause);
+   answer `{ ok:false, code:'need_evict' }` without mutating when
+   `storage_bytes + size > storageCap`; otherwise insert a `pending` row with
+   `sha256` and `refs = 1`, add the size to storage and count the coming Class A
+   operation. On `need_evict` the Worker evicts the oldest live attachments (see
+   [Automatic eviction at the storage safety line](#automatic-eviction-at-the-storage-safety-line)),
+   commits their freed bytes, and calls reserve again (at most five rounds, which
+   also covers concurrent uploads). The object answers an HTTP 200 *decision*
+   (`{ ok, deduped:false, stats }` or `{ ok:false, code }`), which the Worker turns
+   into 400/409/413/503.
 2. `env.FILES.put(objectKey, bytes)`.
 3. `POST /index/files/commit` — pending becomes live. A commit failure is logged
    and the PUT still answers 200: the object is stored and the pending row keeps
@@ -1222,19 +1229,51 @@ read fresh on every call so `--var` overrides work in dev and tests:
 | `R2_FREE_CLASS_B_MONTH` | `10000000` | reads/month (GET) |
 | `R2_QUOTA_PERCENT` | `90` | safety margin, clamped 1-100 |
 
-Caps are `floor(limit * R2_QUOTA_PERCENT / 100)`; with the defaults that is 9 GiB
-of storage, 900k Class A and 9M Class B operations a month, leaving 10% headroom
-for accounting mistakes and other R2 users on the account. Uploads pause at the
-storage or Class A cap; downloads pause at the Class B cap. A refused write also
-*latches* the pause: the refusal sets `upload_paused` on the ledger row with its
-Chinese reason, so file sending stays disabled until a delete brings storage back
-under the caps — or the month rolls the counters over. That is the literal "turn
-files off before the cap" behaviour: one refusal is the signal, and the status
-answer keeps reporting the reason. Class A cannot be lowered by deleting, so a
-write-count pause lasts until the month changes. Deletes are always allowed even
-when everything is paused, because refusing them would strand objects and their
-counted bytes forever — a delete counts one Class A, which in the paused state can
-carry the counter past its cap but still inside the free-tier headroom.
+Caps are `floor(limit * R2_QUOTA_PERCENT / 100)`; the effective storage ceiling is
+additionally capped by the hard 10 GiB rolling ceiling. With the defaults that is
+9 GiB of storage, 900k Class A and 9M Class B operations a month, leaving 10%
+headroom for accounting mistakes and other R2 users on the account.
+
+**Storage does not pause uploads.** When a new upload would cross the storage
+safety line, the oldest live attachment data is evicted instead (the messages and
+their metadata stay). Uploads pause only at the Class A cap (or a latched Class A
+refusal); downloads pause at the Class B cap. A refused Class A write also
+*latches* the pause: still in the write path, the refusal sets `upload_paused` on
+the ledger row with its Chinese reason, so file sending stays disabled until the
+month rolls the counters over (deleting cannot lower Class A). A pause left over
+from an older build that paused on storage is cleared on the next file operation
+when Class A has room. Deletes are always allowed even when uploads are paused,
+because refusing them would strand objects and their counted bytes forever — a
+delete counts one Class A, which in the paused state can carry the counter past
+its cap but still inside the free-tier headroom.
+
+#### Automatic eviction at the storage safety line
+
+When an upload would make `storage_bytes + size > storageCap` (and the upload
+would otherwise be valid and has room in Class A), the index answers
+`need_evict` without changing anything. The Worker then:
+
+1. asks the index for the oldest `live` files whose bytes must go
+   (`/index/files/roll-evict`, ordered by `created_at` then key, across all rooms
+   because the R2 allowance is account-wide);
+2. refuses before deleting anything if even freeing every live file could not fit
+   the new upload (`too_large` → 413) or if the eviction deletes plus the upload's
+   own Class A write would exceed `classACap` (`files_disabled`, latching the write
+   pause);
+3. deletes those R2 objects, commits only the successful deletes
+   (`/index/files/roll-evict-commit`), and retries the reservation. Up to five
+   rounds handle another upload taking the freed space in between; when the space
+   is currently held by another upload's pending reservation the Worker waits a
+   short moment and retries instead of misreporting the file as too large.
+
+The ledger rows of evicted files stay, with `status = 'expired'`: every chat
+message, its sender/time/text and the attachment's display name and size are
+untouched, while the old attachment bytes are gone (opening them later answers
+404/数据不可用). Each committed eviction delete counts one Class A write, the same
+as any other R2 DELETE. A failed R2 delete is not committed, so its bytes stay
+counted and the next round can retry it. A single file larger than the whole
+available safety-line budget is refused with 413 without deleting any old data;
+it does not pause uploads for other files.
 
 #### What counts
 
@@ -1248,6 +1287,10 @@ carry the counter past its cap but still inside the free-tier headroom.
   touches R2.
 - Every DELETE and every ledger cleanup counts +1 Class A and frees the row's
   bytes.
+- Every committed safety-line eviction counts +1 Class A per deleted object and
+  frees that row's bytes; the row and all messages referencing it stay, and the
+  file becomes `expired`. The Class A check before eviction reserves room for
+  those deletes plus the triggering upload.
 - The stale sweep and the orphan state never free bytes; only deleting the row
   does.
 
@@ -1264,10 +1307,14 @@ answer the same object from one index call:
   percent, uploadsEnabled, downloadsEnabled, reasons }
 ```
 
-`percent` is the highest of the three percentages; `uploadsEnabled` is false when
-storage or Class A has reached its cap *or* a refused write latched the pause,
-`downloadsEnabled` only when Class B has, and `reasons` lists the Chinese pause
-reasons for whichever limits are reached (including the latched refusal reason).
+`percent` is the highest of the three percentages; `uploadsEnabled` is false only
+when Class A has reached its cap *or* a refused write latched the pause (storage
+reaching the safety line triggers eviction, not a pause), `downloadsEnabled` only
+when Class B has, and `reasons` lists the Chinese pause reasons for whichever
+limits are reached (including the latched refusal reason). `storagePercent` can
+read 100 while uploads stay enabled: the next upload will evict the oldest live
+file. `storageCap` is the effective safety line and `storageRoll` the 10 GiB hard
+rolling ceiling.
 The object carries no file names, keys or uploader names; the room status route
 shows the whole account's usage because that is the limit the guard enforces.
 

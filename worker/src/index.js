@@ -207,13 +207,13 @@ const MAX_BUFFERED_MPU_PART_BYTES = 12 * 1024 * 1024;
 const MPU_MIN_PART_BYTES = 5 * 1024 * 1024
 
 /**
- * Rolling file-storage cap.
+ * Absolute attachment-storage ceiling.
  *
- * Attachments are kept rolling: the total bytes ever reserved never grow past
- * this ceiling. When a new upload would cross it, the oldest live files are
+ * The effective ceiling is min(R2_FREE_STORAGE_BYTES * quotaPercent, this).
+ * When a new upload would cross that safety line, the oldest live files are
  * evicted — their R2 objects are deleted and their bytes freed — while their
- * ledger records stay (marked `expired`), so the message still shows the
- * attachment even though the bytes are gone.
+ * ledger records stay (marked `expired`) and every chat message is kept, so an
+ * old message still exists and simply shows that its attachment data is gone.
  */
 const FILE_ROLL_BYTES = 10 * 1024 * 1024 * 1024;
 
@@ -802,7 +802,9 @@ function r2Limits(env) {
     storageLimit,
     classALimit,
     classBLimit,
-    storageCap: Math.floor((storageLimit * quotaPercent) / 100),
+    /* The R2 free-tier allowance and the absolute rolling ceiling both bound
+       storage. Eviction and the reserve checks use this one effective line. */
+    storageCap: Math.min(Math.floor((storageLimit * quotaPercent) / 100), FILE_ROLL_BYTES),
     classACap: Math.floor((classALimit * quotaPercent) / 100),
     classBCap: Math.floor((classBLimit * quotaPercent) / 100),
   };
@@ -5487,22 +5489,23 @@ async function handleFile(request, env, url, identity) {
     }
     const declaredSize = streamed ? declared : bytes.byteLength;
 
-    // Rolling storage: before reserving, make room by discarding the oldest
-    // files' bytes so the new upload keeps the total under the rolling cap.
-    await evictForRoll(env, declaredSize);
-
-    // Reserve before touching the bucket: the index object decides, counts the
-    // Class A operation this PUT will cause, and raises the storage number. It
-    // also answers `deduped` when another live object in this room already holds
-    // the same bytes, in which case there is nothing to store.
-    const reserved = await readInternalJson(await callIndex(env, '/index/files/reserve', {
+    /*
+     * Reserve before touching the bucket: the index object decides, counts the
+     * Class A operation this PUT will cause, and raises the storage number. It
+     * also answers `deduped` when another live object in this room already holds
+     * the same bytes, in which case there is nothing to store. When the safety
+     * line would be crossed the index answers `need_evict` without mutating;
+     * reserveWithEviction deletes the oldest live data (messages stay) and asks
+     * again.
+     */
+    const reserved = await reserveWithEviction(env, '/index/files/reserve', {
       room,
       name,
       size: declaredSize,
       contentType,
       uploader: identity.name,
       sha256,
-    }));
+    }, declaredSize);
     if (!reserved) return fail('服务器开小差了，请重试', 500);
     if (reserved.ok !== true) {
       if (reserved.code === 'files_disabled') {
@@ -5513,8 +5516,16 @@ async function handleFile(request, env, url, identity) {
           stats: reserved.stats,
         }, 503);
       }
-      if (reserved.code === 'roll_full') {
-        return json({ ok: false, error: String(reserved.reason ?? '存储空间已满'), code: 'roll_full', stats: reserved.stats }, 503);
+      if (reserved.code === 'too_large') {
+        return json({
+          ok: false,
+          error: String(reserved.reason ?? '文件超过可用存储额度，无法上传'),
+          code: 'too_large',
+          stats: reserved.stats,
+        }, 413);
+      }
+      if (reserved.code === 'storage_busy') {
+        return json({ ok: false, error: String(reserved.reason ?? '存储空间正在自动清理，请重试'), code: 'storage_busy', stats: reserved.stats }, 503);
       }
       if (reserved.code === 'file_exists') {
         return json({ ok: false, error: '文件已存在', code: 'file_exists', stats: reserved.stats }, 409);
@@ -5741,8 +5752,6 @@ async function handleFileUploadInit(request, env, identity, ctx) {
   if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(sweepStaleMultipart(env));
   const contentType = contentTypeFor(name);
   const objectKey = room + '/' + name;
-  // Rolling storage: make room for this file before reserving it.
-  await evictForRoll(env, size);
   let uploadId = '';
   try {
     const mpu = await env.FILES.createMultipartUpload(objectKey, { httpMetadata: { contentType } });
@@ -5752,7 +5761,12 @@ async function handleFileUploadInit(request, env, identity, ctx) {
     return fail('服务器开小差了，请重试', 500);
   }
   if (uploadId === '') return fail('服务器开小差了，请重试', 500);
-  const reserved = await readInternalJson(await callIndex(env, '/index/files/mpu-init', {
+  /*
+   * The ledger reserves the whole file at init. If the storage safety line is
+   * in the way it answers `need_evict`; the helper deletes the oldest live
+   * attachment data (messages stay) and retries before the upload runs.
+   */
+  const reserved = await reserveWithEviction(env, '/index/files/mpu-init', {
     uploadId,
     room,
     name,
@@ -5760,8 +5774,11 @@ async function handleFileUploadInit(request, env, identity, ctx) {
     partCount: Number(body.partCount) || 0,
     contentType,
     uploader: identity.name,
-  }));
-  if (!reserved) return fail('服务器开小差了，请重试', 500);
+  }, size);
+  if (!reserved) {
+    await abortMultipartUpload(env, objectKey, uploadId).catch(() => {});
+    return fail('服务器开小差了，请重试', 500);
+  }
   if (reserved.ok !== true) {
     await abortMultipartUpload(env, objectKey, uploadId).catch(() => {});
     if (reserved.code === 'files_disabled') {
@@ -5772,7 +5789,17 @@ async function handleFileUploadInit(request, env, identity, ctx) {
         stats: reserved.stats,
       }, 503);
     }
-    if (reserved.code === 'roll_full') return json({ ok: false, error: String(reserved.reason ?? '存储空间已满'), code: 'roll_full' }, 503);
+    if (reserved.code === 'too_large') {
+      return json({
+        ok: false,
+        error: String(reserved.reason ?? '文件超过可用存储额度，无法上传'),
+        code: 'too_large',
+        stats: reserved.stats,
+      }, 413);
+    }
+    if (reserved.code === 'storage_busy') {
+      return json({ ok: false, error: String(reserved.reason ?? '存储空间正在自动清理，请重试'), code: 'storage_busy', stats: reserved.stats }, 503);
+    }
     if (reserved.code === 'file_exists') return json({ ok: false, error: '文件已存在', code: 'file_exists' }, 409);
     return fail('file name or attachment size is invalid', 400);
   }
@@ -5982,18 +6009,40 @@ async function sweepStaleMultipart(env) {
   }
 }
 
+/** How many reserve -> evict -> reserve rounds one upload may take. */
+const UPLOAD_EVICT_ATTEMPTS = 5;
+
+/** Short pause before retrying when other uploads are still pending. */
+const UPLOAD_EVICT_RETRY_MS = 80;
+
 /**
- * Roll the file ledger to keep the next `needBytes` under the rolling cap.
+ * Evict the oldest live attachments so the next `needBytes` upload fits under
+ * the storage safety line.
  *
- * Asks the index for the oldest live files to evict, deletes their R2 objects
- * here (the Worker owns the bucket), then commits the freed bytes back to the
- * ledger. Only files whose delete actually succeeded are committed; the rest
- * keep their bytes counted. The records themselves are kept, marked `expired`.
+ * Asks the index which oldest files must go. It returns `{ ok:false, code,
+ * reason, stats }` without deleting anything when the upload cannot fit even
+ * after freeing all live data, or when Class A cannot pay for the extra
+ * deletes. Otherwise the Worker deletes the selected R2 objects (it owns the
+ * bucket) and commits only the successful deletes; the records stay `expired`
+ * and the messages that reference them are untouched.
+ *
+ * @param {Record<string, any>} env
+ * @param {number} needBytes
+ * @returns {Promise<{ ok: true, evicted: number }|{ ok: false, code: string, reason: string, stats?: any }>}
  */
 async function evictForRoll(env, needBytes) {
-  if (!env.FILES) return;
+  if (!env.FILES) return { ok: false, code: 'internal', reason: '服务器开小差了，请重试' };
   const listed = await readInternalJson(await callIndex(env, '/index/files/roll-evict', { needBytes }));
-  if (!listed || listed.ok !== true || !Array.isArray(listed.evict) || listed.evict.length === 0) return;
+  if (!listed) return { ok: false, code: 'internal', reason: '服务器开小差了，请重试' };
+  if (listed.ok !== true) {
+    return {
+      ok: false,
+      code: typeof listed.code === 'string' ? listed.code : 'internal',
+      reason: typeof listed.reason === 'string' && listed.reason !== '' ? listed.reason : '服务器开小差了，请重试',
+      stats: listed.stats,
+    };
+  }
+  if (!Array.isArray(listed.evict) || listed.evict.length === 0) return { ok: true, evicted: 0 };
   const committed = [];
   for (const entry of listed.evict) {
     if (!entry || typeof entry.room !== 'string' || typeof entry.name !== 'string') continue;
@@ -6005,13 +6054,60 @@ async function evictForRoll(env, needBytes) {
       console.error('roll evict delete failed for ' + objectKey + ': ' + (err && err.message ? err.message : String(err)));
     }
   }
-  if (committed.length > 0) {
-    try {
-      await callIndex(env, '/index/files/roll-evict-commit', { evict: committed });
-    } catch (err) {
-      console.error('roll evict commit failed: ' + (err && err.message ? err.message : String(err)));
+  if (committed.length === 0) {
+    return { ok: false, code: 'internal', reason: '服务器开小差了，请重试' };
+  }
+  try {
+    const result = await readInternalJson(await callIndex(env, '/index/files/roll-evict-commit', { evict: committed }));
+    if (!result || result.ok !== true) {
+      console.error('roll evict commit failed');
+      return { ok: false, code: 'internal', reason: '服务器开小差了，请重试' };
+    }
+  } catch (err) {
+    console.error('roll evict commit failed: ' + (err && err.message ? err.message : String(err)));
+    return { ok: false, code: 'internal', reason: '服务器开小差了，请重试' };
+  }
+  return { ok: true, evicted: committed.length };
+}
+
+/**
+ * Ask the index for one upload reservation, automatically evicting the oldest
+ * live attachment data when the storage safety line would be crossed.
+ *
+ * reserve/mpu-init answer `need_evict` without changing the ledger; the Worker
+ * owns R2, so it deletes the selected objects, commits their freed bytes, and
+ * asks again. Retrying also covers a concurrent upload that took the space
+ * between the eviction and this reservation.
+ *
+ * @param {Record<string, any>} env
+ * @param {string} path '/index/files/reserve' or '/index/files/mpu-init'
+ * @param {object} body reservation payload
+ * @param {number} size bytes needed by this upload
+ * @returns {Promise<object|null>} the index decision (or null when unreachable)
+ */
+async function reserveWithEviction(env, path, body, size) {
+  let answer = null;
+  for (let attempt = 0; attempt < UPLOAD_EVICT_ATTEMPTS; attempt += 1) {
+    answer = await readInternalJson(await callIndex(env, path, body));
+    if (!answer) return null;
+    if (answer.ok === true || answer.code !== 'need_evict') return answer;
+    const evicted = await evictForRoll(env, size);
+    if (!evicted.ok) {
+      /* Another upload still holds a pending reservation: wait a moment for it
+         to commit (or roll back) and try the whole round again. */
+      if (evicted.code === 'storage_busy' && attempt + 1 < UPLOAD_EVICT_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, UPLOAD_EVICT_RETRY_MS));
+        continue;
+      }
+      return evicted;
     }
   }
+  return {
+    ok: false,
+    code: 'storage_busy',
+    reason: '存储空间正在自动清理，请重试',
+    stats: answer && answer.stats,
+  };
 }
 
 /**
@@ -8500,6 +8596,10 @@ export class Room {
       month,
       month,
     );
+    /* Normalise a pause left by an older build that paused on storage: storage
+       is now managed by eviction, so only a Class A refusal may keep uploads
+       paused. */
+    this._fileRefreshUploadsPause();
     return month;
   }
 
@@ -8556,17 +8656,21 @@ export class Room {
   /**
    * Clear the pause once the write caps no longer stand in the way.
    *
-   * Called after an operation frees storage (a delete or a rollback). Only
-   * clears when storage and Class A are both back under their caps; deleting
-   * cannot lower the Class A counter, so a Class A pause lasts until the month
-   * rolls over, which is honest.
+   * Storage no longer pauses uploads (the oldest live data is evicted at the
+   * safety line instead), so the only legacy latch to clear is one left by an
+   * older build that paused on `存储空间…`. A current Class A pause lasts until
+   * the month rolls over — deleting cannot lower the Class A counter, and an
+   * eviction-triggered Class A refusal can happen while Class A is still one
+   * below its cap, so it must not be cleared just because `classA < cap`.
    *
    * @param {object} [limits]
    */
   _fileRefreshUploadsPause(limits = r2Limits(this.env)) {
     const usage = this._fileUsage();
     if (!usage.uploadPaused) return;
-    if (usage.storageBytes < limits.storageCap && usage.classA < limits.classACap) {
+    /* Only the old storage-based pause is stale. Current pauses are Class A
+       refusals and persist until the month rollover clears them in _fileRollover. */
+    if (usage.uploadPausedReason.startsWith('存储空间') && usage.classA < limits.classACap) {
       this.sql.exec("UPDATE file_usage SET upload_paused = 0, upload_paused_reason = '' WHERE id = 1");
     }
   }
@@ -8578,8 +8682,9 @@ export class Room {
    * are what the guard just enforced, and a client that shows "almost full"
    * must not be reading a copy that is one upload behind. `percent` is the
    * highest of the three percentages, so a single number can drive a meter;
-   * uploadsEnabled follows storage and Class A only, downloadsEnabled follows
-   * Class B only, and `reasons` names every limit that is currently reached.
+   * uploadsEnabled follows Class A only (storage at the safety line evicts the
+   * oldest live data instead of pausing), downloadsEnabled follows Class B only,
+   * and `reasons` names the Class A/B pause reasons that are currently reached.
    *
    * @param {object} [limits] caps from r2Limits(env); read fresh when omitted
    * @returns {object}
@@ -8597,14 +8702,9 @@ export class Room {
     const storagePercent = percentOf(usage.storageBytes, limits.storageCap);
     const classAPercent = percentOf(usage.classA, limits.classACap);
     const classBPercent = percentOf(usage.classB, limits.classBCap);
-    const uploadsEnabled = !usage.uploadPaused
-      && usage.storageBytes < limits.storageCap
-      && usage.storageBytes < FILE_ROLL_BYTES
-      && usage.classA < limits.classACap;
+    const uploadsEnabled = !usage.uploadPaused && usage.classA < limits.classACap;
     const downloadsEnabled = usage.classB < limits.classBCap;
     const reasons = [];
-    if (usage.storageBytes >= limits.storageCap) reasons.push('存储空间即将用尽，请删除旧文件后重试');
-    if (usage.storageBytes >= FILE_ROLL_BYTES) reasons.push('存储空间已满');
     if (usage.classA >= limits.classACap) reasons.push('R2 写入操作额度即将用尽');
     if (usage.uploadPaused && usage.uploadPausedReason !== '' && !reasons.includes(usage.uploadPausedReason)) {
       reasons.push(usage.uploadPausedReason);
@@ -8718,27 +8818,17 @@ export class Room {
       }
     }
     const usage = this._fileUsage();
-    /* The Worker evicts the oldest files before reserving so this never trips,
-       but keep it as a hard stop: if storage would still cross the rolling cap,
-       refuse rather than grow past 10 GB. It does not pause — eviction, not a
-       pause, is how storage is managed now. */
-    if (usage.storageBytes + size > FILE_ROLL_BYTES) {
-      return json({
-        ok: false,
-        code: 'roll_full',
-        reason: '存储空间已满，请清理旧文件后重试',
-        stats: this._fileStats(limits),
-      });
-    }
-    /* The account quota is the deployment's real R2 allowance: crossing it
-       pauses uploads (deletes still work, so the user can free space). The
-       rolling cap above only prevents growing past the bucket's own 10 GB. */
-    if (usage.storageBytes + size > limits.storageCap) {
-      this._filePauseUploads('存储空间即将用尽，请删除旧文件后重试');
+    const key = body.room + '/' + body.name;
+    const existing = [...this.sql.exec('SELECT 1 AS hit FROM files WHERE key = ?', key)];
+    if (existing.length > 0) return json({ ok: false, code: 'file_exists', stats: this._fileStats(limits) });
+    /* A latched refusal (normally Class A, or an eviction that could not afford
+       its deletes) stops ordinary uploads; a dedupe hit above is still allowed
+       because it copies no bytes and performs no R2 operation. */
+    if (usage.uploadPaused) {
       return json({
         ok: false,
         code: 'files_disabled',
-        reason: '存储空间即将用尽，请删除旧文件后重试',
+        reason: usage.uploadPausedReason || 'R2 写入操作额度即将用尽',
         stats: this._fileStats(limits),
       });
     }
@@ -8751,9 +8841,15 @@ export class Room {
         stats: this._fileStats(limits),
       });
     }
-    const key = body.room + '/' + body.name;
-    const existing = [...this.sql.exec('SELECT 1 AS hit FROM files WHERE key = ?', key)];
-    if (existing.length > 0) return json({ ok: false, code: 'file_exists', stats: this._fileStats(limits) });
+    /*
+     * Storage at the safety line: do not pause and do not mutate here. The
+     * Worker answers `need_evict` by deleting the oldest live attachments
+     * (messages stay), commits the freed bytes, and asks again. The retry
+     * re-checks the line, so concurrent uploads can never pass it.
+     */
+    if (usage.storageBytes + size > limits.storageCap) {
+      return json({ ok: false, code: 'need_evict', stats: this._fileStats(limits) });
+    }
     this.sql.exec(
       'INSERT INTO files (key, room, name, size, content_type, uploader, created_at, status, last_access_at, sha256, refs) ' +
         'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -9016,17 +9112,22 @@ export class Room {
     const partCount = Number.isSafeInteger(rawPartCount) && rawPartCount > 0 && rawPartCount <= 10_000 ? rawPartCount : 0;
     const limits = r2Limits(this.env);
     const usage = this._fileUsage();
-    if (usage.storageBytes + size > FILE_ROLL_BYTES) {
-      return json({
-        ok: false,
-        code: 'roll_full',
-        reason: '存储空间已满，请清理旧文件后重试',
-        stats: this._fileStats(limits),
-      });
-    }
     const now = new Date().toISOString();
     const existing = [...this.sql.exec('SELECT 1 AS hit FROM multipart_uploads WHERE upload_id = ?', uploadId)];
     if (existing.length > 0) return json({ ok: false, code: 'file_exists', stats: this._fileStats(limits) });
+    if (usage.uploadPaused) {
+      return json({
+        ok: false,
+        code: 'files_disabled',
+        reason: usage.uploadPausedReason || 'R2 写入操作额度即将用尽',
+        stats: this._fileStats(limits),
+      });
+    }
+    /* Over the storage safety line: let the Worker evict oldest live data and
+       retry, exactly like the single-PUT reserve path. */
+    if (usage.storageBytes + size > limits.storageCap) {
+      return json({ ok: false, code: 'need_evict', stats: this._fileStats(limits) });
+    }
     this.sql.exec(
       'INSERT INTO multipart_uploads (upload_id, room, name, size, content_type, uploader, created_at, status, part_count) ' +
         'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -9074,6 +9175,14 @@ export class Room {
     }
     const limits = r2Limits(this.env);
     const usage = this._fileUsage();
+    if (usage.uploadPaused) {
+      return json({
+        ok: false,
+        code: 'files_disabled',
+        reason: usage.uploadPausedReason || 'R2 写入操作额度即将用尽',
+        stats: this._fileStats(limits),
+      });
+    }
     if (usage.classA + 1 > limits.classACap) {
       this._filePauseUploads('R2 写入操作额度即将用尽');
       return json({
@@ -9311,13 +9420,15 @@ export class Room {
 
   /**
    * /index/files/roll-evict: name the oldest live files whose bytes must go so
-   * the next upload fits the rolling cap.
+   * the next upload fits under the storage safety line.
    *
    * This only reads the ledger and returns a list; the Worker owns the R2
    * deletes and commits through roll-evict-commit. Returning the list without
    * mutating keeps the eviction correct even when a delete fails: the Worker
    * commits only the files it actually deleted, and the rest stay live with
-   * their bytes counted.
+   * their bytes counted. If the upload cannot fit even after freeing all live
+   * data it refuses before deleting anything, and it also reserves enough Class
+   * A writes for the eviction deletes plus the new upload.
    *
    * @param {Request} request
    * @returns {Promise<Response>}
@@ -9327,9 +9438,10 @@ export class Room {
     if (!body) return fail('body must be a JSON object', 400);
     const needBytes = Number(body.needBytes);
     if (!Number.isSafeInteger(needBytes) || needBytes < 0) return json({ ok: false, code: 'invalid' });
+    const limits = r2Limits(this.env);
     const usage = this._fileUsage();
-    const overflow = usage.storageBytes + needBytes - FILE_ROLL_BYTES;
-    if (overflow <= 0) return json({ ok: true, evict: [] });
+    const overflow = usage.storageBytes + needBytes - limits.storageCap;
+    if (overflow <= 0) return json({ ok: true, evict: [], stats: this._fileStats(limits) });
     const rows = [...this.sql.exec(
       "SELECT room, name, size FROM files WHERE status = 'live' ORDER BY created_at ASC, key ASC",
     )];
@@ -9342,7 +9454,42 @@ export class Room {
       freed += size;
       if (freed >= overflow) break;
     }
-    return json({ ok: true, evict });
+    if (freed < overflow) {
+      /* Even deleting every live attachment would not make room. Refuse without
+         touching any data; the messages are irrelevant to this decision. */
+      const pendingRows = [...this.sql.exec("SELECT COUNT(*) AS n FROM files WHERE status = 'pending'")];
+      const pendingCount = pendingRows.length > 0 ? Number(pendingRows[0].n) : 0;
+      if (pendingCount > 0) {
+        /* Other uploads still hold some bytes as pending, so this may fit once
+           they commit (and become evictable) or roll back. */
+        return json({
+          ok: false,
+          code: 'storage_busy',
+          reason: '存储空间正在自动清理，请重试',
+          stats: this._fileStats(limits),
+        });
+      }
+      return json({
+        ok: false,
+        code: 'too_large',
+        reason: '文件超过可用存储额度，即使自动清理旧附件也无法上传',
+        stats: this._fileStats(limits),
+      });
+    }
+    /* Each evicted object is a Class A delete, and the upload that triggered
+       the eviction will need one more write. If that budget does not fit under
+       the Class A safety line, refuse before deleting anything and latch the
+       write pause (the same outcome as a Class A refusal). */
+    if (usage.classA + evict.length + 1 > limits.classACap) {
+      this._filePauseUploads('R2 写入操作额度即将用尽');
+      return json({
+        ok: false,
+        code: 'files_disabled',
+        reason: 'R2 写入操作额度即将用尽',
+        stats: this._fileStats(limits),
+      });
+    }
+    return json({ ok: true, evict, stats: this._fileStats(limits) });
   }
 
   /**
@@ -9350,8 +9497,10 @@ export class Room {
    * deleted and mark their records expired.
    *
    * The record stays (so the message still shows the attachment); only the
-   * storage number moves and the status flips to `expired`. A file whose R2
-   * delete failed is simply not committed and keeps its bytes counted.
+   * storage number moves, the status flips to `expired`, and each committed
+   * delete counts one Class A write (R2 bills DELETE as a Class A operation). A
+   * file whose R2 delete failed is simply not committed and keeps its bytes
+   * counted.
    *
    * @param {Request} request
    * @returns {Promise<Response>}
@@ -9368,7 +9517,10 @@ export class Room {
       if (rows.length === 0) continue;
       const size = Number.isFinite(Number(rows[0].size)) ? Number(rows[0].size) : 0;
       this.sql.exec("UPDATE files SET status = 'expired' WHERE key = ?", key);
-      this.sql.exec('UPDATE file_usage SET storage_bytes = MAX(0, storage_bytes - ?) WHERE id = 1', size);
+      this.sql.exec(
+        'UPDATE file_usage SET storage_bytes = MAX(0, storage_bytes - ?), class_a = class_a + 1 WHERE id = 1',
+        size,
+      );
       freed += size;
     }
     this._fileRefreshUploadsPause();

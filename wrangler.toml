@@ -142,9 +142,11 @@ TURNSTILE_SKIP_IPS = ""
 # this account also uses R2, lower these numbers so the combined usage keeps the
 # real allowance (the guard is deliberately conservative: 90% of each cap, and
 # reserved bytes are never freed unless the upload definitely failed).
-# R2_QUOTA_PERCENT is that safety margin: file uploads stop at this percent of
-# the storage or Class A (write) cap, and downloads stop at the Class B (read)
-# cap. Every value is overridable locally with `wrangler dev --var` for tests.
+# R2_QUOTA_PERCENT is that safety margin. At the storage safety line a new upload
+# discards the oldest live attachment data (messages stay) instead of pausing;
+# file uploads stop only at the Class A (write) safety line, and downloads stop
+# at the Class B (read) cap. Every value is overridable locally with
+# `wrangler dev --var` for tests.
 R2_FREE_STORAGE_BYTES = "10737418240"
 R2_FREE_CLASS_A_MONTH = "1000000"
 R2_FREE_CLASS_B_MONTH = "10000000"
