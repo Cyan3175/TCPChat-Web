@@ -16,7 +16,9 @@ import {
   saveAttachmentWithToast,
   openAttachmentWithToast,
   downloadAcceleratedWithToast,
+  downloadWithXunleiWithToast,
   canAccelerateDownload,
+  canUseXunleiDownload,
   isWebHost,
 } from './attachments.js'
 import { openMenu, showToast, confirmDialog } from './overlays.js'
@@ -91,6 +93,9 @@ function buildMenuItems(msg, nickname) {
        download entries stay in the same menu below it. */
     if (canAccelerateDownload(msg.attach)) {
       items.push({ label: '加速下载（多段）', action: () => downloadAcceleratedWithToast(msg.remoteName) })
+    }
+    if (canUseXunleiDownload()) {
+      items.push({ label: '迅雷下载', action: () => downloadWithXunleiWithToast(msg.remoteName) })
     }
     items.push(
       { label: isWebHost() ? '下载附件' : '打开附件', action: () => openAttachmentWithToast(msg.remoteName) },

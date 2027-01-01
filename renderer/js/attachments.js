@@ -187,37 +187,123 @@ export function canAccelerateDownload(attach) {
 }
 
 /**
+ * Whether the explicit 迅雷下载 entry is offered here. The web bridge's unified
+ * dispatcher hands the authenticated file URL to the installed Thunder protocol
+ * handler; a desktop host has no such protocol bridge.
+ */
+export function canUseXunleiDownload() {
+  if (!isWebHost()) return false
+  const chat = window.tcpchat && window.tcpchat.chat
+  return Boolean(chat && typeof chat.download === 'function')
+}
+
+/**
+ * Report one unified download result, whatever strategy produced it.
+ *
+ * `kind` is the action the user chose (open / save / auto / accelerated /
+ * xunlei); it only chooses the fallback wording for legacy desktop results that
+ * do not carry a `method`. Canceled pickers are silent; busy and error states
+ * keep their existing toast shapes.
+ */
+function reportDownloadResult(result, kind) {
+  if (result && result.ok) {
+    const method = result.method || ''
+    const fileName = result.savedName || result.path || '附件'
+    if (method === 'accelerated') {
+      if (result.savedTo) {
+        showToast(`「${fileName}」已保存到「${result.savedTo}」`, false, 6000)
+      } else {
+        showToast(`「${fileName}」已保存到你选择的位置`, false, 6000)
+      }
+      return
+    }
+    if (method === 'xunlei') {
+      showToast(
+        `已交给迅雷下载「${fileName}」；如果迅雷没有启动，请确认已安装迅雷或改用普通下载`,
+        false,
+        6500,
+      )
+      return
+    }
+    if (result.started) {
+      showToast(`已开始下载「${result.path || '附件'}」`)
+      return
+    }
+    if (kind === 'save') showToast(`已保存到 ${result.path || fileName}`)
+    return
+  }
+  if (result && result.busy) {
+    showToast(result.error || '正在下载中，请稍候…', false, 2500)
+    return
+  }
+  if (result && result.canceled) return
+  showToast(
+    result && result.error
+      ? result.error
+      : kind === 'accelerated'
+        ? '加速下载失败'
+        : kind === 'xunlei'
+          ? '迅雷下载失败'
+          : kind === 'save'
+            ? '保存失败'
+            : kind === 'open'
+              ? '打开失败'
+              : '下载失败',
+    true,
+  )
+}
+
+/** One web-download call through the unified host bridge, or a desktop fallback. */
+async function runDownload(remoteName, mode, legacyMethod, kind) {
+  const chat = window.tcpchat && window.tcpchat.chat
+  if (!chat) {
+    showToast('当前环境不支持下载', true)
+    return null
+  }
+  try {
+    let result = null
+    if (isWebHost() && typeof chat.download === 'function') {
+      result = await chat.download(remoteName, { mode })
+    } else if (typeof chat[legacyMethod] === 'function') {
+      result = await chat[legacyMethod](remoteName)
+    } else {
+      throw new Error('当前环境不支持这个下载方式')
+    }
+    reportDownloadResult(result, kind)
+    return result
+  } catch (err) {
+    showToast(err && err.message ? err.message : '下载失败', true)
+    return null
+  }
+}
+
+/**
  * Parallel multi-range download for a large attachment, with toast feedback.
  *
- * The host opens the save picker, fetches the object as several byte ranges and
- * writes each range into the chosen file; the bytes are the same attachment the
- * normal download would have saved. `canceled` means the user dismissed the
- * picker or pressed 取消 — no error toast for that.
- *
- * On completion the toast names the file and where it went. The web platform
- * only exposes the folder name when the page asked for a folder (the directory
- * picker does); with the save-file picker the full path is deliberately hidden,
- * so the toast then says the file was saved to the location chosen in the
- * dialog.
+ * The unified web module opens the save picker, fetches the object as several
+ * byte ranges and writes each range into the chosen file. A desktop host keeps
+ * its original `downloadAccelerated` bridge.
  */
 export async function downloadAcceleratedWithToast(remoteName) {
-  const chat = window.tcpchat && window.tcpchat.chat
-  if (!chat || typeof chat.downloadAccelerated !== 'function') {
-    showToast('当前环境不支持多段加速下载', true)
-    return
-  }
-  const result = await chat.downloadAccelerated(remoteName)
-  if (result?.ok) {
-    const fileName = result.savedName || result.path || '附件'
-    if (result.savedTo) {
-      showToast(`「${fileName}」已保存到「${result.savedTo}」`, false, 6000)
-    } else {
-      showToast(`「${fileName}」已保存到你选择的位置`, false, 6000)
-    }
-    return
-  }
-  if (result?.canceled) return
-  showToast(result?.error || '加速下载失败', true)
+  return runDownload(remoteName, 'accelerated', 'downloadAccelerated', 'accelerated')
+}
+
+/**
+ * Hand the attachment to the installed Thunder protocol handler. Ordinary and
+ * multi-range downloads remain separate menu entries, so Thunder is never the
+ * only way to get the file if its protocol handler is unavailable.
+ */
+export async function downloadWithXunleiWithToast(remoteName) {
+  return runDownload(remoteName, 'xunlei', 'downloadWithXunlei', 'xunlei')
+}
+
+/**
+ * Default card click: let the unified module choose accelerated for large
+ * files, or the browser path for everything else. A desktop host has no
+ * `chat.download`, so it keeps the old open behavior.
+ */
+export async function downloadDefaultWithToast(remoteName) {
+  return runDownload(remoteName, 'auto', 'openAttachment', 'open')
 }
 
 /**
@@ -229,16 +315,7 @@ export async function downloadAcceleratedWithToast(remoteName) {
  * and a rapid second click answers as busy instead of starting a second copy.
  */
 export async function openAttachmentWithToast(remoteName) {
-  const result = await window.tcpchat.chat.openAttachment(remoteName)
-  if (result?.ok) {
-    if (result.started) showToast(`已开始下载「${result.path || '附件'}」`)
-    return
-  }
-  if (result?.busy) {
-    showToast(result.error || '正在下载中，请稍候…', false, 2500)
-    return
-  }
-  showToast(result?.error || '打开失败', true)
+  return runDownload(remoteName, 'browser', 'openAttachment', 'open')
 }
 
 /**
@@ -253,14 +330,7 @@ export async function openAttachmentWithToast(remoteName) {
  * stays 已保存到 <path>. Both answer `canceled` for a dismissed save dialog.
  */
 export async function saveAttachmentWithToast(remoteName) {
-  const result = await window.tcpchat.chat.saveAttachment(remoteName)
-  if (result?.ok) {
-    showToast(result.started ? `已开始下载「${result.path}」` : `已保存到 ${result.path}`)
-  } else if (result?.busy) {
-    showToast(result.error || '正在下载中，请稍候…', false, 2500)
-  } else if (!result?.canceled) {
-    showToast(result?.error || '保存失败', true)
-  }
+  return runDownload(remoteName, 'browser', 'saveAttachment', 'save')
 }
 
 /**
@@ -484,12 +554,10 @@ export function renderAttachment(attach, remoteName, openMenu) {
       /* The ⋮ menu needs a positioned ancestor; the reserved right padding keeps
          the button off the file name instead of covering its tail. */
       style: { position: 'relative', paddingRight: '44px' },
-      /* Large files on a browser with the File System Access API use the
-         parallel downloader (one stream can crawl on long routes); everything
-         else keeps the browser-native download. The context menu always offers
-         both explicitly. */
-      onclick: () =>
-        canAccelerateDownload(attach) ? downloadAcceleratedWithToast(remoteName) : openAttachmentWithToast(remoteName),
+      /* The unified web module chooses accelerated for a large file on a
+         browser with the File System Access API, and the browser-native path
+         otherwise. The context menu still offers each strategy explicitly. */
+      onclick: () => downloadDefaultWithToast(remoteName),
       oncontextmenu: (event) => {
         event.preventDefault()
           // The bubble underneath listens for contextmenu too: without this the

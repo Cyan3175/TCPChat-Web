@@ -49,6 +49,7 @@ import {
   showNoRoom as setNoRoomOverlay,
 } from './rooms.js'
 import { createBotCore } from './bot-core.js'
+import { createDownloadModule } from './download.js'
 
 const SETTINGS_KEY = 'tcpchat.web.settings'
 /*
@@ -2343,11 +2344,12 @@ async function attachmentUrl(remoteName) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Downloads — the browser's own downloader                            */
+/* Downloads — unified browser / accelerated / Thunder strategies      */
 /* ------------------------------------------------------------------ */
 
 /**
- * The URL the browser's own downloader opens for one attachment.
+ * The URL the browser's own downloader (and the Thunder protocol handoff)
+ * opens for one attachment.
  *
  * A download is a navigation, so it cannot carry the Authorization header every
  * other request uses; the room token travels in the query string exactly as the
@@ -2365,600 +2367,33 @@ function attachmentDownloadUrl(path, name) {
 }
 
 /**
- * The hidden frame a download navigation is pointed at.
+ * One download service for every attachment entry point.
  *
- * One frame is reused so a session full of downloads cannot pile up documents;
- * it is kept out of the layout instead of display:none, because a download
- * still has to be allowed to navigate.
- *
- * @returns {HTMLIFrameElement}
+ * The strategies, quota checks, duplicate-click guard, chunk retries and the
+ * floating progress panel live in download.js. These callbacks are the only
+ * bridge to this page's live session, attachment store and file budget.
  */
-let downloadFrame = null
-
-function downloadFrameElement() {
-  if (downloadFrame && downloadFrame.isConnected) return downloadFrame
-  const frame = document.createElement('iframe')
-  frame.setAttribute('aria-hidden', 'true')
-  frame.tabIndex = -1
-  frame.title = '附件下载'
-  frame.style.position = 'fixed'
-  frame.style.left = '-9999px'
-  frame.style.top = '0'
-  frame.style.width = '0'
-  frame.style.height = '0'
-  frame.style.border = '0'
-  document.body.append(frame)
-  downloadFrame = frame
-  return frame
-}
-
-/**
- * Hand one URL to the browser's downloader.
- *
- * A successful download never loads a document into the frame (the response is
- * Content-Disposition: attachment), so the frame's load event with no text means
- * "the browser took it". A refusal — downloads paused by the R2 quota, a file
- * that is already gone — is JSON instead, and that DOES load into the frame,
- * where it can still be read (same origin) and turned into the usual toast.
- * The timeout covers a browser that never fires load for a download at all.
- *
- * @param {string} url
- * @returns {Promise<{ok: boolean, error?: string}>}
- */
-function nativeDownload(url) {
-  return new Promise((resolve) => {
-    const frame = downloadFrameElement()
-    let settled = false
-    const settle = (result) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      frame.removeEventListener('load', onLoad)
-      resolve(result)
+const downloads = createDownloadModule({
+  isBotMode: () => botMode,
+  getBotOnlyText: () => BOT_ONLY_TEXT,
+  hasSession: () => Boolean(sessionToken()),
+  getAttachment: (remoteName) => {
+    const item = byRemoteName.get(remoteName)
+    const attach = item && item.attach && typeof item.attach === 'object' ? item.attach : null
+    return {
+      name: attachmentName(remoteName),
+      key: attachmentPath(remoteName),
+      size: attach && Number.isFinite(Number(attach.size)) ? Number(attach.size) : 0,
     }
-    const onLoad = () => {
-      let text = ''
-      try {
-        text = (frame.contentDocument?.body?.textContent || '').trim()
-      } catch {
-        /* Not readable: same origin should be, but a browser error page is not. */
-        text = ''
-      }
-      if (text === '') return settle({ ok: true })
-      try {
-        const body = JSON.parse(text)
-        settle({ ok: false, error: String((body && body.error) || '下载失败') })
-      } catch {
-        settle({ ok: true })
-      }
-    }
-    const timer = setTimeout(() => settle({ ok: true }), 2000)
-    frame.addEventListener('load', onLoad)
-    frame.src = url
-  })
-}
-
-/* ------------------------------------------------------------------ */
-/* Downloads — duplicate guard                                        */
-/* ------------------------------------------------------------------ */
-
-/**
- * When each attachment was last handed to the browser's downloader.
- *
- * A download starts as a navigation in the hidden download frame, so a rapid
- * second click on the same card would start a second navigation and leave two
- * identical files in the Downloads folder. The guard answers a repeat request
- * inside DOWNLOAD_GUARD_MS as busy instead of starting another download; the
- * timestamp is also what makes the click's feedback immediate.
- */
-const recentDownloads = new Map()
-const DOWNLOAD_GUARD_MS = 2500
-
-function downloadGuardHit(key) {
-  const at = recentDownloads.get(key)
-  return typeof at === 'number' && Date.now() - at < DOWNLOAD_GUARD_MS
-}
-
-function rememberDownload(key) {
-  recentDownloads.set(key, Date.now())
-  if (recentDownloads.size <= 100) return
-  for (const [candidate, at] of recentDownloads) {
-    if (Date.now() - at >= DOWNLOAD_GUARD_MS) recentDownloads.delete(candidate)
-  }
-}
-
-/**
- * Download one attachment through the browser's own downloader.
- *
- * Both the file card's left click and the context menu's 另存为… end up here:
- * a browser cannot launch the user's local application for an arbitrary file, so
- * the honest action for a web page is a real download named after the chat's
- * display name. That is also what fixes the old "left click downloaded a file
- * with a random blob name and no extension": `openAttachment` used to blob-open
- * the bytes, which a browser saves as a UUID blob with no file name at all.
- *
- * The quota checks run before touching the hidden frame, so a paused download
- * is reported as text instead of navigating.
- *
- * @param {string} remoteName message remote name (or attachment key)
- * @returns {Promise<{ok: boolean, path?: string, started?: boolean, busy?: boolean, error?: string}>}
- */
-async function downloadAttachment(remoteName) {
-  if (botMode) return { ok: false, error: BOT_ONLY_TEXT }
-  try {
-    if (!filesState.available) await refreshFilesState(true)
-    if (filesState.available && filesState.downloadEnabled === false) {
-      return { ok: false, error: '文件下载已暂停：' + (filesState.reason || 'R2 免费额度接近上限') }
-    }
-    const name = attachmentName(remoteName)
-    const key = attachmentPath(remoteName)
-    if (downloadGuardHit(key)) {
-      return { ok: false, busy: true, error: '「' + name + '」正在下载中，请稍候…' }
-    }
-    rememberDownload(key)
-    const result = await nativeDownload(attachmentDownloadUrl(key, name))
-    if (!result.ok) {
-      recentDownloads.delete(key)
-      /* The Worker's own refusal carries the quota reason, and a refused read
-         means the budget is nearly gone: re-read it so the composer and the next
-         attempt see the paused state without a manual refresh. */
-      const error = String(result.error || '下载失败')
-      if (error.includes('额度')) {
-        void refreshFilesState(true)
-        return { ok: false, error: error.includes('文件下载已暂停') ? error : '文件下载已暂停：' + error }
-      }
-      return { ok: false, error }
-    }
-    return { ok: true, path: name, started: true }
-  } catch (err) {
-    return { ok: false, error: err && err.message ? err.message : String(err) }
-  }
-}
-
-/* ------------------------------------------------------------------ */
-/* Downloads — accelerated multi-range download                       */
-/* ------------------------------------------------------------------ */
-
-/*
- * A single browser download of one attachment is one stream, and on a long,
- * lossy or rate-shaped route one stream can crawl (26 KB/s was measured on a
- * 74 MB file). The same object fetched as several parallel byte ranges to the
- * same Cloudflare origin aggregates much higher throughput (an 8-stream test in
- * Chromium measured ~10 MB/s where one stream got ~0.6 MB/s), because the limit
- * is per-stream rather than per-connection. This web-only downloader uses that:
- * it asks the user where to save the file, then fetches N ranges at once and
- * writes each range straight into the file at its offset. Nothing is buffered
- * as a whole, so a 100 MB file costs a few chunks of memory, not 100 MB.
- *
- * The bytes are the same /api/files URL the native download uses (room token in
- * the query string), so it is the same origin, the same auth and the same
- * byte-range contract; the normal 下载附件 / 另存为 entries stay untouched for
- * browsers without the File System Access API.
- */
-
-/** Below this a normal browser download is already effectively instant. */
-const ACCELERATED_MIN_BYTES = 2 * 1024 * 1024
-/**
- * Parallel Range streams. A single stream is rate-limited on a long route, so
- * more streams aggregate: a Chromium test on this deployment measured ~2 MB/s
- * with 2 streams, ~5 with 4, ~8 with 8, ~16 with 12 and ~18 with 16, while one
- * stream got ~0.6-2.5 MB/s. Large files get more streams.
- */
-const ACCELERATED_STREAMS = 8
-const ACCELERATED_STREAMS_LARGE = 12
-const ACCELERATED_STREAMS_HUGE = 16
-/** Bytes per Range request: fewer requests without making one stream long. */
-const ACCELERATED_CHUNK_BYTES = 2 * 1024 * 1024
-/** Retries per chunk. A fresh Range read often avoids a stalled/cold stream. */
-const ACCELERATED_RETRIES = 4
-/** Settle time between a failed chunk attempt and its retry. */
-const ACCELERATED_RETRY_DELAY_MS = 350
-
-/** How many parallel streams one download should use. */
-function acceleratedStreamCount(total) {
-  if (total >= 64 * 1024 * 1024) return ACCELERATED_STREAMS_HUGE
-  if (total >= 16 * 1024 * 1024) return ACCELERATED_STREAMS_LARGE
-  return ACCELERATED_STREAMS
-}
-
-function acceleratedFormatSize(bytes) {
-  const value = Number(bytes) || 0
-  if (value >= 1024 * 1024 * 1024) return (value / (1024 * 1024 * 1024)).toFixed(2) + ' GB'
-  if (value >= 1024 * 1024) return (value / (1024 * 1024)).toFixed(1) + ' MB'
-  if (value >= 1024) return (value / 1024).toFixed(1) + ' KB'
-  return value + ' B'
-}
-
-function acceleratedFormatSpeed(bytesPerSecond) {
-  const value = Number(bytesPerSecond) || 0
-  if (value >= 1024 * 1024) return (value / (1024 * 1024)).toFixed(1) + ' MB/s'
-  if (value >= 1024) return (value / 1024).toFixed(0) + ' KB/s'
-  return value.toFixed(0) + ' B/s'
-}
-
-function acceleratedFormatEta(seconds) {
-  if (!Number.isFinite(seconds) || seconds <= 0) return ''
-  if (seconds >= 3600) return '剩 ' + Math.ceil(seconds / 3600) + ' 小时'
-  if (seconds >= 60) return '剩 ' + Math.ceil(seconds / 60) + ' 分钟'
-  return '剩 ' + Math.max(1, Math.ceil(seconds)) + ' 秒'
-}
-
-/**
- * The small floating panel that shows progress and offers 取消.
- * @param {string} name attachment display name
- */
-function createAcceleratedPanel(name) {
-  const panel = document.createElement('div')
-  panel.dataset.role = 'accelerated-download'
-  panel.style.cssText =
-    'position:fixed;right:18px;bottom:20px;width:320px;max-width:calc(100vw - 36px);' +
-    'background:#fff;color:#1f2328;border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,.22);' +
-    'padding:12px 14px;font:13px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;z-index:2147483000'
-  const title = document.createElement('div')
-  title.textContent = name
-  title.title = name
-  title.style.cssText = 'font-weight:600;margin-bottom:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'
-  const track = document.createElement('div')
-  track.style.cssText = 'height:6px;border-radius:999px;background:#e5e7eb;overflow:hidden;margin-bottom:6px'
-  const bar = document.createElement('div')
-  bar.style.cssText = 'height:100%;width:0%;border-radius:999px;background:#1677ff;transition:width .2s linear'
-  track.append(bar)
-  const meta = document.createElement('div')
-  meta.style.cssText = 'display:flex;justify-content:space-between;gap:8px;font-size:12px;color:#646a73'
-  const left = document.createElement('span')
-  left.textContent = '正在连接…'
-  const right = document.createElement('span')
-  meta.append(left, right)
-  const actions = document.createElement('div')
-  actions.style.cssText = 'display:flex;justify-content:flex-end;margin-top:8px'
-  const cancel = document.createElement('button')
-  cancel.type = 'button'
-  cancel.textContent = '取消'
-  cancel.style.cssText =
-    'border:0;background:#f2f3f5;color:#1f2328;border-radius:8px;padding:4px 12px;font-size:12px;cursor:pointer'
-  actions.append(cancel)
-  panel.append(title, track, meta, actions)
-  document.body.append(panel)
-  let closed = false
-  const control = {
-    canceled: false,
-    onCancel: null,
-    update(loaded, total, speed) {
-      if (closed) return
-      const percent = total > 0 ? Math.max(0, Math.min(100, (loaded / total) * 100)) : 0
-      bar.style.width = percent.toFixed(1) + '%'
-      left.textContent = acceleratedFormatSize(loaded) + ' / ' + acceleratedFormatSize(total)
-      const eta = speed > 0 ? acceleratedFormatEta((total - loaded) / speed) : ''
-      right.textContent = acceleratedFormatSpeed(speed) + (eta ? ' · ' + eta : '')
-    },
-    finish() {
-      if (closed) return
-      closed = true
-      panel.remove()
-    },
-    close() {
-      if (closed) return
-      closed = true
-      panel.remove()
-    },
-  }
-  cancel.addEventListener('click', () => {
-    if (control.canceled) return
-    control.canceled = true
-    cancel.disabled = true
-    cancel.textContent = '正在取消…'
-    if (control.onCancel) control.onCancel()
-  })
-  return control
-}
-
-/**
- * Fetch one byte range into the sink, retrying a stalled or short read.
- *
- * `loaded` is the cross-chunk progress counter: bytes are added as they arrive
- * so the panel moves, and subtracted again when an attempt fails so a retry
- * never inflates the total.
- */
-async function acceleratedFetchChunk(url, chunk, sink, state) {
-  for (let attempt = 0; attempt <= ACCELERATED_RETRIES; attempt += 1) {
-    if (state.aborted) throw new Error('已取消')
-    const controller = new AbortController()
-    state.controllers.add(controller)
-    state.active += 1
-    state.maxParallel = Math.max(state.maxParallel, state.active)
-    let received = 0
-    try {
-      const response = await fetch(url, {
-        headers: { Range: 'bytes=' + chunk.start + '-' + (chunk.start + chunk.length - 1) },
-        cache: 'no-store',
-        signal: controller.signal,
-      })
-      if (response.status !== 206 && response.status !== 200) throw new Error('HTTP ' + response.status)
-      if (!response.body) throw new Error('empty body')
-      const reader = response.body.getReader()
-      let offset = chunk.start
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        await sink.write(offset, value)
-        offset += value.byteLength
-        received += value.byteLength
-        state.loaded += value.byteLength
-      }
-      if (received !== chunk.length) throw new Error('分段字节数不完整')
-      state.chunks += 1
-      return
-    } catch (err) {
-      state.loaded -= received
-      if (state.aborted || (err && err.name === 'AbortError')) throw new Error('已取消')
-      if (attempt >= ACCELERATED_RETRIES) throw err
-      await new Promise((resolve) => setTimeout(resolve, ACCELERATED_RETRY_DELAY_MS * (attempt + 1)))
-    } finally {
-      state.controllers.delete(controller)
-      state.active -= 1
-    }
-  }
-}
-
-/**
- * Guard against two accelerated downloads fighting over the network and the
- * progress panels; the second click answers as busy instead of starting.
- */
-let acceleratedDownloadActive = false
-
-/**
- * Pick a file name that does not clobber an existing file in the chosen folder:
- * image.png, image (1).png, image (2).png…
- *
- * @param {FileSystemDirectoryHandle} directory
- * @param {string} fileName
- * @returns {Promise<FileSystemFileHandle>}
- */
-async function uniqueFileHandle(directory, fileName) {
-  const dot = fileName.lastIndexOf('.')
-  const base = dot > 0 ? fileName.slice(0, dot) : fileName
-  const ext = dot > 0 ? fileName.slice(dot) : ''
-  for (let index = 0; index < 100; index += 1) {
-    const candidate = index === 0 ? fileName : base + ' (' + index + ')' + ext
-    try {
-      await directory.getFileHandle(candidate)
-    } catch (err) {
-      if (err && err.name === 'NotFoundError') {
-        return await directory.getFileHandle(candidate, { create: true })
-      }
-      throw err
-    }
-  }
-  return await directory.getFileHandle('download-' + Date.now() + ext, { create: true })
-}
-
-/**
- * Download one attachment as parallel byte ranges.
- *
- * @param {string} remoteName message remote name (or attachment key)
- * @param {{ sink?: 'memory' }} [options] `sink: 'memory'` is the test/fallback
- *   sink: it assembles the bytes in memory and returns their SHA-256 instead of
- *   opening the save picker (used by the e2e suite; the UI always writes to the
- *   file the user picked).
- * @returns {Promise<{ok: boolean, canceled?: boolean, path?: string, savedName?: string,
- *   savedFolder?: string, savedTo?: string, bytes?: number, sha256?: string,
- *   chunks?: number, maxParallel?: number, elapsedMs?: number, error?: string}>}
- */
-async function acceleratedDownload(remoteName, options = {}) {
-  if (acceleratedDownloadActive) return { ok: false, error: '已有加速下载正在进行，请等它结束或取消后再试' }
-  acceleratedDownloadActive = true
-  try {
-    return await runAcceleratedDownload(remoteName, options)
-  } finally {
-    acceleratedDownloadActive = false
-  }
-}
-
-async function runAcceleratedDownload(remoteName, options = {}) {
-  if (botMode) return { ok: false, error: BOT_ONLY_TEXT }
-  if (!sessionToken()) return { ok: false, error: '还没有加入房间' }
-  if (!filesState.available) await refreshFilesState(true)
-  if (filesState.available && filesState.downloadEnabled === false) {
-    return { ok: false, error: '文件下载已暂停：' + (filesState.reason || 'R2 免费额度接近上限') }
-  }
-  const name = attachmentName(remoteName)
-  const key = attachmentPath(remoteName)
-  const url = attachmentDownloadUrl(key, name)
-  const memorySink = options && options.sink === 'memory'
-
-  /* The picker must be opened inside the click gesture, before any await.
-     A folder is asked for when the browser supports it, because the folder
-     handle's `.name` is the only part of the save location the web platform
-     exposes — that is what the completion notification can honestly show
-     ("已保存到「Downloads/文件名」"). Browsers that only have the save-file
-     picker still work; their notification names the file and says the folder
-     was the one chosen in the dialog (the full path is hidden from pages by
-     design). */
-  let picker = null
-  let directory = null
-  let savedFile = null
-  let savedFolder = ''
-  let savedName = name
-  if (!memorySink) {
-    if (typeof window.showDirectoryPicker === 'function') {
-      try {
-        directory = await window.showDirectoryPicker({ id: 'tcpchat-attachments', mode: 'readwrite' })
-      } catch (err) {
-        if (err && (err.name === 'AbortError' || err.name === 'NotAllowedError')) {
-          return { ok: false, canceled: true }
-        }
-        return { ok: false, error: err && err.message ? err.message : String(err) }
-      }
-      savedFolder = directory.name || ''
-      savedFile = await uniqueFileHandle(directory, name)
-      savedName = savedFile.name
-    } else if (typeof window.showSaveFilePicker === 'function') {
-      try {
-        picker = await window.showSaveFilePicker({ suggestedName: name, id: 'tcpchat-attachments' })
-      } catch (err) {
-        if (err && (err.name === 'AbortError' || err.name === 'NotAllowedError')) {
-          return { ok: false, canceled: true }
-        }
-        return { ok: false, error: err && err.message ? err.message : String(err) }
-      }
-      savedName = picker.name || name
-    } else {
-      return { ok: false, error: '这个浏览器不支持多段加速下载，请用普通下载' }
-    }
-  }
-
-  const startedAt = performance.now()
-  const panel = memorySink ? null : createAcceleratedPanel(name)
-  let sink = null
-  let memory = null
-  try {
-    const head = await fetch(url, { method: 'HEAD', cache: 'no-store' })
-    if (!head.ok) throw new Error('附件不可用（HTTP ' + head.status + '）')
-    const total = Number(head.headers.get('content-length'))
-    if (!Number.isSafeInteger(total) || total <= 0) throw new Error('服务器没有给出附件大小')
-    if (memorySink) {
-      memory = new Uint8Array(total)
-      sink = {
-        write: async (position, data) => {
-          memory.set(data, position)
-        },
-        close: async () => {},
-        abort: async () => {},
-      }
-    } else {
-      const writable = await (savedFile || picker).createWritable()
-      sink = {
-        write: async (position, data) => writable.write({ type: 'write', position, data }),
-        close: async () => writable.close(),
-        abort: async () => {
-          try {
-            await writable.abort()
-          } catch {
-            /* already closed */
-          }
-          try {
-            if (directory) await directory.removeEntry(savedName)
-            else if (typeof picker.remove === 'function') await picker.remove()
-          } catch {
-            /* best effort: the partial file may stay on disk */
-          }
-        },
-      }
-    }
-
-    const state = {
-      aborted: false,
-      controllers: new Set(),
-      loaded: 0,
-      chunks: 0,
-      active: 0,
-      maxParallel: 0,
-    }
-    const abortAll = () => {
-      state.aborted = true
-      for (const controller of state.controllers) {
-        try {
-          controller.abort()
-        } catch {
-          /* already done */
-        }
-      }
-      state.controllers.clear()
-    }
-    if (panel) panel.onCancel = abortAll
-
-    const streamCount = acceleratedStreamCount(total)
-    const queue = []
-    let nextStart = 0
-    const fillQueue = () => {
-      while (queue.length < streamCount * 2 && nextStart < total) {
-        const length = Math.min(ACCELERATED_CHUNK_BYTES, total - nextStart)
-        queue.push({ start: nextStart, length })
-        nextStart += length
-      }
-    }
-
-    const tick = setInterval(() => {
-      if (!panel) return
-      const elapsed = Math.max(0.001, (performance.now() - startedAt) / 1000)
-      panel.update(state.loaded, total, state.loaded / elapsed)
-    }, 300)
-
-    const workerLoop = async () => {
-      for (;;) {
-        if (state.aborted) return
-        fillQueue()
-        const chunk = queue.shift()
-        if (!chunk) {
-          if (nextStart >= total) return
-          await new Promise((resolve) => setTimeout(resolve, 150))
-          continue
-        }
-        await acceleratedFetchChunk(url, chunk, sink, state)
-      }
-    }
-
-    try {
-      await Promise.all(Array.from({ length: streamCount }, () => workerLoop()))
-      if (state.aborted) throw new Error('已取消')
-      if (state.loaded !== total) {
-        throw new Error('下载不完整：' + acceleratedFormatSize(state.loaded) + ' / ' + acceleratedFormatSize(total))
-      }
-      await sink.close()
-    } catch (err) {
-      abortAll()
-      try {
-        await sink.abort()
-      } catch {
-        /* best effort */
-      }
-      if (panel) panel.close()
-      if (state.aborted) return { ok: false, canceled: true }
-      throw err
-    } finally {
-      clearInterval(tick)
-    }
-
-    if (panel) panel.finish()
-    const result = {
-      ok: true,
-      path: savedName,
-      savedName,
-      savedFolder,
-      /* The folder name is only known with the directory picker; the save-file
-         picker deliberately hides the path, so the notification then falls back
-         to "你选择的位置". */
-      savedTo: memorySink ? '' : savedFolder ? savedFolder + '/' + savedName : '',
-      bytes: total,
-      chunks: state.chunks,
-      maxParallel: state.maxParallel,
-      elapsedMs: Math.round(performance.now() - startedAt),
-    }
-    if (memorySink && memory) {
-      /* Tests compare the bytes by hash; the picker path never reads the file
-         back, it only reports what it wrote. */
-      if (window.crypto && window.crypto.subtle) {
-        const digest = await crypto.subtle.digest('SHA-256', memory)
-        result.sha256 = Array.from(new Uint8Array(digest))
-          .map((byte) => byte.toString(16).padStart(2, '0'))
-          .join('')
-      }
-      memory = null
-    }
-    return result
-  } catch (err) {
-    if (memorySink === false) {
-      try {
-        if (directory && savedFile) await directory.removeEntry(savedName)
-        else if (picker && typeof picker.remove === 'function') await picker.remove()
-      } catch {
-        /* best effort: the partial file may stay on disk */
-      }
-    }
-    if (panel) panel.close()
-    return { ok: false, error: err && err.message ? err.message : String(err) }
-  }
-}
+  },
+  getDownloadUrl: (key, name) => attachmentDownloadUrl(key, name),
+  getFilesState: () => filesState,
+  refreshFilesState: (force) => refreshFilesState(force),
+  canAccelerate: () =>
+    typeof window.showDirectoryPicker === 'function' || typeof window.showSaveFilePicker === 'function',
+  documentRef: document,
+  windowRef: window,
+})
 
 /* ------------------------------------------------------------------ */
 /* Accounts and rooms — the web client's own first run                 */
@@ -6139,12 +5574,20 @@ const api = {
       }
     },
     /*
+     * Unified download dispatcher. `mode` is auto / browser / accelerated /
+     * xunlei; see web/download.js. All attachment entry points and the legacy
+     * methods below resolve to this one service, which owns quota checks, the
+     * duplicate-click guard, strategy fallback and progress reporting.
+     */
+    download: async (remoteName, options) => downloads.download(remoteName, options),
+    /*
      * A left click on a file card means "give me this file". A page cannot hand
      * it to a local application, so it becomes the same browser download as
      * 另存为… — with the chat display name and extension, never the blob URL the
      * old implementation opened (which the browser saved as a nameless UUID).
+     * Kept as an explicit browser-mode wrapper for older renderers and tests.
      */
-    openAttachment: async (remoteName) => downloadAttachment(remoteName),
+    openAttachment: async (remoteName) => downloads.openAttachment(remoteName),
     /*
      * Save through the browser's own downloader.
      *
@@ -6155,7 +5598,7 @@ const api = {
      * page-side blob module that used to re-materialise the file in memory and
      * click a synthetic <a download> is gone.
      */
-    saveAttachment: async (remoteName) => downloadAttachment(remoteName),
+    saveAttachment: async (remoteName) => downloads.saveAttachment(remoteName),
     /*
      * Parallel byte-range download (web only). The renderer offers it as
      * 「加速下载（多段）」 for large attachments on browsers with the File System
@@ -6164,9 +5607,9 @@ const api = {
      * 下载附件 / 另存为 entries below are unchanged and remain the fallback for
      * every other browser.
      */
-    downloadAccelerated: async (remoteName, options) => acceleratedDownload(remoteName, options),
-    canAccelerate: () =>
-      typeof window.showDirectoryPicker === 'function' || typeof window.showSaveFilePicker === 'function',
+    downloadAccelerated: async (remoteName, options) => downloads.downloadAccelerated(remoteName, options),
+    downloadWithXunlei: async (remoteName) => downloads.downloadWithXunlei(remoteName),
+    canAccelerate: () => downloads.canAccelerate(),
     openExternal: async (url) => {
       const target = String(url || '')
       if (!/^https?:\/\//i.test(target)) return { ok: false, error: '只允许 http(s) 链接' }
