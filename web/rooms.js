@@ -1045,7 +1045,7 @@ export function openAnnouncementDialog(options) {
     card.className = 'web-gate-card web-room-dialog web-announcement-dialog'
     card.autocomplete = 'off'
     card.append(el('h1', '', '编辑群公告'))
-    card.append(el('p', 'web-gate-note', '群公告会显示在群聊顶部，所有成员可见；留空保存即可清空。'))
+    card.append(el('p', 'web-gate-note', '群公告会在群聊顶部显示一行预览，所有成员可见；点击公告条可查看完整内容。留空保存即可清空。'))
 
     const label = el('label')
     label.append(el('span', '', '群公告内容'))
@@ -1101,6 +1101,88 @@ export function openAnnouncementDialog(options) {
 
     textarea.focus()
     textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+  })
+}
+
+/**
+ * "群公告": a read-only view of the complete announcement.
+ *
+ * The chat banner only shows one line, so this dialog is where members read
+ * the whole multi-line notice, its last editor and update time. Moderators can
+ * go straight into the existing editor from here; somebody who hid the banner
+ * can bring it back without reloading.
+ *
+ * @param {{
+ *   text: string,
+ *   updatedBy?: string,
+ *   updatedAt?: string,
+ *   canEdit?: boolean,
+ *   hidden?: boolean,
+ * }} options
+ * @returns {Promise<'close'|'edit'|'show'>}
+ */
+export function openAnnouncementViewer(options) {
+  const opts = options || {}
+  return new Promise((resolve) => {
+    let settled = false
+    let modal = null
+
+    const card = el('div', 'web-gate-card web-announcement-viewer')
+    card.setAttribute('role', 'dialog')
+    card.setAttribute('aria-modal', 'true')
+    card.setAttribute('aria-label', '群公告')
+    card.append(el('h1', '', '📢 群公告'))
+
+    const author = typeof opts.updatedBy === 'string' ? opts.updatedBy.trim() : ''
+    const when = roomMeta(opts.updatedAt)
+    const meta = el('p', 'web-announcement-viewer-meta')
+    if (author) meta.textContent = '由 ' + author + ' 更新' + (when ? ' · ' + when : '')
+    else if (when) meta.textContent = '更新于 ' + when
+    meta.hidden = meta.textContent === ''
+
+    const body = el('div', 'web-announcement-viewer-body')
+    body.tabIndex = 0
+    body.setAttribute('role', 'article')
+    body.setAttribute('aria-label', '群公告内容')
+    body.textContent = typeof opts.text === 'string' ? opts.text : ''
+
+    const actions = el('div', 'web-gate-actions')
+    const addAction = (label, className, value, id) => {
+      const button = el('button', className, label)
+      button.type = 'button'
+      if (id) button.id = id
+      button.addEventListener('click', () => finish(value))
+      actions.append(button)
+      return button
+    }
+
+    card.append(meta, body, actions)
+
+    function finish(value) {
+      if (settled) return
+      settled = true
+      if (modal) modal.close()
+      resolve(value)
+    }
+
+    modal = openModal(card, () => finish('close'))
+
+    if (opts.hidden) {
+      addAction('显示公告栏', 'btn btn-ghost web-announcement-show', 'show', 'web-announcement-viewer-show')
+    }
+    if (opts.canEdit) {
+      addAction('编辑公告', 'btn btn-primary web-announcement-edit', 'edit', 'web-announcement-viewer-edit')
+    }
+    const closeButton = addAction(
+      '关闭',
+      opts.canEdit ? 'btn btn-ghost' : 'btn btn-primary',
+      'close',
+      'web-announcement-viewer-close',
+    )
+
+    body.focus({ preventScroll: true })
+    body.scrollTop = 0
+    closeButton.setAttribute('aria-label', '关闭群公告')
   })
 }
 

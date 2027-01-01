@@ -39,6 +39,7 @@ import {
   mountRoomsUI,
   openAddRoomDialog,
   openAnnouncementDialog,
+  openAnnouncementViewer,
   openDirectDialog,
   openNotificationPrompt,
   openRoomManageDialog,
@@ -2722,7 +2723,80 @@ function rememberAnnouncementFromRoom(room) {
   })
 }
 
-/** Draw the open group's announcement, or the editor entry for its moderators. */
+const ANNOUNCEMENT_HIDDEN_KEY = 'tcpchat.web.announcementHidden'
+
+function readAnnouncementHidden() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(ANNOUNCEMENT_HIDDEN_KEY) || '{}')
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeAnnouncementHidden(map) {
+  try {
+    localStorage.setItem(ANNOUNCEMENT_HIDDEN_KEY, JSON.stringify(map))
+  } catch {
+    /* Storage unavailable: hiding still works for this page load. */
+  }
+}
+
+/**
+ * A fingerprint of the current announcement version.
+ *
+ * Hide state is remembered against this signature, so a new announcement (or
+ * an edit by a moderator) reads as a new notice and brings the preview back
+ * automatically instead of staying hidden forever.
+ */
+function announcementSignature(entry) {
+  const text = entry && typeof entry.text === 'string' ? entry.text : ''
+  if (text === '') return ''
+  let hash = 2166136261
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  const updatedAt = entry && typeof entry.updatedAt === 'string' ? entry.updatedAt : ''
+  return updatedAt + ':' + text.length + ':' + (hash >>> 0).toString(36)
+}
+
+/**
+ * Hide preferences belong to the signed-in account and the room. Sharing one
+ * room id across accounts in the same browser would let hiding a notice as one
+ * member hide it for somebody else signed in on another tab.
+ */
+function announcementHiddenKey(roomId) {
+  const name = account && typeof account.name === 'string' ? account.name : ''
+  return name + '\u0000' + roomId
+}
+
+function isAnnouncementHidden(roomId, entry) {
+  const signature = announcementSignature(entry)
+  return signature !== '' && readAnnouncementHidden()[announcementHiddenKey(roomId)] === signature
+}
+
+function setAnnouncementHidden(roomId, entry, hidden) {
+  const map = readAnnouncementHidden()
+  const key = announcementHiddenKey(roomId)
+  if (hidden) {
+    const signature = announcementSignature(entry)
+    if (signature !== '') map[key] = signature
+  } else {
+    delete map[key]
+  }
+  writeAnnouncementHidden(map)
+}
+
+/**
+ * Draw the open group's one-line announcement preview.
+ *
+ * Empty announcements are not an announcement surface: the bar is hidden for
+ * everyone, and the titlebar entry only remains for moderators so they can
+ * publish one. When a notice exists, the bar is a single-line preview with a
+ * separate 隐藏 action; the titlebar 📢 entry remains as a way back to the full
+ * view while the preview is hidden.
+ */
 function renderAnnouncement() {
   if (typeof document === 'undefined') return
   const section = document.getElementById('web-announcement')
@@ -2730,19 +2804,20 @@ function renderAnnouncement() {
   const direct = Boolean(activeRoom) && roomKindOf(activeRoom) === 'dm'
   const entry = activeRoom ? roomAnnouncements.get(activeRoom) : null
   const text = entry && typeof entry.text === 'string' ? entry.text : ''
-  const canEdit = Boolean(activeRoom && !botMode && !direct && roomCanManage)
-  const visible = Boolean(activeRoom && !botMode && !direct && (text !== '' || canEdit))
-  section.classList.toggle('hidden', !visible)
-  if (!visible) return
-  section.classList.toggle('is-empty', text === '')
+  const group = Boolean(activeRoom && !botMode && !direct)
+  const hasText = group && text !== ''
+  const canEdit = group && roomCanManage
+  const hidden = hasText && isAnnouncementHidden(activeRoom, entry)
+  section.classList.toggle('hidden', !hasText || hidden)
   const body = document.getElementById('web-announcement-body')
-  if (body) body.textContent = text || '暂无群公告'
-  const meta = document.getElementById('web-announcement-meta')
-  if (meta) meta.textContent = text && entry && entry.updatedBy ? '由 ' + entry.updatedBy + ' 更新' : ''
-  const edit = document.getElementById('web-announcement-edit')
-  if (edit) {
-    edit.hidden = !canEdit
-    edit.textContent = text ? '编辑' : '发布公告'
+  if (body) body.textContent = text
+  const open = document.getElementById('web-announcement-open')
+  if (open) open.title = hasText ? '查看完整群公告' : ''
+  const button = document.getElementById('btn-announcement')
+  if (button) {
+    button.hidden = !(hasText || canEdit)
+    button.title = hasText ? '查看群公告' : '发布群公告'
+    button.setAttribute('aria-label', hasText ? '查看群公告' : '发布群公告')
   }
 }
 
@@ -3777,6 +3852,9 @@ async function handleEditAnnouncement() {
           updatedAt: typeof answer.announcementUpdatedAt === 'string' ? answer.announcementUpdatedAt : null,
           updatedBy: typeof answer.announcementUpdatedBy === 'string' ? answer.announcementUpdatedBy : null,
         })
+        /* A freshly edited announcement is new information: bring the preview
+           back even if this room's previous version had been hidden. */
+        setAnnouncementHidden(roomId, null, false)
         renderAnnouncement()
       }
       return answer
@@ -3785,6 +3863,45 @@ async function handleEditAnnouncement() {
   if (saved) {
     emit('toast', saved.announcement !== '' ? '群公告已保存' : '群公告已清空')
   }
+}
+
+/** Open the full announcement view (or the editor for an empty group). */
+async function handleAnnouncementEntry() {
+  if (!activeRoom || botMode) return
+  if (roomKindOf(activeRoom) === 'dm') return
+  const roomId = activeRoom
+  const current = roomAnnouncements.get(roomId)
+  const text = current && typeof current.text === 'string' ? current.text : ''
+  if (text === '') {
+    if (roomCanManage) await handleEditAnnouncement()
+    return
+  }
+  const action = await openAnnouncementViewer({
+    text,
+    updatedBy: current && typeof current.updatedBy === 'string' ? current.updatedBy : '',
+    updatedAt: current && typeof current.updatedAt === 'string' ? current.updatedAt : '',
+    canEdit: Boolean(roomCanManage),
+    hidden: isAnnouncementHidden(roomId, current),
+  })
+  if (activeRoom !== roomId) return
+  if (action === 'edit') {
+    await handleEditAnnouncement()
+    return
+  }
+  if (action === 'show') {
+    const latest = roomAnnouncements.get(roomId) || current
+    setAnnouncementHidden(roomId, latest, false)
+    renderAnnouncement()
+  }
+}
+
+/** Hide this announcement version for this room; the titlebar 📢 stays available. */
+function handleHideAnnouncement() {
+  if (!activeRoom || botMode) return
+  const entry = roomAnnouncements.get(activeRoom)
+  if (!entry || typeof entry.text !== 'string' || entry.text === '') return
+  setAnnouncementHidden(activeRoom, entry, true)
+  renderAnnouncement()
 }
 
 /**
@@ -6082,9 +6199,17 @@ function installShim() {
   document.body.dataset.human = 'ready'
   installInputModality()
   suppressEmptyListContextMenu()
-  const announcementEdit = document.getElementById('web-announcement-edit')
-  if (announcementEdit) {
-    announcementEdit.addEventListener('click', () => void handleEditAnnouncement())
+  const announcementOpen = document.getElementById('web-announcement-open')
+  if (announcementOpen) {
+    announcementOpen.addEventListener('click', () => void handleAnnouncementEntry())
+  }
+  const announcementHide = document.getElementById('web-announcement-hide')
+  if (announcementHide) {
+    announcementHide.addEventListener('click', () => handleHideAnnouncement())
+  }
+  const announcementButton = document.getElementById('btn-announcement')
+  if (announcementButton) {
+    announcementButton.addEventListener('click', () => void handleAnnouncementEntry())
   }
   /* Apply the saved zoom before the renderer's first paint, so a reload at a
      non-default zoom does not show one frame of the 100% layout. */
@@ -6093,6 +6218,11 @@ function installShim() {
   window.addEventListener('offline', () =>
     setConnection({ ok: false, message: '网络已断开', connected: false }),
   )
+  /* Hiding or restoring the announcement bar in another tab of the same
+     account should be reflected here without a reload. */
+  window.addEventListener('storage', (event) => {
+    if (event.key === ANNOUNCEMENT_HIDDEN_KEY || event.key === null) renderAnnouncement()
+  })
   /*
    * A reload or a closed tab must not leave an upload half-written, and the
    * message it was going to post can never be sent. Abort the upload and issue

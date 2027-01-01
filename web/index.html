@@ -184,6 +184,19 @@
         </div>
 
         <div class="titlebar-actions">
+          <!-- Entry to the full announcement view. Hidden for DMs and for
+               groups with no announcement; a moderator still sees it while the
+               announcement is empty so they can publish one. -->
+          <button
+            class="btn web-announcement-btn"
+            id="btn-announcement"
+            type="button"
+            title="查看群公告"
+            aria-label="查看群公告"
+            hidden
+          >
+            📢
+          </button>
           <button class="btn" id="btn-search" type="button" title="搜索 (Ctrl+F)">🔍</button>
           <button class="btn" id="btn-shot" type="button" title="截图整个窗口并复制到剪贴板">📷</button>
           <button class="btn" id="btn-settings" type="button" title="设置">⚙</button>
@@ -318,23 +331,30 @@
             <div class="web-video-grid" id="web-video-grid"></div>
           </section>
 
-          <!-- Group announcement, shown above the messages for ordinary
-               groups. Hidden in DMs and when a group has no announcement and
-               the viewer cannot edit it. -->
+          <!-- Group announcement preview, shown above the messages only while
+               the open group has an announcement. The preview is one line; the
+               whole row opens the full announcement in its own dialog. Empty
+               announcements, DMs and the bot chat keep this section hidden. -->
           <section class="web-announcement hidden" id="web-announcement" aria-label="群公告">
-            <div class="web-announcement-head">
+            <button
+              class="web-announcement-open"
+              id="web-announcement-open"
+              type="button"
+              title="查看完整群公告"
+            >
               <span class="web-announcement-title">📢 群公告</span>
-              <span class="web-announcement-meta" id="web-announcement-meta"></span>
-              <button
-                class="btn btn-ghost web-announcement-edit"
-                id="web-announcement-edit"
-                type="button"
-                hidden
-              >
-                编辑
-              </button>
-            </div>
-            <div class="web-announcement-body" id="web-announcement-body"></div>
+              <span class="web-announcement-body" id="web-announcement-body"></span>
+              <span class="web-announcement-chevron" aria-hidden="true">›</span>
+            </button>
+            <button
+              class="btn btn-ghost web-announcement-hide"
+              id="web-announcement-hide"
+              type="button"
+              title="隐藏公告栏（仍可从右上角的 📢 查看）"
+              aria-label="隐藏公告栏"
+            >
+              隐藏
+            </button>
           </section>
 
           <main class="msg-list" id="msg-list" tabindex="-1">

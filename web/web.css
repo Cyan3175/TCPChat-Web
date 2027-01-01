@@ -3151,13 +3151,24 @@ body[data-web="on"] .avatar-setting-copy .caption {
   cursor: not-allowed;
 }
 
+/* The titlebar entry to the full announcement dialog. `.btn` has its own
+   display rule, so keep [hidden] authoritative for DMs and empty groups. */
+.web-announcement-btn[hidden] {
+  display: none !important;
+}
+
+/* The one-line announcement preview above the transcript. It exists only
+   while the open group actually has an announcement; the preview text keeps
+   its full value in the DOM and is truncated visually with an ellipsis. */
 .web-announcement {
   flex: none;
   display: flex;
-  flex-direction: column;
-  gap: 4px;
+  align-items: center;
+  gap: 6px;
+  min-height: 40px;
+  box-sizing: border-box;
   margin: 8px 12px 0;
-  padding: 8px 12px;
+  padding: 4px 6px 4px 12px;
   border: 1px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 28%, transparent);
   border-radius: 10px;
   background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 7%, var(--dsw-alias-bg-layer-2, #fff));
@@ -3168,17 +3179,30 @@ body[data-web="on"] .avatar-setting-copy .caption {
   display: none !important;
 }
 
-.web-announcement.is-empty {
-  border-style: dashed;
-  border-color: var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12));
-  background: transparent;
-}
-
-.web-announcement-head {
+.web-announcement-open {
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 22px;
+  margin: 0;
+  padding: 4px 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.web-announcement-open:hover .web-announcement-title {
+  color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 82%, var(--dsw-alias-label-primary));
+}
+
+.web-announcement-open:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 1px;
 }
 
 .web-announcement-title {
@@ -3189,39 +3213,71 @@ body[data-web="on"] .avatar-setting-copy .caption {
   line-height: 1.4;
 }
 
-.web-announcement-meta {
+.web-announcement-body {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--dsw-alias-label-caption, #888);
-  font-size: 11px;
-}
-
-.web-announcement-edit {
-  flex: none;
-  height: 24px;
-  padding: 0 8px;
-  font-size: 11px;
-}
-
-.web-announcement-edit[hidden] {
-  display: none !important;
-}
-
-.web-announcement-body {
-  max-height: 96px;
-  overflow-y: auto;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-secondary);
   font-size: 13px;
   line-height: 1.6;
 }
 
-.web-announcement.is-empty .web-announcement-body {
+.web-announcement-chevron {
+  flex: none;
+  color: var(--dsw-alias-label-caption, #888);
+  font-size: 17px;
+  line-height: 1;
+}
+
+.web-announcement-hide {
+  flex: none;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+/* Full announcement dialog. The body owns the scrolling so a long, multi-line
+   notice stays inside the viewport while the heading and actions stay put. */
+.web-announcement-viewer {
+  width: min(560px, 100%);
+  max-height: calc(100dvh - 48px);
+  overflow: hidden;
+}
+
+.web-announcement-viewer h1 {
+  font-size: 18px;
+}
+
+.web-announcement-viewer-meta {
+  margin: -6px 0 0;
   color: var(--dsw-alias-label-caption, #888);
   font-size: 12px;
+  line-height: 1.5;
+}
+
+.web-announcement-viewer-meta[hidden] {
+  display: none !important;
+}
+
+.web-announcement-viewer-body {
+  min-height: 0;
+  max-height: min(58vh, 460px);
+  overflow-y: auto;
+  padding: 12px 14px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  border-radius: var(--dsw-radius-md, 12px);
+  background: var(--dsw-alias-bg-module-platform, #fff);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.75;
+  user-select: text;
+}
+
+.web-announcement-viewer .web-gate-actions {
+  flex-wrap: wrap;
 }
 
 @media (max-width: 720px) {
@@ -3238,11 +3294,22 @@ body[data-web="on"] .avatar-setting-copy .caption {
 
   .web-announcement {
     margin: 8px 10px 0;
-    padding: 8px 10px;
+    padding: 4px 6px 4px 10px;
   }
 
-  .web-announcement-body {
-    max-height: 78px;
+  .web-announcement-hide {
+    min-height: 32px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+
+  .web-announcement-viewer {
+    max-height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 32px);
+  }
+
+  .web-announcement-viewer-body {
+    max-height: 52dvh;
+    font-size: 14px;
   }
 
   .web-direct-list {
