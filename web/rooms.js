@@ -354,6 +354,10 @@ function dialogActions(cancelLabel, confirmLabel, danger) {
  * turns into a waiting card (polling the application state), and an account
  * that is already a member only closes the dialog.
  *
+ * 加入方式 is only shown and enabled while 创建新群 is checked. Unchecked
+ * submissions use 自由加入 for a new group and never carry a hidden approval
+ * selection when joining an existing group.
+ *
  * @param {{
  *   onSubmit: (values: { title: string, password: string, groupNo?: string, create?: boolean, joinMode?: 'free'|'approval' }) => Promise<any>,
  *   onJoinStatus?: (room: string) => Promise<object>,
@@ -410,12 +414,22 @@ export function openAddRoomDialog(options) {
     passwordLabel.append(passwordInput)
     card.append(passwordLabel)
 
-    /* 加入方式 only matters when this submission creates a room; the server
-       keeps an existing room's owner-set mode and ignores this value for a
-       join. No explanatory sentence: the two labels are the whole copy. */
+    /* 创建新群 is also the switch that unlocks 加入方式: joining an existing
+       room keeps that room's own mode, so the choice is hidden and disabled
+       until the user explicitly chooses to create a new group. */
+    const createLabel = el('label', 'web-room-create')
+    const createInput = document.createElement('input')
+    createInput.type = 'checkbox'
+    createInput.name = 'room-create'
+    createLabel.append(createInput, el('span', '', '创建新群（即使已有同名群）'))
+    card.append(createLabel)
+
+    /* 加入方式 is only offered once 创建新群 is checked; an unchecked
+       submission always uses 自由加入, even if a radio was selected earlier. */
     const joinModeSection = el('div', 'web-room-joinmode')
     joinModeSection.append(el('div', 'web-room-joinmode-label', '加入方式'))
     const joinModeOptions = el('div', 'web-room-joinmode-options')
+    const joinModeInputs = []
     for (const [value, label] of [
       ['free', '自由加入'],
       ['approval', '审批加入'],
@@ -431,18 +445,13 @@ export function openAddRoomDialog(options) {
         if (!input.checked) return
         joinMode = value
       })
+      joinModeInputs.push(input)
       option.append(input, el('span', '', label))
       joinModeOptions.append(option)
     }
     joinModeSection.append(joinModeOptions)
+    joinModeSection.hidden = true
     card.append(joinModeSection)
-
-    const createLabel = el('label', 'web-room-create')
-    const createInput = document.createElement('input')
-    createInput.type = 'checkbox'
-    createInput.name = 'room-create'
-    createLabel.append(createInput, el('span', '', '创建新群（即使已有同名群）'))
-    card.append(createLabel)
 
     /* The waiting card replaces the action row while an approval application
        is outstanding. */
@@ -471,8 +480,15 @@ export function openAddRoomDialog(options) {
 
     const syncCreateMode = () => {
       const creating = createInput.checked
-      groupNoInput.disabled = creating || Boolean(wait)
+      const locked = Boolean(wait)
+      groupNoInput.disabled = creating || locked
       groupNoInput.placeholder = creating ? '创建新群时不使用群号' : '同名群或已知群号时填写'
+      joinModeSection.hidden = !creating || locked
+      for (const radio of joinModeInputs) radio.disabled = !creating || locked
+      if (!creating) {
+        joinMode = 'free'
+        for (const radio of joinModeInputs) radio.checked = radio.value === 'free'
+      }
     }
 
     /* A group number can replace the name when joining an existing group. When
@@ -525,7 +541,9 @@ export function openAddRoomDialog(options) {
         password: passwordInput.value,
         groupNo: groupNoInput.value.trim(),
         create: createInput.checked,
-        joinMode,
+        /* Unchecked means joining (or a default free new group): a hidden
+           radio selection must never leak an approval mode into that path. */
+        joinMode: createInput.checked ? joinMode : 'free',
       }
     }
 
@@ -543,10 +561,9 @@ export function openAddRoomDialog(options) {
 
     function lockForm(locked) {
       titleInput.disabled = locked
-      groupNoInput.disabled = locked || createInput.checked
       passwordInput.disabled = locked
       createInput.disabled = locked
-      joinModeSection.hidden = locked
+      syncCreateMode()
       row.hidden = locked
     }
 
