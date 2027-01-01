@@ -732,6 +732,12 @@ function hasMarkdownSyntax(text) {
   return (
     /^ {0,3}(#{1,6}\s|>\s?|\|.*\|| {0,3}[-*+]\s|\d+[.)]\s|```|~~~|:::|:cute-table)/m.test(text) ||
     /(\*\*|__|~~|==|\|\s*:?-{2,}|`[^`]|\]\(|!\[|\[\^|\$[^$\n]+\$|\\\(|\\\[)/.test(text) ||
+    /* Single-delimiter italics. Keep the shape conservative so arithmetic like
+       2*3*4 and identifiers like a_b_c stay verbatim: the delimiters must not
+       be doubled, the content cannot start/end with spaces, and ASCII letters
+       or digits cannot touch the outside of the pair. */
+    /(^|[^A-Za-z0-9*\\])\*(?![\s*])[^*\n]*?[^\s*]\*(?![A-Za-z0-9*])/m.test(text) ||
+    /(^|[^A-Za-z0-9_\\])_(?![\s_])[^_\n]*?[^\s_]+_(?![A-Za-z0-9_])/m.test(text) ||
     /^\s*[-*+]\s/m.test(text) ||
     /:[a-z0-9_+-]+:/.test(text) ||
     /^ {0,3}\[[^\]]+\]:/m.test(text) ||

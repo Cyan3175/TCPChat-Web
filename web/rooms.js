@@ -139,8 +139,6 @@ export function mountRoomsUI(next) {
   }
   if (mounted) return
   mounted = true
-  const add = document.getElementById('room-add')
-  if (add) add.addEventListener('click', () => handlers.onAdd())
   const noRoomAdd = document.getElementById('web-no-room-add')
   if (noRoomAdd) noRoomAdd.addEventListener('click', () => handlers.onAdd())
   const manage = document.getElementById('btn-room-manage')
@@ -181,16 +179,23 @@ export function renderRoomList(rooms, activeRoom) {
     })
   const groupRooms = valid.filter((room) => room.kind !== 'dm')
 
-  const sectionHead = (title, withAdd) => {
+  const sectionHead = (title, addKind) => {
     const head = el('div', 'room-section-head')
     head.append(el('span', 'room-section-title', title))
-    if (withAdd) {
-      const add = el('button', 'room-section-add dm-start', '＋')
+    if (addKind === 'dm' || addKind === 'group') {
+      const add = el('button', 'room-section-add' + (addKind === 'dm' ? ' dm-start' : ''), '＋')
       add.type = 'button'
-      add.id = 'dm-start'
-      add.title = '发起私聊'
-      add.setAttribute('aria-label', '发起私聊')
-      add.addEventListener('click', () => handlers.onStartDirect())
+      if (addKind === 'dm') {
+        add.id = 'dm-start'
+        add.title = '发起私聊'
+        add.setAttribute('aria-label', '发起私聊')
+        add.addEventListener('click', () => handlers.onStartDirect())
+      } else {
+        add.id = 'room-add'
+        add.title = '新建或加入房间'
+        add.setAttribute('aria-label', '新建或加入房间')
+        add.addEventListener('click', () => handlers.onAdd())
+      }
       head.append(add)
     }
     return head
@@ -263,13 +268,13 @@ export function renderRoomList(rooms, activeRoom) {
     list.append(item)
   }
 
-  list.append(sectionHead('私聊', true))
+  list.append(sectionHead('私聊', 'dm'))
   if (directRooms.length === 0) {
     list.append(el('p', 'dm-empty-hint', '还没有私聊，点 ＋ 发起'))
   } else {
     for (const room of directRooms) roomRow(room)
   }
-  list.append(sectionHead('群聊', false))
+  list.append(sectionHead('群聊', 'group'))
   if (groupRooms.length === 0) {
     list.append(el('p', 'room-empty', '还没有房间'))
   } else {

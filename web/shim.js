@@ -3049,10 +3049,7 @@ function mountBotFriendUI() {
     const name = document.createElement('span')
     name.className = 'friend-name'
     name.textContent = BOT_TITLE
-    const meta = document.createElement('span')
-    meta.className = 'friend-meta'
-    meta.textContent = 'AI 好友 · 不可删除'
-    main.append(name, meta)
+    main.append(name)
 
     item.append(avatar, main)
     item.addEventListener('click', () => void enterBotMode())

@@ -460,41 +460,10 @@ body[data-web='on']:not([data-human='ready']) #app {
 }
 
 .room-sidebar-head {
-  flex: none;
-  height: 40px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 8px 0 14px;
-}
-
-.room-sidebar-title {
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--dsw-alias-label-secondary);
-}
-
-.room-add {
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 15px;
-  line-height: 1;
-  cursor: pointer;
-  transition: background var(--ds-transition-duration-fast) var(--ds-ease-in-out);
-}
-
-.room-add:hover {
-  background: var(--dsw-specific-sidebar-nav-item-hover, var(--dsw-alias-interactive-bg-hover));
-  color: var(--dsw-alias-label-primary);
+  /* The old 房间 title row and its plus are gone: the list starts with 小T
+     and the group-list plus lives beside 群聊. Phones bring this row back
+     below only as the drawer's close strip. */
+  display: none;
 }
 
 .room-list {
@@ -569,15 +538,6 @@ body[data-web='on']:not([data-human='ready']) #app {
   font-size: 13px;
   font-weight: 600;
   line-height: 1.35;
-}
-
-.friend-meta {
-  font-size: 11px;
-  line-height: 1.35;
-  color: var(--dsw-alias-label-caption, #888);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .room-empty {
@@ -2023,21 +1983,12 @@ body.in-call #btn-call {
   }
 
   .room-sidebar-head {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
     height: 52px;
     padding: 0 10px 0 16px;
     gap: 4px;
-  }
-
-  .room-sidebar-title {
-    flex: 1 1 auto;
-    font-size: 13px;
-  }
-
-  .room-add {
-    flex: none;
-    width: 36px;
-    height: 36px;
-    font-size: 20px;
   }
 
   .room-sidebar-close {
