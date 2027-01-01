@@ -45,9 +45,13 @@ const DISC_SELECTOR = [
   '.toast-cancel',
   '.attach-menu-btn',
   '.md .code-block .banner .copy',
-  '.md .box > .box-title',
   '.switch',
   '.titlebar-menu',
+  /*
+   * `.md .box > .box-title` is deliberately absent: the container header spans
+   * the whole box, so the 150%-wide ripple would cover the whole message. Its
+   * caret and pointer cursor carry the affordance instead.
+   */
 ].join(',')
 
 const SCALE_SELECTOR = [

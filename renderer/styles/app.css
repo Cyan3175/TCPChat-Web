@@ -518,6 +518,23 @@ mark.find {
 }
 
 /*
+ * A preview is not interactive: show ::: containers expanded with no collapse
+ * caret, so typing `:::info` cannot present a button the composer cannot toggle.
+ */
+.composer-preview .md .box > .box-title {
+  cursor: default;
+  pointer-events: none;
+}
+
+.composer-preview .md .box > .box-title .caret {
+  display: none;
+}
+
+.composer-preview .md .box[data-open='false'] > .box-body {
+  display: block;
+}
+
+/*
  * The @mention picker, shown above the input when an owner or admin types
  * `@`. 所有人 is always the first row, followed by the matching member names.
  */

@@ -197,8 +197,7 @@ html[data-ui='site'] :is(
     .file-card,
     .web-room-joinmode-option,
     .switch,
-    .md .code-block .banner .copy,
-    .md .box > .box-title
+    .md .code-block .banner .copy
   ) {
   isolation: isolate;
   overflow: hidden;
@@ -252,8 +251,7 @@ html[data-ui='site'] :is(
     .file-card,
     .web-room-joinmode-option,
     .switch,
-    .md .code-block .banner .copy,
-    .md .box > .box-title
+    .md .code-block .banner .copy
   )::after {
   content: '';
   position: absolute;
@@ -292,8 +290,7 @@ html[data-ui='site'] :is(
       .file-card,
         .web-room-joinmode-option,
       .switch,
-      .md .code-block .banner .copy,
-      .md .box > .box-title
+      .md .code-block .banner .copy
     ):hover:not(:disabled):not([aria-disabled='true'])::after {
     opacity: 1;
     transform: translate(-50%, -50%) scale(1);
@@ -331,7 +328,6 @@ html[data-ui='site'] :is(
     .toast-cancel,
     .attach-menu-btn,
     .md .code-block .banner .copy,
-    .md .box > .box-title,
     .titlebar-menu
   ):is(.is-pressing, .is-sweeping):not(:disabled):not([aria-disabled='true'])::after {
   opacity: 1;
@@ -1070,14 +1066,12 @@ html[data-ui='site'] .file-card:hover {
   background: transparent;
 }
 
-html[data-ui='site'] .md .code-block .banner .copy,
-html[data-ui='site'] .md .box > .box-title {
+html[data-ui='site'] .md .code-block .banner .copy {
   border-radius: var(--ctl-radius-row);
   --ctl-hover-fill: var(--ctl-ghost-hover-fill);
 }
 
-html[data-ui='site'] .md .code-block .banner .copy:hover,
-html[data-ui='site'] .md .box > .box-title:hover {
+html[data-ui='site'] .md .code-block .banner .copy:hover {
   background: transparent;
 }
 

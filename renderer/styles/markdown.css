@@ -419,6 +419,13 @@
   user-select: none;
 }
 
+/*
+ * The header is clickable in messages, but deliberately outside the app's
+ * ripple animation: it spans the whole box, so a 150%-wide hover disc would
+ * cover the entire message. The caret and pointer cursor carry the affordance.
+ * The live composer preview expands it and hides the caret instead (app.css).
+ */
+
 .md .box > .box-title .caret {
   font-size: 10px;
   transition: transform var(--ds-transition-duration-fast) var(--ds-ease-in-out);
