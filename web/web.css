@@ -979,8 +979,8 @@ html[data-ui='site'] .web-gate-card button.web-account-danger[type='submit'],
 }
 
 .room-member-badge.is-admin {
-  color: var(--dsw-alias-state-warn-label);
-  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-label) 45%, transparent);
+  color: var(--notice-warn-fg);
+  border-color: color-mix(in srgb, var(--notice-warn-fg) 45%, transparent);
 }
 
 .room-member-meta {

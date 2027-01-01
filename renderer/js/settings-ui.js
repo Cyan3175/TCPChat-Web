@@ -839,7 +839,7 @@ export async function openSettings(state) {
     // so the main process tests what it already has.
     const result = await window.tcpchat.settings.test()
     testResult.textContent = result.message
-    testResult.style.color = result.ok ? 'var(--dsw-alias-state-success-primary)' : 'var(--dsw-alias-state-error-primary)'
+    testResult.style.color = result.ok ? 'var(--notice-success-fg)' : 'var(--notice-error-fg)'
   })
 
   const glassStatus = IS_WEB ? null : dialog.querySelector('#set-glass-status')
@@ -855,7 +855,7 @@ export async function openSettings(state) {
     glassStatus.style.color =
       glass.supported && (!glass.requested || glass.active)
         ? ''
-        : 'var(--dsw-alias-state-warn-label)'
+        : 'var(--notice-warn-fg)'
   }
   // Rebuild the panel without restarting (display or driver changes).
   dialog.querySelector('#set-glass-retry')?.addEventListener('click', async () => {
@@ -863,7 +863,7 @@ export async function openSettings(state) {
     glassStatus.style.color = ''
     const after = await window.tcpchat.glass.retry()
     glassStatus.textContent = describe(after)
-    glassStatus.style.color = after.active === false && after.supported ? 'var(--dsw-alias-state-warn-label)' : ''
+    glassStatus.style.color = after.active === false && after.supported ? 'var(--notice-warn-fg)' : ''
   })
 
   dialog.querySelector('#set-save').addEventListener('click', async () => {

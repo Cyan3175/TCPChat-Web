@@ -21,11 +21,11 @@
 
 /*
  * "@所有人" addresses the whole room, so it is the loudest mention: the error
- * accent instead of the ordinary member blue, with a matching soft pill.
+ * accent instead of the ordinary member blue, with a matching notice pill.
  */
 .mention.mention-all {
-  color: var(--dsw-alias-state-error-primary);
-  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 14%, transparent);
+  color: var(--notice-error-fg);
+  background: var(--notice-error-bg);
   font-weight: 600;
 }
 
@@ -271,14 +271,14 @@
   padding: 0;
   background: transparent;
   box-shadow: none;
-  color: var(--dsw-alias-state-warn-primary);
+  color: var(--notice-warn-fg);
   font-weight: 600;
 }
 
 /* highlight.js tokens mapped onto the DSH palette. */
 .hljs-comment,
 .hljs-quote {
-  color: var(--dsw-alias-label-caption);
+  color: var(--code-comment);
   font-style: italic;
 }
 .hljs-keyword,
@@ -288,7 +288,7 @@
 .hljs-doctag,
 .hljs-name,
 .hljs-strong {
-  color: var(--dsw-static-purple-500, #8b5cf6);
+  color: var(--code-keyword);
   font-weight: 600;
 }
 .hljs-string,
@@ -296,7 +296,7 @@
 .hljs-addition,
 .hljs-attribute,
 .hljs-meta .hljs-string {
-  color: var(--dsw-static-green-600, #16a34a);
+  color: var(--code-string);
 }
 .hljs-number,
 .hljs-symbol,
@@ -306,23 +306,23 @@
 .hljs-link,
 .hljs-selector-attr,
 .hljs-selector-pseudo {
-  color: var(--dsw-static-amber-600, #dd8629);
+  color: var(--code-number);
 }
 .hljs-title,
 .hljs-title.function_,
 .hljs-built_in,
 .hljs-class .hljs-title {
-  color: var(--dsw-static-blue-600, #2563eb);
+  color: var(--code-title);
 }
 .hljs-type,
 .hljs-params,
 .hljs-selector-class,
 .hljs-selector-id {
-  color: var(--dsw-static-deepseek-600, #4176e6);
+  color: var(--code-type);
 }
 .hljs-attr,
 .hljs-property {
-  color: var(--dsw-static-cyan-600, #0891b2);
+  color: var(--code-attr);
 }
 .hljs-tag {
   color: var(--dsw-alias-label-secondary);
@@ -449,32 +449,32 @@
   border-left-color: var(--dsw-static-blue-450, #4d93f8);
 }
 .md .box.box-info > .box-title {
-  color: var(--dsw-static-blue-600, #2563eb);
-  background: color-mix(in srgb, var(--dsw-static-blue-450, #4d93f8) 10%, transparent);
+  color: var(--notice-info-fg);
+  background: var(--notice-info-bg);
 }
 
 .md .box.box-success {
   border-left-color: var(--dsw-alias-state-success-primary);
 }
 .md .box.box-success > .box-title {
-  color: var(--dsw-alias-state-success-primary);
-  background: var(--dsw-alias-state-success-tertiary);
+  color: var(--notice-success-fg);
+  background: var(--notice-success-bg);
 }
 
 .md .box.box-warning {
   border-left-color: var(--dsw-alias-state-warn-primary);
 }
 .md .box.box-warning > .box-title {
-  color: var(--dsw-alias-state-warn-label);
-  background: var(--dsw-alias-state-warn-tertiary);
+  color: var(--notice-warn-fg);
+  background: var(--notice-warn-bg);
 }
 
 .md .box.box-error {
   border-left-color: var(--dsw-alias-state-error-primary);
 }
 .md .box.box-error > .box-title {
-  color: var(--dsw-alias-state-error-primary);
-  background: var(--dsw-alias-state-error-secondary);
+  color: var(--notice-error-fg);
+  background: var(--notice-error-bg);
 }
 
 .md .box.box-plain {
@@ -624,8 +624,8 @@ html[data-custom-font] .md .katex * {
 .md .math-plain {
   font-family: var(--ds-font-family-code);
   font-size: 0.92em;
-  color: var(--dsw-alias-state-warn-label);
-  background: var(--dsw-alias-state-warn-tertiary);
+  color: var(--notice-warn-fg);
+  background: var(--notice-warn-bg);
   border-radius: var(--dsw-radius-xs);
   padding: 0 0.3em;
 }

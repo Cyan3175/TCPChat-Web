@@ -263,11 +263,11 @@ body {
 }
 
 .msg-head .state {
-  color: var(--dsw-alias-state-warn-primary);
+  color: var(--notice-warn-fg);
 }
 
 .msg-head .state.bad {
-  color: var(--dsw-alias-state-error-primary);
+  color: var(--notice-error-fg);
 }
 
 .bubble {

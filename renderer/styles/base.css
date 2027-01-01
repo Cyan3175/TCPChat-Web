@@ -282,6 +282,17 @@ a:hover {
 }
 
 /*
+ * Native option lists are painted by the OS/browser, not by the closed select.
+ * They inherit the select's (dark-theme) white text but can still get a white
+ * system popup, which made the theme picker unreadable in dark mode. Set both
+ * sides explicitly; --dsw-* keeps the pair correct in each theme.
+ */
+.select option {
+  background-color: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-primary);
+}
+
+/*
  * Font picker: an editable combobox sharing the select's frame. Its triangle is
  * a real child, so it is always painted (the datalist arrow was hover-only in
  * Chromium), and its list is a normal in-dialog element that cannot silently
@@ -627,6 +638,55 @@ a:hover {
   display: none !important;
 }
 
+/*
+ * Notice colours used by question/answer boxes, tags and inline warnings.
+ *
+ * The generic --dsw-alias-state-* pairs are not all usable as text-on-surface
+ * pairs: in dark mode error-primary and error-secondary are the same red, and
+ * in light mode the saturated warning/success colours are too faint on their
+ * own pale backgrounds. These pairs are chosen to stay legible in both themes.
+ * The code palette is chosen for contrast in both themes too; the dark side
+ * reuses the theme's shiki syntax palette, while the light side uses darker
+ * variants of the same hues instead of the faint 600-level originals.
+ */
+body {
+  --notice-info-fg: #1e40af;
+  --notice-info-bg: #dbeafe;
+  --notice-success-fg: #166534;
+  --notice-success-bg: #e6faed;
+  --notice-warn-fg: #92400e;
+  --notice-warn-bg: #fef5e7;
+  --notice-error-fg: #b91c1c;
+  --notice-error-bg: #fee2e2;
+
+  --code-comment: #5f6b7a;
+  --code-keyword: #b42362;
+  --code-string: #157347;
+  --code-number: #9a5b13;
+  --code-title: #1d4ed8;
+  --code-type: #5b3fa8;
+  --code-attr: #0e7490;
+}
+
+body[data-ds-dark-theme] {
+  --notice-info-fg: #93c5fd;
+  --notice-info-bg: #0e3074;
+  --notice-success-fg: #4ed17e;
+  --notice-success-bg: #233c2c;
+  --notice-warn-fg: #f7ad31;
+  --notice-warn-bg: #27241f;
+  --notice-error-fg: #ff9b9b;
+  --notice-error-bg: #570c0c;
+
+  --code-comment: var(--shiki-token-comment, #adb5bd);
+  --code-keyword: var(--shiki-token-keyword, #faa2c1);
+  --code-string: var(--shiki-token-string, #69db7c);
+  --code-number: var(--shiki-token-parameter, #ffa94d);
+  --code-title: var(--shiki-token-constant, #4dabf7);
+  --code-type: var(--shiki-token-function, #b197fc);
+  --code-attr: var(--shiki-token-link, #74c0fc);
+}
+
 .tag {
   display: inline-flex;
   align-items: center;
@@ -641,20 +701,20 @@ a:hover {
 }
 
 .tag.warn {
-  color: var(--dsw-alias-state-warn-label);
-  background: var(--dsw-alias-state-warn-tertiary);
+  color: var(--notice-warn-fg);
+  background: var(--notice-warn-bg);
   border-color: transparent;
 }
 
 .tag.bad {
-  color: var(--dsw-alias-state-error-primary);
-  background: var(--dsw-alias-state-error-secondary);
+  color: var(--notice-error-fg);
+  background: var(--notice-error-bg);
   border-color: transparent;
 }
 
 .tag.good {
-  color: var(--dsw-alias-state-success-primary);
-  background: var(--dsw-alias-state-success-tertiary);
+  color: var(--notice-success-fg);
+  background: var(--notice-success-bg);
   border-color: transparent;
 }
 
