@@ -511,6 +511,16 @@ function sortAndStore() {
   })
 }
 
+/** Normalise the optional origin record carried by a forwarded message. */
+function forwardFromWire(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const from = typeof value.from === 'string' ? value.from : ''
+  const room = typeof value.room === 'string' ? value.room : ''
+  const time = typeof value.time === 'string' ? value.time : ''
+  if (from === '' && room === '') return null
+  return { from, room, time }
+}
+
 /**
  * Turn one stored/wire message into the object the renderer draws.
  *
@@ -523,6 +533,7 @@ function sortAndStore() {
  * render key also ignores the flag (fixed upstream separately).
  */
 function internalFromWire(wire, remoteName) {
+  const forward = forwardFromWire(wire.forward)
   return {
     v: Number(wire.v) || 1,
     id: typeof wire.id === 'string' ? wire.id : '',
@@ -539,6 +550,7 @@ function internalFromWire(wire, remoteName) {
           durationMs: Number(wire.attach.dur) || 0,
         }
       : null,
+    ...(forward ? { forward } : {}),
     remoteName,
   }
 }
@@ -588,9 +600,9 @@ function setConnection(next) {
 
 let statusText = '正在同步…'
 
-function authHeaders(extra) {
+function authHeaders(extra, tokenOverride) {
   const headers = Object.assign({}, extra || {})
-  const value = sessionToken()
+  const value = tokenOverride || sessionToken()
   if (value) headers.Authorization = 'Bearer ' + value
   return headers
 }
@@ -609,7 +621,11 @@ function authHeaders(extra) {
  */
 async function apiJson(path, options) {
   const opts = Object.assign({}, options || {})
-  opts.headers = authHeaders(opts.headers)
+  /* A forward writes to rooms other than the open one, so it can supply that
+     target room's token explicitly instead of this page's current session. */
+  const tokenOverride = typeof opts.token === 'string' ? opts.token : ''
+  delete opts.token
+  opts.headers = authHeaders(opts.headers, tokenOverride)
   const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : JSON_TIMEOUT_MS
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -890,6 +906,10 @@ function endUpload(record) {
 
 /** Is this upload no longer allowed to continue? */
 function uploadIsStale(record) {
+  /* A forwarded attachment belongs to a target room session, not to the open
+     room: a room switch while it uploads must not discard it. Its own abort
+     controller is the only cancellation that applies. */
+  if (record && record.pinned === true) return record.controller.signal.aborted
   return Boolean(record && (record.controller.signal.aborted || record.roomEpoch !== roomEpoch))
 }
 
@@ -1397,7 +1417,7 @@ function messageSignature(message) {
         ? 'msg_' + message.id + '.json'
         : ''
     : ''
-  return [
+  const signature = [
     remoteName,
     message && typeof message.from === 'string' ? message.from : '',
     message && typeof message.time === 'string' ? message.time : '',
@@ -1415,6 +1435,9 @@ function messageSignature(message) {
         ]
       : null,
   ]
+  const forward = message ? forwardFromWire(message.forward) : null
+  if (forward) signature.push([forward.from, forward.room, forward.time])
+  return signature
 }
 
 /** A signature of one page (messages + hasMore + gating) for the switch-back skip. */
@@ -1629,9 +1652,11 @@ async function uploadAttachment(file, kind, durationMs, onProgress, record) {
   /* Near the R2 free tier the Worker refuses the PUT; refuse it here first so a
      paused feature does not even send a request, and so the user gets the same
      Chinese reason the server would have sent. */
-  if (!filesState.available) await refreshFilesState(true)
-  if (filesState.available && filesState.uploadEnabled === false) {
-    throw new Error('文件发送已暂停：' + (filesState.reason || 'R2 免费额度接近上限'))
+  if (!upload.forwarded) {
+    if (!filesState.available) await refreshFilesState(true)
+    if (filesState.available && filesState.uploadEnabled === false) {
+      throw new Error('文件发送已暂停：' + (filesState.reason || 'R2 免费额度接近上限'))
+    }
   }
   if (uploadIsStale(upload)) throw abortError()
 
@@ -1657,7 +1682,7 @@ async function uploadAttachment(file, kind, durationMs, onProgress, record) {
     response = await xhrPut(
       '/api/files/' + encodeURIComponent(remoteName),
       file,
-      authHeaders({ 'Content-Type': 'application/octet-stream' }),
+      authHeaders({ 'Content-Type': 'application/octet-stream' }, token),
       onProgress,
       { signal, timeoutMs: UPLOAD_TIMEOUT_MS },
     )
@@ -1743,6 +1768,7 @@ async function uploadAttachmentChunked(file, kind, durationMs, remoteName, name,
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: remoteName, size: total, partCount: parts.length }),
+      token,
     })
     uploadId = init && typeof init.uploadId === 'string' ? init.uploadId : ''
     if (!uploadId) throw new Error('服务器开小差了，请重试')
@@ -1785,7 +1811,7 @@ async function uploadAttachmentChunked(file, kind, durationMs, remoteName, name,
         const partResponse = await xhrPut(
           '/api/files/upload/part?uploadId=' + encodeURIComponent(uploadId) + '&partNumber=' + partNumber,
           chunk,
-          authHeaders({ 'Content-Type': 'application/octet-stream' }),
+          authHeaders({ 'Content-Type': 'application/octet-stream' }, token),
           (loaded, partTotal, speed) => {
             reportProgress(index, loaded, speed)
           },
@@ -1817,6 +1843,7 @@ async function uploadAttachmentChunked(file, kind, durationMs, remoteName, name,
         name: remoteName,
         parts: completed.slice().sort((left, right) => left.partNumber - right.partNumber),
       }),
+      token,
       timeoutMs: UPLOAD_TIMEOUT_MS,
     })
     if (uploadIsStale(record)) {
@@ -1841,6 +1868,7 @@ async function uploadAttachmentChunked(file, kind, durationMs, remoteName, name,
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ uploadId, name: remoteName }),
+          token,
           timeoutMs: JSON_TIMEOUT_MS,
         })
       } catch {
@@ -1898,6 +1926,205 @@ async function sendFiles(files, kind, durationMs, onProgress) {
     await refreshFilesState(true)
   }
   return { results }
+}
+
+/* ------------------------------------------------------------------ */
+/* Message forwarding                                                  */
+/* ------------------------------------------------------------------ */
+
+/** The stored message a forward should copy, or null when it has vanished. */
+function forwardSourceMessage(remoteName) {
+  if (typeof remoteName !== 'string' || remoteName === '') return null
+  if (botMode) return botHistory.find((message) => message && message.remoteName === remoteName) || null
+  return byRemoteName.get(remoteName) || null
+}
+
+/** Name shown as the source of a forwarded message. */
+function forwardSourceRoom() {
+  if (botMode) return BOT_TITLE
+  return activeRoomTitle || roomTitle(activeRoom) || '当前房间'
+}
+
+/**
+ * The rooms the account can forward into, plus the source room's display name.
+ * The renderer builds its picker from this list; the bridge never accepts an
+ * arbitrary room id without checking it against the account's own rooms.
+ */
+async function forwardTargets() {
+  if (!account) return { ok: false, error: '还没有登录', rooms: [] }
+  return {
+    ok: true,
+    current: botMode ? '' : activeRoom,
+    sourceRoom: forwardSourceRoom(),
+    rooms: rooms
+      .filter((room) => room && typeof room.room === 'string' && room.room !== '')
+      .map((room) => ({
+        room: room.room,
+        title: displayTitleOf(room),
+        current: !botMode && room.room === activeRoom,
+      })),
+  }
+}
+
+/**
+ * Forward one message from the open room (or 小T) into one or more rooms.
+ *
+ * The new message is authored by the forwarding account, carries a `forward`
+ * origin card, and keeps the source text and quote. Attachments are copied to
+ * each target (a fresh R2 object and ledger row per room) so the original can
+ * expire or be deleted without breaking the copy. Each target gets its own
+ * short-lived room session via `/api/rooms/open { sessionOnly: true }`; the
+ * page's open room and socket never switch.
+ *
+ * @param {string} remoteName
+ * @param {string[]} roomIds
+ * @param {(progress: {index:number,total:number,room:string,title:string,phase:string}) => void} [onProgress]
+ * @returns {Promise<{ok:boolean, sent?:number, failed?:object[], results:object[], error?:string}>}
+ */
+async function forwardMessage(remoteName, roomIds, onProgress) {
+  if (!account) return { ok: false, error: '还没有登录', results: [] }
+  const source = forwardSourceMessage(remoteName)
+  if (!source) return { ok: false, error: '这条消息已不存在，无法转发', results: [] }
+  if (!source.attach && !String(source.text || '').trim() && !source.quote) {
+    return { ok: false, error: '这条消息没有可转发的内容', results: [] }
+  }
+
+  const wanted = new Set(
+    (Array.isArray(roomIds) ? roomIds : []).filter((id) => typeof id === 'string' && id !== ''),
+  )
+  const targets = rooms.filter((room) => room && wanted.has(room.room))
+  if (targets.length === 0) return { ok: false, error: '请选择要转发到的房间', results: [] }
+
+  const sourceRoom = forwardSourceRoom()
+  let sourceFile = null
+  let sourceKind = 1
+  let sourceDuration = 0
+  if (source.attach) {
+    const key = source.attach.path || attachmentPath(remoteName)
+    if (!key) return { ok: false, error: '原消息的附件不可用，无法转发', results: [] }
+    try {
+      sourceKind = Number(source.attach.kind) || 1
+      sourceDuration = Number(source.attach.durationMs) || 0
+      const name = safeDisplayName(source.attach.name || attachmentName(remoteName) || 'file')
+      const type =
+        sourceKind === 5
+          ? 'audio/webm'
+          : CONTENT_TYPES[extensionOf(name)] || 'application/octet-stream'
+      const bytes = await fetchAttachmentBytes(key)
+      sourceFile = new File([bytes], name, { type })
+    } catch (err) {
+      return {
+        ok: false,
+        error: '原消息的附件不可用，无法转发：' + (err && err.message ? err.message : String(err)),
+        results: [],
+      }
+    }
+  }
+
+  const results = []
+  for (let index = 0; index < targets.length; index += 1) {
+    const target = targets[index]
+    const title = displayTitleOf(target)
+    const notify = (phase) => {
+      if (typeof onProgress !== 'function') return
+      try {
+        onProgress({ index: index + 1, total: targets.length, room: target.room, title, phase })
+      } catch {
+        /* a renderer progress label must never break the send */
+      }
+    }
+    let token = ''
+    let attach = null
+    try {
+      notify('opening')
+      const opened = await accountPost('/api/rooms/open', { room: target.room, sessionOnly: true })
+      token = typeof opened.token === 'string' ? opened.token : ''
+      if (!token) throw new Error('服务器没有返回房间会话')
+
+      if (sourceFile) {
+        notify('uploading')
+        const record = {
+          controller: new AbortController(),
+          roomEpoch,
+          token,
+          kind: sourceKind,
+          path: '',
+          deduped: false,
+          mode: 'single',
+          uploadId: '',
+          forwarded: true,
+          pinned: true,
+        }
+        attach = await uploadAttachment(sourceFile, sourceKind, sourceDuration, null, record)
+      }
+
+      notify('posting')
+      const id = newMessageId()
+      const messageRemoteName = 'msg_' + id + '.json'
+      const wire = {
+        v: 1,
+        id,
+        from: account.name || settings.nickname || '',
+        time: new Date().toISOString(),
+        text: source.text || '',
+        forward: {
+          from: source.from || '',
+          room: sourceRoom,
+          time: source.time || '',
+        },
+      }
+      if (source.quote) wire.quote = source.quote
+      if (attach) {
+        wire.attach = {
+          name: attach.name,
+          path: attach.path,
+          size: attach.size,
+          kind: attach.kind,
+          dur: attach.durationMs || 0,
+        }
+      }
+      await apiJson('/api/messages', {
+        method: 'POST',
+        token,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: wire, remoteName: messageRemoteName }),
+      })
+      if (!botMode && target.room === activeRoom) {
+        const local = internalFromWire(wire, messageRemoteName)
+        byRemoteName.set(messageRemoteName, local)
+        sortAndStore()
+        emit('message-added', local)
+        refreshRoomListSoon()
+      }
+      results.push({ room: target.room, title, ok: true })
+    } catch (err) {
+      if (attach && attach.path && attach.deduped !== true && token) {
+        discardUploadedAttachment(attach.path, token)
+      }
+      results.push({
+        room: target.room,
+        title,
+        ok: false,
+        error: err && err.message ? err.message : String(err),
+      })
+    }
+  }
+
+  const sent = results.filter((result) => result.ok).length
+  if (sent > 0) {
+    /* The target rooms got new activity and the R2 ledger may have moved. */
+    void refreshRooms().catch(() => {})
+    if (!botMode) void refreshFilesState(true)
+  }
+  if (sent === 0) {
+    return { ok: false, error: results[0]?.error || '转发失败', results }
+  }
+  return {
+    ok: true,
+    sent,
+    failed: results.filter((result) => !result.ok),
+    results,
+  }
 }
 
 /** One stored attachment, exactly as it was uploaded. */
@@ -5663,6 +5890,14 @@ const api = {
         return { ok: false, error: err && err.message ? err.message : '发送失败' }
       }
     },
+    /**
+     * Forwarding: list the account's rooms for the picker, then copy one stored
+     * message into the chosen rooms. Both are capability-checked by the renderer
+     * before it shows "转发" in the message menu.
+     */
+    forwardTargets: () => forwardTargets(),
+    forwardMessage: (remoteName, roomIds, onProgress) =>
+      forwardMessage(remoteName, roomIds, onProgress),
     sendFiles: (files, kind, durationMs, onProgress) =>
       botMode
         ? Promise.resolve({ results: [{ ok: false, error: BOT_ONLY_TEXT }] })

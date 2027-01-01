@@ -66,6 +66,8 @@
  *   GET    /api/rooms               -> Auth and Index, the account's room list
  *   POST   /api/rooms/add           -> Auth, Index and Room, create or join one
  *   POST   /api/rooms/open          -> Auth and Room, open a listed room by id
+ *                                      (sessionOnly omits the history page for
+ *                                      forwarding targets)
  *   POST   /api/rooms/remove        -> Auth, forget one room in that list
  *   POST   /api/rooms/preview       -> Auth and Index, would this password join or create?
  *   POST   /api/rooms/name-check    -> Auth and Index, is this room name still free?
@@ -897,6 +899,29 @@ function validateMessage(value) {
   for (const field of ['text', 'quote', 'enc']) {
     if (value[field] !== undefined && typeof value[field] !== 'string') {
       return { error: 'message.' + field + ' must be a string when present' };
+    }
+  }
+  if (value.forward !== undefined) {
+    if (!value.forward || typeof value.forward !== 'object' || Array.isArray(value.forward)) {
+      return { error: 'message.forward must be an object when present' };
+    }
+    for (const field of ['from', 'room', 'time']) {
+      if (value.forward[field] !== undefined && typeof value.forward[field] !== 'string') {
+        return { error: 'message.forward.' + field + ' must be a string when present' };
+      }
+    }
+    if (typeof value.forward.from === 'string' && value.forward.from.length > 200) {
+      return { error: 'message.forward.from must be at most 200 characters' };
+    }
+    if (typeof value.forward.room === 'string' && value.forward.room.length > 200) {
+      return { error: 'message.forward.room must be at most 200 characters' };
+    }
+    if (
+      typeof value.forward.time === 'string' &&
+      value.forward.time !== '' &&
+      Number.isNaN(Date.parse(value.forward.time))
+    ) {
+      return { error: 'message.forward.time must be an ISO 8601 timestamp when present' };
     }
   }
   if (value.attach !== undefined) {
@@ -3932,14 +3957,17 @@ async function handleRoomOpenById(request, env, token, ctx) {
   const title = typeof entry.title === 'string' ? entry.title : '';
   const ownerName = ownerNameOf(entry);
   const isOwner = isRoomOwner(entry, account.name);
-  const opened = await createSessionWithState(
-    env,
-    body.room,
-    account.name,
-    account.admin,
-    isOwner,
-    MAX_PAGE,
-  );
+  /*
+   * A forward needs only a room credential for each target: it writes one new
+   * message and does not draw the target's history. Opening every target with
+   * the normal history page would fetch and serialise a full page per room for
+   * nothing. `sessionOnly` uses the existing bare session creator instead.
+   */
+  const sessionOnly = body.sessionOnly === true;
+  const opened = sessionOnly
+    ? null
+    : await createSessionWithState(env, body.room, account.name, account.admin, isOwner, MAX_PAGE);
+  const tokenOut = opened ? opened.token : await createSession(env, body.room, account.name, account.admin, isOwner);
   // Best effort, exactly as the legacy open: the session is already durable, so
   // an index hiccup must not turn a usable token into an error. Not awaited when
   // the runtime gives us a waitUntil: the client should not wait for dashboard
@@ -3950,7 +3978,7 @@ async function handleRoomOpenById(request, env, token, ctx) {
   const answer = {
     ok: true,
     room: body.room,
-    token: opened.token,
+    token: tokenOut,
     name: account.name,
     admin: account.admin,
     title,
@@ -3959,16 +3987,23 @@ async function handleRoomOpenById(request, env, token, ctx) {
     canManage: account.admin || isOwner,
     joinMode: entry.joinMode === 'approval' ? 'approval' : 'free',
   };
-  if (opened.seeded) {
+  if (opened && opened.seeded) {
     answer.messages = opened.messages;
     answer.messagesHasMore = opened.hasMore;
     answer.serverTime = opened.serverTime;
   }
-  if (opened.historyGated && opened.hiddenCount > 0) {
+  if (opened && opened.historyGated && opened.hiddenCount > 0) {
     answer.messagesHistoryGated = true;
     answer.messagesHidden = opened.hiddenCount;
   }
-  return jsonWithFilesCookies(answer, request, opened.token, body.room);
+  /*
+   * A forwarding session is not the room the page is showing: attaching its
+   * file cookie here would rewrite the open room's attachment cookie and break
+   * its lazy image/video URLs. The bearer token in the answer is all the
+   * forwarder needs for its copy upload and message post.
+   */
+  if (sessionOnly) return json(answer);
+  return jsonWithFilesCookies(answer, request, tokenOut, body.room);
 }
 
 /**

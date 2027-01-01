@@ -49,6 +49,7 @@ import { configureSettings, openSettings } from './settings-ui.js'
 import { closeMenu, isMenuOpen, showToast } from './overlays.js'
 import { installControlMotion } from './control-motion.js'
 import { applyPlainBackground, initBackground } from './background.js'
+import { openForwardDialog } from './forward.js'
 
 /**
  * Zoom bounds. Mirrored from the main process (which clamps persisted values)
@@ -582,6 +583,9 @@ function messageRenderKey(msg) {
     msg.quote?.text ?? '',
     msg.attach?.name ?? '',
     msg.attach?.size ?? '',
+    msg.forward?.room ?? '',
+    msg.forward?.from ?? '',
+    msg.forward?.time ?? '',
     msg.time ?? '',
   ].join('\u0000')
 }
@@ -1089,6 +1093,18 @@ async function boot() {
 
   configureMessages({
     onReply: (msg) => setReply(msg),
+    /* Only the web bridge can forward; the desktop host leaves this undefined
+       and the message menu simply keeps its old shape there. */
+    onForward:
+      typeof window.tcpchat?.chat?.forwardTargets === 'function' &&
+      typeof window.tcpchat?.chat?.forwardMessage === 'function'
+        ? (msg) =>
+            void openForwardDialog(msg, {
+              getTargets: () => window.tcpchat.chat.forwardTargets(),
+              forward: (remoteName, rooms, onProgress) =>
+                window.tcpchat.chat.forwardMessage(remoteName, rooms, onProgress),
+            })
+        : null,
     onWithdraw: async (msg) => {
       const result = await window.tcpchat.chat.deleteMessage(msg.remoteName)
       if (!result?.ok) showToast(result?.error || '撤回失败', true)

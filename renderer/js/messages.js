@@ -24,6 +24,8 @@ import { openMenu, showToast, confirmDialog } from './overlays.js'
 let onReply = () => {}
 let onWithdraw = () => {}
 let onLoadOlder = () => {}
+/** Absent on hosts without a forward-capable bridge (the desktop build). */
+let onForward = null
 /**
  * Can this session moderate the open room (its creator or a global admin)?
  *
@@ -50,6 +52,7 @@ export function configureMessages(handlers) {
   onReply = handlers.onReply ?? onReply
   onWithdraw = handlers.onWithdraw ?? onWithdraw
   onLoadOlder = handlers.onLoadOlder ?? onLoadOlder
+  onForward = handlers.onForward ?? onForward
   canModerate = handlers.canModerate ?? canModerate
 }
 
@@ -63,6 +66,13 @@ function isSelfMessage(msg, nickname) {
 /** Copy payload for a message: body plus a readable form of its quote. */
 function copyPayload(msg) {
   const parts = []
+  if (msg.forward) {
+    const source =
+      msg.forward.room && msg.forward.room === msg.forward.from
+        ? msg.forward.from
+        : [msg.forward.room, msg.forward.from].filter(Boolean).join(' · ')
+    parts.push(`[转发自 ${source || '未知来源'}]`)
+  }
   if (msg.quote) parts.push(`> ${msg.quote.split('\n').join('\n> ')}`)
   if (msg.text) parts.push(msg.text)
   if (msg.attach) parts.push(`[附件] ${msg.attach.name}`)
@@ -72,8 +82,9 @@ function copyPayload(msg) {
 function buildMenuItems(msg, nickname) {
   const items = [
     { label: '引用回复', action: () => onReply(msg) },
-    { label: '复制文本', action: () => copyText(copyPayload(msg)) },
   ]
+  if (onForward) items.push({ label: '转发', action: () => onForward(msg) })
+  items.push({ label: '复制文本', action: () => copyText(copyPayload(msg)) })
   if (msg.attach) {
     items.push({ separator: true })
     /* The accelerator is web-only and appears for large files; the normal
@@ -129,6 +140,21 @@ function buildMenuItems(msg, nickname) {
   return items
 }
 
+/** Source banner for a forwarded message, shown above its content. */
+function buildForwardCard(forward) {
+  const room = typeof forward?.room === 'string' ? forward.room.trim() : ''
+  const from = typeof forward?.from === 'string' ? forward.from.trim() : ''
+  const meta =
+    room && from && room === from
+      ? `来自 ${room}`
+      : [room ? `来自 ${room}` : '', from].filter(Boolean).join(' · ') || '来源未知'
+  const time = typeof forward?.time === 'string' && forward.time ? forward.time : ''
+  return h('div', { class: 'forward-card', title: time ? `原消息时间：${formatDay(time)} ${formatTime(time)}` : meta }, [
+    h('div', { class: 'forward-card-title', text: '↪ 转发消息' }),
+    h('div', { class: 'forward-card-meta', text: meta }),
+  ])
+}
+
 function buildHead(msg, nickname) {
   const head = h('div', { class: 'msg-head' }, [
     h('span', { class: 'who', text: isSelfMessage(msg, nickname) ? `${msg.from}（我）` : msg.from || '(匿名)' }),
@@ -174,6 +200,10 @@ export function renderMessage(msg, nickname) {
 
   const bubble = h('div', { class: `bubble${msg.status ? ' is-failed' : ''}` })
   bubble.addEventListener('contextmenu', openMenuHere)
+
+  if (msg.forward) {
+    bubble.append(buildForwardCard(msg.forward))
+  }
 
   if (msg.quote) {
     bubble.append(h('div', { class: 'quote', text: msg.quote, title: msg.quote }))
@@ -470,6 +500,9 @@ export function matchesQuery(msg, query) {
     msg.quote ?? '',
     msg.from ?? '',
     msg.attach?.name ?? '',
+    msg.forward?.room ?? '',
+    msg.forward?.from ?? '',
+    msg.forward?.time ?? '',
     formatTime(msg.time),
     formatDay(msg.time),
   ]

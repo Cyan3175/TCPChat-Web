@@ -308,7 +308,7 @@ GET  /api/rooms         -> { ok, rooms: [{ room, title, owner, isOwner, canManag
 POST /api/rooms/add     { "password": "...", "title": "..." }
                         -> { ok, room, token, name, admin, title, created,
                              owner, isOwner, canManage }
-POST /api/rooms/open    { "room": "<32 hex>" }
+POST /api/rooms/open    { "room": "<32 hex>", "sessionOnly"?: true }
                         -> { ok, room, token, name, admin, title, owner, isOwner, canManage }
 POST /api/rooms/remove  { "room": "<32 hex>" } -> { ok }
 POST /api/rooms/preview { "password": "...", "title": "..." }
@@ -395,6 +395,13 @@ room the index no longer knows is 404 `{ "ok": false, "error": "房间不存在"
 because an admin deleted it, and otherwise a fresh room session is created, the
 index `lastSeen` is refreshed, and the answer carries the room token and title.
 Only a room the account can see may be opened.
+
+Passing `sessionOnly: true` returns the same room token without the history page
+and without installing the attachment cookies. The web client uses this light
+open when forwarding a message to other rooms: each target needs its own room
+session for the copy upload and POST, but the open room and its attachment cookie
+must stay untouched. The target token still goes through the same membership
+check and can do exactly what any room session can.
 
 `POST /api/rooms/remove { room }` deletes only that account's membership row:
 the room, its messages and every other account's list are untouched, because
@@ -626,7 +633,7 @@ GET    /api/rooms         (Bearer account token)                -> { ok, rooms }
 POST   /api/rooms/add     (Bearer account token) { "password": "...", "title": "...", "joinMode": "free"|"approval" }
                                                                 -> { ok, room, token, name, admin, title, created, joinMode }
                                                                 -> { ok, pending: true, room, title, joinMode: "approval", requestedAt } for an approval room
-POST   /api/rooms/open    (Bearer account token) { "room": "..." }
+POST   /api/rooms/open    (Bearer account token) { "room": "...", "sessionOnly"?: true }
                                                                 -> { ok, room, token, name, admin, title, joinMode }
 POST   /api/rooms/remove  (Bearer account token) { "room": "..." }
                                                                 -> { ok }
@@ -746,8 +753,11 @@ carries it; it is also derivable from the id inside the message.
 A message is refused with 400 unless it has an id of the form
 `<epochMs>_<6..16 hex>`, a from string of at most 200 characters, an ISO 8601
 time, and — when present — text, quote and enc as strings and attach as an
-object whose path is a plain attachment key. Bodies over 1 MB are refused with
-413. text, quote and enc are stored exactly as they arrive and never inspected.
+object whose path is a plain attachment key. An optional `forward` object holds
+the source attribution: `from` and `room` strings (at most 200 characters) and an
+optional ISO 8601 `time`. Bodies over 1 MB are refused with 413. text, quote and
+enc are stored exactly as they arrive and never inspected; `forward` is display
+metadata and the forwarding account is always the message's actual sender.
 
 The server always overwrites message.from with the room session's identity,
 the account name the room was opened with, over HTTP and over the socket: the
@@ -1039,8 +1049,9 @@ keeps its display name) and `inline` when the request asks for `?inline=1` or
 send `inline=1`; this is what makes Safari play `<audio>/<video>` and show
 `<img>` instead of downloading the object.
 
-Viewer URLs deliberately carry no room token. `POST /api/rooms/add` and
-`/api/rooms/open` install two cookies:
+Viewer URLs deliberately carry no room token. `POST /api/rooms/add` and a normal
+`POST /api/rooms/open` install two cookies (a `sessionOnly` open deliberately does
+not, so forwarding to another room cannot clobber the open room's viewer cookie):
 
 ```
 tcpchat_files_token=<room token>; Path=/api/files/; HttpOnly; SameSite=Lax; Secure (https); Max-Age=30d
