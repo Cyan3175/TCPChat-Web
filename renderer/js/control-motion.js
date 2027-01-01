@@ -99,6 +99,21 @@ function setOrigin(control, event) {
   const y = ((event.clientY - rect.top) / rect.height) * 100
   control.style.setProperty('--ctrl-origin-x', Math.max(0, Math.min(100, x)).toFixed(2) + '%')
   control.style.setProperty('--ctrl-origin-y', Math.max(0, Math.min(100, y)).toFixed(2) + '%')
+  /*
+   * Size the disc so its final radius reaches the corner farthest from the
+   * pointer. The old fixed 150% width left the opposite end of a wide control
+   * uncovered when the pointer entered from an edge (or a corner), so a hover
+   * fill could stop part-way across and a colour-changing label could vanish
+   * against the uncovered surface. The percentage is relative to the control's
+   * own width, which keeps it correct under CSS zoom; an 8px allowance covers
+   * the border, rounded corners and the antialiased rim.
+   */
+  if (control.matches(DISC_SELECTOR)) {
+    const reachX = Math.max(event.clientX - rect.left, rect.right - event.clientX, 0)
+    const reachY = Math.max(event.clientY - rect.top, rect.bottom - event.clientY, 0)
+    const diameter = (2 * Math.hypot(reachX, reachY) / rect.width) * 100
+    control.style.setProperty('--ctrl-disc-size', (diameter + (8 / rect.width) * 100).toFixed(2) + '%')
+  }
 }
 
 function startSweep(control) {

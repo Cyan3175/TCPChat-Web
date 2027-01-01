@@ -21,10 +21,12 @@
  *
  * Every clickable control runs the same circle animation. The disc is a
  * ::after pseudo-element, so controls that used ::after for something else have
- * that effect moved to ::before in their own sheet. The leave direction is the
- * mirror of the enter direction: the disc stays opaque while it shrinks and
- * fades only in the last 100ms (the base transition carries the delay, the
- * :hover state removes it).
+ * that effect moved to ::before in their own sheet. Its size is set on entry to
+ * reach the farthest corner, so it covers the whole control by the end of the
+ * animation even when the pointer enters from an edge or corner. The leave
+ * direction is the mirror of the enter direction: the disc stays opaque while
+ * it shrinks and fades only in the last 100ms (the base transition carries the
+ * delay, the :hover state removes it).
  *
  * Loaded after site.css and web.css so it can replace their per-control sizes,
  * paddings and hover fills. Components that need an exception (switch, slider,
@@ -257,7 +259,7 @@ html[data-ui='site'] :is(
   position: absolute;
   top: var(--ctrl-origin-y, 50%);
   left: var(--ctrl-origin-x, 50%);
-  width: 150%;
+  width: var(--ctrl-disc-size, 220%);
   aspect-ratio: 1;
   border-radius: 50%;
   opacity: 0;
@@ -481,12 +483,17 @@ html[data-ui='site'] .titlebar-actions .btn.is-active {
   color: var(--site-brand);
 }
 
-html[data-ui='site'] .titlebar-actions .btn.close {
-  --ctl-hover-fill: var(--ctl-danger-bg);
-}
-
+/*
+ * Quiet danger controls keep their danger-coloured label on the ordinary ghost
+ * hover fill. The disc is still growing during the first frames of a hover, and
+ * a pointer entering from the edge leaves the far end uncovered until the disc
+ * reaches it. Turning the label white before that happens made it disappear
+ * against the light menu or card surface. Solid danger buttons above are
+ * different: their red background is painted from the start, under the white
+ * label, so only these quiet ones use the ghost fill.
+ */
 html[data-ui='site'] .titlebar-actions .btn.close:hover {
-  color: var(--ctl-danger-text);
+  color: var(--dsw-alias-state-error-primary, #d03050);
   background: transparent;
 }
 
@@ -794,15 +801,11 @@ html[data-ui='site'] .web-gate-card .web-gate-actions .btn-danger {
 html[data-ui='site'] .room-member .btn-danger {
   color: var(--dsw-alias-state-error-primary, #d03050);
   background: transparent;
-  --ctl-hover-fill: var(--ctl-danger-bg);
+  --ctl-hover-fill: var(--ctl-ghost-hover-fill);
 }
 
-/* The disc fills red at the same time as the label turns white: the colour
-   transition runs with the 360ms expansion instead of flipping at once and
-   leaving red-on-red for the rest of the animation. */
-html[data-ui='site'] .room-member .btn-danger:hover {
-  color: var(--ctl-danger-text);
-}
+/* The member-list 移除 stays a quiet ghost action on hover for the same
+   contrast reason; see the note at the title-bar close button. */
 
 html[data-ui='site'] .web-manage-joinmode {
   gap: var(--ctl-gap);
@@ -908,12 +911,12 @@ html[data-ui='site'] .room-item-del {
   background: transparent;
   color: var(--site-text-description);
   transition: color 0.36s ease-out;
-  --ctl-hover-fill: var(--ctl-danger-bg);
+  --ctl-hover-fill: var(--ctl-ghost-hover-fill);
 }
 
 html[data-ui='site'] .room-item-del:hover {
   background: transparent;
-  color: var(--ctl-danger-text);
+  color: var(--dsw-alias-state-error-primary, #d03050);
 }
 
 html[data-ui='site'] .room-signout,
@@ -1025,11 +1028,8 @@ html[data-ui='site'] .menu-item:hover {
 
 html[data-ui='site'] .menu-item.danger {
   color: var(--dsw-alias-state-error-primary, #d03050);
-  --ctl-hover-fill: var(--ctl-danger-bg);
-}
-
-html[data-ui='site'] .menu-item.danger:hover {
-  color: var(--ctl-danger-text);
+  /* The ordinary ghost hover fill; the red label stays put. */
+  --ctl-hover-fill: var(--ctl-ghost-hover-fill);
 }
 
 html[data-ui='site'] .mention-item {
