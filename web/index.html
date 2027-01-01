@@ -318,6 +318,25 @@
             <div class="web-video-grid" id="web-video-grid"></div>
           </section>
 
+          <!-- Group announcement, shown above the messages for ordinary
+               groups. Hidden in DMs and when a group has no announcement and
+               the viewer cannot edit it. -->
+          <section class="web-announcement hidden" id="web-announcement" aria-label="群公告">
+            <div class="web-announcement-head">
+              <span class="web-announcement-title">📢 群公告</span>
+              <span class="web-announcement-meta" id="web-announcement-meta"></span>
+              <button
+                class="btn btn-ghost web-announcement-edit"
+                id="web-announcement-edit"
+                type="button"
+                hidden
+              >
+                编辑
+              </button>
+            </div>
+            <div class="web-announcement-body" id="web-announcement-body"></div>
+          </section>
+
           <main class="msg-list" id="msg-list" tabindex="-1">
             <div class="empty-state" id="empty-state">
               <div class="big">💬</div>

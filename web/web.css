@@ -2877,3 +2877,338 @@ body[data-web="on"] .avatar-setting-copy .caption {
   padding: 0 8px;
   font-size: 12px;
 }
+
+/* ------------------------------------------------------------------ */
+/* 私聊分组、群号标签与发起私聊弹窗                                  */
+/* ------------------------------------------------------------------ */
+
+.room-section-head {
+  flex: none;
+  min-height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 5px 5px 2px 8px;
+}
+
+.room-section-head:first-child {
+  margin-top: 0;
+}
+
+.web-manage-groupno {
+  margin: -2px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-secondary, #444);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.room-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.04em;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.room-section-add {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.room-section-add:hover {
+  background: var(--dsw-specific-sidebar-nav-item-hover, var(--dsw-alias-interactive-bg-hover));
+  color: var(--dsw-alias-label-primary);
+}
+
+.room-section-add:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: -2px;
+}
+
+.room-item-tag {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 1.55;
+  white-space: nowrap;
+}
+
+.room-item-tag.is-dm {
+  color: var(--dsw-alias-state-business-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+}
+
+.room-item-tag.is-group-no {
+  color: var(--dsw-alias-label-caption);
+  background: var(--dsw-alias-bg-layer-2, rgba(0, 0, 0, 0.04));
+  font-variant-numeric: tabular-nums;
+}
+
+.dm-empty-hint {
+  flex: none;
+  margin: 2px 8px 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-caption);
+}
+
+.web-gate-card .web-room-create {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-secondary, #444);
+  cursor: pointer;
+}
+
+.web-gate-card .web-room-create input[type='checkbox'] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--dsw-alias-state-business-primary, #4d6bfe);
+  cursor: pointer;
+}
+
+.web-direct-dialog {
+  width: min(440px, 100%);
+}
+
+.web-direct-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: min(300px, 42vh);
+  overflow-y: auto;
+  margin: 0 -6px;
+  padding: 4px 6px;
+  border-top: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+}
+
+.direct-contact {
+  flex: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm, 8px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.direct-contact:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, 0.05));
+}
+
+.direct-contact:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary, #4d6bfe);
+  outline-offset: -2px;
+}
+
+.direct-contact:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.direct-contact-avatar {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 50%;
+  background-color: #c8c8c8;
+  background-size: cover;
+  background-position: center;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.direct-contact-avatar.has-avatar {
+  color: transparent;
+}
+
+.direct-contact-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.direct-contact-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary, #111);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.direct-contact-meta {
+  color: var(--dsw-alias-label-caption, #888);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.direct-empty {
+  margin: 6px 4px;
+  color: var(--dsw-alias-label-secondary, #444);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.web-direct-dialog .web-gate-hint {
+  min-height: 18px;
+}
+
+/* The announcement editor shares the gate card's surface with the other room
+   dialogs; only the textarea shape is new. */
+.web-gate-card textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 148px;
+  padding: 9px 10px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+  color: inherit;
+  border-radius: var(--dsw-radius-sm, 8px);
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  background: var(--dsw-alias-bg-module-platform, #fff);
+  resize: vertical;
+}
+
+.web-gate-card textarea:disabled {
+  opacity: 0.75;
+  cursor: not-allowed;
+}
+
+.web-announcement {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 12px 0;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 28%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 7%, var(--dsw-alias-bg-layer-2, #fff));
+  color: var(--dsw-alias-label-primary);
+}
+
+.web-announcement.hidden {
+  display: none !important;
+}
+
+.web-announcement.is-empty {
+  border-style: dashed;
+  border-color: var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12));
+  background: transparent;
+}
+
+.web-announcement-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 22px;
+}
+
+.web-announcement-title {
+  flex: none;
+  color: var(--dsw-alias-state-business-primary, #4d6bfe);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.web-announcement-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-caption, #888);
+  font-size: 11px;
+}
+
+.web-announcement-edit {
+  flex: none;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.web-announcement-edit[hidden] {
+  display: none !important;
+}
+
+.web-announcement-body {
+  max-height: 96px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.web-announcement.is-empty .web-announcement-body {
+  color: var(--dsw-alias-label-caption, #888);
+  font-size: 12px;
+}
+
+@media (max-width: 720px) {
+  .room-section-head {
+    min-height: 34px;
+    padding-top: 6px;
+  }
+
+  .room-section-add {
+    width: 32px;
+    height: 32px;
+    font-size: 19px;
+  }
+
+  .web-announcement {
+    margin: 8px 10px 0;
+    padding: 8px 10px;
+  }
+
+  .web-announcement-body {
+    max-height: 78px;
+  }
+
+  .web-direct-list {
+    max-height: min(230px, 34vh);
+  }
+}

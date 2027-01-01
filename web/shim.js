@@ -38,6 +38,8 @@ import {
   displayTitleOf,
   mountRoomsUI,
   openAddRoomDialog,
+  openAnnouncementDialog,
+  openDirectDialog,
   openNotificationPrompt,
   openRoomManageDialog,
   renderRoomList,
@@ -277,6 +279,13 @@ let session = null
 
 /** The account's rooms, exactly as GET /api/rooms listed them. */
 let rooms = []
+
+/**
+ * Group announcements by room id, filled from GET /api/rooms, room opens and
+ * announcement-changed socket frames. Keeping it per room means painting a
+ * cached room never flashes the previous room's announcement under a new title.
+ */
+const roomAnnouncements = new Map()
 
 /**
  * Join applications this page submitted (or learned about), by room id.
@@ -1385,6 +1394,16 @@ async function handleFrame(frame) {
     emit('messages-reset', [])
     return
   }
+  if (frame.type === 'announcement-changed') {
+    if (!activeRoom) return
+    roomAnnouncements.set(activeRoom, {
+      text: typeof frame.announcement === 'string' ? frame.announcement : '',
+      updatedAt: typeof frame.announcementUpdatedAt === 'string' ? frame.announcementUpdatedAt : null,
+      updatedBy: typeof frame.announcementUpdatedBy === 'string' ? frame.announcementUpdatedBy : null,
+    })
+    renderAnnouncement()
+    return
+  }
   if (frame.type === 'error') {
     emit('error', frame.message || '服务器返回了一个错误')
   }
@@ -1960,7 +1979,7 @@ async function forwardTargets() {
       .filter((room) => room && typeof room.room === 'string' && room.room !== '')
       .map((room) => ({
         room: room.room,
-        title: displayTitleOf(room),
+        title: chatTitleOf(room),
         current: !botMode && room.room === activeRoom,
       })),
   }
@@ -2024,7 +2043,7 @@ async function forwardMessage(remoteName, roomIds, onProgress) {
   const results = []
   for (let index = 0; index < targets.length; index += 1) {
     const target = targets[index]
-    const title = displayTitleOf(target)
+    const title = chatTitleOf(target)
     const notify = (phase) => {
       if (typeof onProgress !== 'function') return
       try {
@@ -3131,10 +3150,22 @@ function writeLastRoom(name, room) {
   }
 }
 
+/** The label used for a room in the chat title and forwarded-source cards. */
+function chatTitleOf(room) {
+  const title = displayTitleOf(room)
+  return room && room.kind === 'dm' ? '私聊 · ' + title : title
+}
+
+/** Is this room id a direct conversation in the current list? */
+function roomKindOf(roomId) {
+  const entry = rooms.find((room) => room && room.room === roomId)
+  return entry && entry.kind === 'dm' ? 'dm' : 'group'
+}
+
 /** The title of one room from the current list, or '' when it is not there. */
 function roomTitle(roomId) {
   const entry = rooms.find((room) => room && room.room === roomId)
-  return entry ? displayTitleOf(entry) : ''
+  return entry ? chatTitleOf(entry) : ''
 }
 
 /* ---- session restore fallback ------------------------------------- */
@@ -3197,6 +3228,7 @@ function mountRoomUI() {
   if (!account) return
   mountRoomsUI({
     onAdd: () => void handleAddRoom(),
+    onStartDirect: () => void handleStartDirect(),
     onSelect: (room) => void handleSelectRoom(room.room),
     onRemove: (room) => void handleRemoveRoom(room),
     onManage: () => void handleManageRoom(),
@@ -3227,6 +3259,7 @@ function renderRooms() {
     }
     document.title = 'TCP Chat · ' + BOT_TITLE
     paintBotFriendActive()
+    renderAnnouncement()
     return
   }
   paintBotFriendActive()
@@ -3236,6 +3269,46 @@ function renderRooms() {
   node.hidden = !title
   document.title = title ? 'TCP Chat · ' + title : 'TCP Chat'
   renderHistoryHint()
+  renderAnnouncement()
+}
+
+/** Remember the announcement fields carried by a room list/open answer. */
+function rememberAnnouncementFromRoom(room) {
+  if (!room || typeof room.room !== 'string' || room.room === '') return
+  if (room.kind === 'dm') {
+    roomAnnouncements.delete(room.room)
+    return
+  }
+  if (!Object.prototype.hasOwnProperty.call(room, 'announcement')) return
+  roomAnnouncements.set(room.room, {
+    text: typeof room.announcement === 'string' ? room.announcement : '',
+    updatedAt: typeof room.announcementUpdatedAt === 'string' ? room.announcementUpdatedAt : null,
+    updatedBy: typeof room.announcementUpdatedBy === 'string' ? room.announcementUpdatedBy : null,
+  })
+}
+
+/** Draw the open group's announcement, or the editor entry for its moderators. */
+function renderAnnouncement() {
+  if (typeof document === 'undefined') return
+  const section = document.getElementById('web-announcement')
+  if (!section) return
+  const direct = Boolean(activeRoom) && roomKindOf(activeRoom) === 'dm'
+  const entry = activeRoom ? roomAnnouncements.get(activeRoom) : null
+  const text = entry && typeof entry.text === 'string' ? entry.text : ''
+  const canEdit = Boolean(activeRoom && !botMode && !direct && roomCanManage)
+  const visible = Boolean(activeRoom && !botMode && !direct && (text !== '' || canEdit))
+  section.classList.toggle('hidden', !visible)
+  if (!visible) return
+  section.classList.toggle('is-empty', text === '')
+  const body = document.getElementById('web-announcement-body')
+  if (body) body.textContent = text || '暂无群公告'
+  const meta = document.getElementById('web-announcement-meta')
+  if (meta) meta.textContent = text && entry && entry.updatedBy ? '由 ' + entry.updatedBy + ' 更新' : ''
+  const edit = document.getElementById('web-announcement-edit')
+  if (edit) {
+    edit.hidden = !canEdit
+    edit.textContent = text ? '编辑' : '发布公告'
+  }
 }
 
 /**
@@ -3320,6 +3393,7 @@ async function refreshRooms() {
   if (!account) return
   const payload = await accountJson('/api/rooms', { method: 'GET' })
   rooms = Array.isArray(payload.rooms) ? payload.rooms : []
+  for (const room of rooms) rememberAnnouncementFromRoom(room)
   syncActivePermissions()
   renderRooms()
 }
@@ -3942,7 +4016,8 @@ async function adoptRoom(opened, options) {
   leaveBotMode()
   setSession(opened)
   activeRoom = opened.room
-  activeRoomTitle = typeof opened.title === 'string' ? opened.title : ''
+  activeRoomTitle = chatTitleOf(opened)
+  rememberAnnouncementFromRoom(opened)
   roomCanManage = Boolean(opened.canManage)
   roomIsOwner = Boolean(opened.isOwner)
   roomOwnerName = typeof opened.owner === 'string' ? opened.owner : ''
@@ -4198,6 +4273,86 @@ async function handleSelectRoom(roomId) {
 }
 
 /**
+ * 发起私聊: choose a contact or type an exact nickname, create/reopen the
+ * one-to-one room, refresh the sidebar and enter it through the ordinary room
+ * open. DM isolation and permissions are entirely server-side; this function
+ * only drives the dialog and the normal room switch.
+ */
+async function handleStartDirect() {
+  if (!account) return
+  await openDirectDialog({
+    selfName: account.name,
+    loadContacts: () => accountJson('/api/contacts', { method: 'GET' }),
+    onStart: async (name) => {
+      const opened = await accountPost('/api/dm/open', { name })
+      const roomId = opened && typeof opened.room === 'string' ? opened.room : ''
+      if (roomId === '') throw new Error('服务器没有返回私聊房间')
+      try {
+        await refreshRooms()
+      } catch (err) {
+        if (err && err.status === 401) {
+          await reauthenticate('登录已过期，请重新登录。')
+          throw new Error('登录已过期，请重新登录。')
+        }
+        throw err
+      }
+      botOpenPending = false
+      if (activeRoom === roomId && session) {
+        renderRooms()
+        return opened
+      }
+      let waited = 0
+      while (roomSwitching && waited < 5000) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        waited += 50
+      }
+      if (roomSwitching) throw new Error('正在切换房间，请稍后重试')
+      await enterRoom(roomId)
+      return opened
+    },
+  })
+}
+
+/** Publish, edit or clear the open group's announcement as its moderator. */
+async function handleEditAnnouncement() {
+  if (!activeRoom || !roomCanManage) return
+  const roomId = activeRoom
+  const current = roomAnnouncements.get(roomId)
+  const saved = await openAnnouncementDialog({
+    announcement: current && typeof current.text === 'string' ? current.text : '',
+    onSave: async (text) => {
+      if (activeRoom !== roomId || !session) throw new Error('房间已切换，请重新打开群公告')
+      let answer = null
+      try {
+        answer = await apiJson('/api/room/announcement', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ announcement: text }),
+        })
+      } catch (err) {
+        if (err && err.status === 401) {
+          await reauthenticate('登录已过期，请重新登录。')
+          throw new Error('登录已过期，请重新登录。')
+        }
+        throw err
+      }
+      if (activeRoom === roomId) {
+        roomAnnouncements.set(roomId, {
+          text: typeof answer.announcement === 'string' ? answer.announcement : '',
+          updatedAt: typeof answer.announcementUpdatedAt === 'string' ? answer.announcementUpdatedAt : null,
+          updatedBy: typeof answer.announcementUpdatedBy === 'string' ? answer.announcementUpdatedBy : null,
+        })
+        renderAnnouncement()
+      }
+      return answer
+    },
+  })
+  if (saved) {
+    emit('toast', saved.announcement !== '' ? '群公告已保存' : '群公告已清空')
+  }
+}
+
+/**
  * Put a freshly opened/added room into the sidebar list immediately.
  *
  * A create/join answer already carries everything the row needs (room id, title,
@@ -4217,6 +4372,16 @@ function adoptOpenedIntoRooms(opened) {
     {
       room: opened.room,
       title: typeof opened.title === 'string' ? opened.title : '',
+      kind: opened.kind === 'dm' ? 'dm' : 'group',
+      peer: typeof opened.peer === 'string' ? opened.peer : '',
+      groupNo: Number.isSafeInteger(Number(opened.groupNo)) ? Number(opened.groupNo) : null,
+      announcement: typeof opened.announcement === 'string' ? opened.announcement : '',
+      announcementUpdatedAt: typeof opened.announcementUpdatedAt === 'string'
+        ? opened.announcementUpdatedAt
+        : null,
+      announcementUpdatedBy: typeof opened.announcementUpdatedBy === 'string'
+        ? opened.announcementUpdatedBy
+        : null,
       canManage: opened.canManage === true,
       isOwner: opened.isOwner === true,
       owner: typeof opened.owner === 'string' ? opened.owner : '',
@@ -4237,6 +4402,10 @@ async function handleAddRoom() {
     await openAddRoomDialog({
       onSubmit: async (values) => {
         const payload = { title: values.title, password: values.password }
+        if (typeof values.groupNo === 'string' && values.groupNo.trim() !== '') {
+          payload.groupNo = values.groupNo.trim()
+        }
+        if (values.create === true) payload.create = true
         /* 加入方式 only matters when this submission creates a room; the
            server keeps an existing room's owner-set mode. */
         if (values.joinMode === 'approval' || values.joinMode === 'free') {
@@ -4305,7 +4474,17 @@ async function handleRemoveRoom(room) {
     return
   }
   const title = displayTitleOf(room)
-  const confirmed = await confirmRemoveRoom(title)
+  const confirmed = room.kind === 'dm'
+    ? await confirmDanger({
+        title: '移除私聊',
+        message:
+          '「' +
+          title +
+          '」会从你的私聊列表消失，聊天记录仍会保留；再次发起私聊或重新打开即可恢复。',
+        confirmLabel: '移除',
+        danger: true,
+      })
+    : await confirmRemoveRoom(title)
   if (!confirmed) return
 
   try {
@@ -4461,6 +4640,9 @@ async function handleManageRoom() {
   try {
     openRoomManageDialog({
       title: roomTitle(activeRoom) || activeRoomTitle,
+      groupNo: activeEntry && Number.isSafeInteger(Number(activeEntry.groupNo))
+        ? Number(activeEntry.groupNo)
+        : null,
       /* BIG群 is deployment-owned; the dialog hides rename/dissolve and the
          server refuses both. */
       reserved: Boolean(activeEntry && activeEntry.reserved),
@@ -6457,6 +6639,10 @@ function installShim() {
   document.body.dataset.human = 'ready'
   installInputModality()
   suppressEmptyListContextMenu()
+  const announcementEdit = document.getElementById('web-announcement-edit')
+  if (announcementEdit) {
+    announcementEdit.addEventListener('click', () => void handleEditAnnouncement())
+  }
   /* Apply the saved zoom before the renderer's first paint, so a reload at a
      non-default zoom does not show one frame of the 100% layout. */
   applyZoom(Number(settings.zoomLevel) || 0)

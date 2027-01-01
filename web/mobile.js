@@ -185,7 +185,7 @@ export function installMobileShell() {
     const target = event.target
     if (!(target instanceof Element)) return
     if (target.closest('.room-item-del')) return
-    if (!target.closest('.room-item, .friend-item, #room-add, #web-no-room-add')) return
+    if (!target.closest('.room-item, .friend-item, #room-add, #dm-start, #web-no-room-add')) return
     setOpen(false, { restoreFocus: false })
   })
 

@@ -1,17 +1,18 @@
 # TCP Chat web backend
 
-The server half of the web port. One Worker serves the built client, runs one
-chat room per globally unique room name with a session token, keeps a
-per-account room list, and stores encrypted attachments. Each room belongs to the
-account that created it, and that owner — like a global admin — may moderate it.
+The server half of the web port. One Worker serves the built client, runs each
+group and private one-to-one conversation as a room with a session token, keeps a
+per-account room list, and stores encrypted attachments. Each group belongs to
+the account that created it, and that owner — like a global admin — may moderate
+it; direct rooms have no moderator.
 The admin dashboard is not a public page: it is served only to a browser holding
 a live admin cookie. Keeping a page refresh signed in is on for every account:
 register and login both install an HttpOnly browser-session cookie the page can
 trade back for a fresh token after a refresh, and it dies when the browser
 closes or the user logs out. Messages are encrypted in the browser before they
 are sent, so this code only ever handles ciphertext: it never sees the chat
-plaintext. A room name is its identity; the password is a reusable key stored
-only as a verifier hash.
+plaintext. A group's stable identity is its unique group number; display names
+may repeat. The password is a reusable key stored only as a verifier hash.
 
 Attachment bytes live in R2. The one `index` Durable Object also holds the file
 index and the R2 free-tier ledger, so an upload reserves its storage and write
@@ -158,18 +159,28 @@ the browser-session keep-signed-in cookie (see
 [Keep signed in](#keep-signed-in)); there is no switch any more, so no answer can
 skip it.
 
-A room is identified by its name, which is globally unique (case-insensitively).
-`POST /api/rooms/add { title, password }` requires both fields: a name that does
-not exist creates a room; an existing name joins it after the password is
-checked. A new room gets a random 128-bit id (`room:<id>` object), stores
-`join_hash = SHA-256('tcpchat-room-join-v1\n' + password)` in the index and never
-stores the password itself, so the same password may be reused by many rooms. A
-wrong password answers exactly `密码错误`. An account that already has the room
-gets `alreadyMember:true` and performs no membership/index write (the client only
-closes the dialog; the approval-waiting path uses the returned session to open
-the room it was approved for). Creating a name another room already has is never
-possible: `/index/seen` enforces the unique title atomically, and a racing
-creator falls back to joining the winner's room (or gets the same 密码错误).
+A group is identified by its immutable group number (`groupNo`), allocated by the
+index from 100000 upward. Display names are trimmed 1-40 characters and may
+repeat. `POST /api/rooms/add { title?, password, groupNo?, create? }`:
+
+- `groupNo` joins that exact group after checking the password; `title`, when
+  also supplied, must match the group's display name. A group-number-only join
+  needs no title.
+- Without `groupNo`, exactly one group with `title` joins it; zero creates a new
+  group; more than one answers 400 `名称「…」有多个群，请输入群号加入`.
+- `create: true` always creates a fresh group with `title`, even when same-name
+  groups already exist. This is the only way to add another group to a repeated
+  name.
+
+A new group gets a random 128-bit id (`room:<id>` object), stores
+`join_hash = SHA-256('tcpchat-room-join-v1\n' + password)` and `group_no` in the
+index, and never stores the password itself, so the same password may be reused
+by many groups. A wrong password answers exactly `密码错误`. An account that
+already has the group gets `alreadyMember:true` and performs no membership/index
+write (the client only closes the dialog; the approval-waiting path uses the
+returned session to open the room it was approved for). `BIG群` is the one
+reserved singleton name: users cannot create it or rename another group to it,
+and `/index/seen` refuses a second row with that title.
 
 Rooms created before the name-first scheme keep the legacy identity:
 `roomId = first 32 lowercase hex characters of SHA-256('tcpchat/room|' + password)`
@@ -304,17 +315,25 @@ The five account-token routes are:
 ```
 GET  /api/rooms         -> { ok, rooms: [{ room, title, owner, isOwner, canManage,
                                            reserved, createdAt, lastSeen, lastActivity,
-                                           joinedAt, pendingJoinRequests }] }
-POST /api/rooms/add     { "password": "...", "title": "..." }
+                                           joinedAt, pendingJoinRequests, kind, groupNo,
+                                           announcement, announcementUpdatedAt,
+                                           announcementUpdatedBy }] }
+POST /api/rooms/add     { "password": "...", "title": "...", "groupNo"?: "...", "create"?: true }
                         -> { ok, room, token, name, admin, title, created,
-                             owner, isOwner, canManage }
+                             owner, isOwner, canManage, groupNo, announcement... }
 POST /api/rooms/open    { "room": "<32 hex>", "sessionOnly"?: true }
-                        -> { ok, room, token, name, admin, title, owner, isOwner, canManage }
+                        -> { ok, room, token, name, admin, title, owner, isOwner, canManage,
+                             kind, groupNo, announcement, announcementUpdatedAt,
+                             announcementUpdatedBy, peer? }
 POST /api/rooms/remove  { "room": "<32 hex>" } -> { ok }
 POST /api/rooms/preview { "password": "...", "title": "..." }
-                        -> { ok, room, exists, title, member, titleChecked, titleTaken }
+                        -> { ok, room, exists, title, member, titleChecked, titleTaken, titleCount, needsGroupNo }
 POST /api/rooms/name-check { "title": "..." }
-                        -> { ok, title, taken }
+                        -> { ok, title, taken, count, needsGroupNo }
+POST /api/dm/open       { "name": "peer nickname" }
+                        -> { ok, room, title, peer, kind: "dm", created }
+GET/POST /api/room/announcement (Bearer room token)
+                        -> { ok, announcement, announcementUpdatedAt, announcementUpdatedBy, groupNo? }
 ```
 
 They all take `Authorization: Bearer <account token>`, never a room token, and
@@ -352,26 +371,17 @@ The mandatory membership uses the account route's internal `reserved: true`
 flag to bypass the 100-room per-account cap: it is not something the account can
 decline, so the cap must not exclude it.
 
-`POST /api/rooms/add` is create-or-join. The password is hashed to a room id
-exactly as `/api/room/open` hashes it, then looked up in the index. If it is not
-there the room is being created and `title` is required — 400
-`{ "ok": false, "error": "新建房间需要填写房间名称" }`; if it is there, the
-existing title wins, and only a room whose title is still empty may take the
-supplied one (joining must not rename somebody else's sidebar entry). Apart
-from that, titles are optional, trimmed, 0-40 characters, and carry no control
-characters; a bad title is 400 with a Chinese message, and an invalid password
-is 400 `密码需为 1-200 个字符`.
-
-Room names are **unique across the index**, case-insensitively. Creating a room
-with a name another room already has is refused with 400
-`{ "ok": false, "error": "房间名称「名称」已存在，请输入该房间的密码加入" }` — the
-client shows that as 将加入房间「名称」 and asks for that room's own password, since
-a new password can never create a second room with the same name. A legacy room
-whose title is still empty may only be filled with a free name. The check and the
-write happen inside the index Durable Object, so two creations racing with the
-same name cannot both succeed. Joining by password is unaffected: the existing
-room's name wins and the typed title is only a suggestion for a room that does
-not exist yet.
+`POST /api/rooms/add` is create-or-select/join. Existing groups are found by
+group number (`groupNo`) or by display name. A name that matches several groups
+is deliberately ambiguous and answers 400 `名称「…」有多个群，请输入群号加入`;
+no password is compared until the group is selected. `groupNo` alone with the
+password is enough to join; when both `groupNo` and `title` are supplied, a
+mismatched title answers 400 `群号与群名不匹配`. A create request needs a title
+and a valid password; `create: true` forces a new group even if the name already
+exists. Titles are trimmed, 1-40 characters, and carry no control characters;
+group numbers are 1-10 digits; an invalid password is 400
+`密码需为 1-200 个字符`. A missing title and password for a plain title flow is
+the unchanged 400 `请填写群名和密码`.
 
 The Worker then writes the index row, adds the membership idempotently, and
 creates a room session exactly as the legacy open does; the answer carries that
@@ -424,12 +434,56 @@ list, never another account's. A membership lookup that cannot be answered is
 `member: false` that would make the dialog join a room it should have offered to
 reopen; an invalid password is 400 `密码需为 1-200 个字符`.
 
+### Group announcements
+
+Each non-direct index row carries `announcement`, `announcement_updated_at` and
+`announcement_updated_by`. `GET /api/room/announcement` lets any member read the
+open group's text. `POST /api/room/announcement { announcement }` requires a room
+session with `canModerate` (the room's owner or a global admin), not a DM session.
+The Worker validates the text (trimmed, up to 2000 characters, newlines and tabs
+kept, other control characters refused), writes it through
+`/index/announcement`, then calls the room's private `/internal/announcement`.
+The room object broadcasts `{ type: "announcement-changed", announcement,
+announcementUpdatedAt, announcementUpdatedBy }` to its open sockets; a member who
+was offline receives the saved text with the next room open/list answer. An empty
+string clears the announcement while keeping the group. Direct rooms reject both
+the read and the write, even before the action reaches the index.
+
+### Direct messages
+
+`POST /api/dm/open { name }` takes an account token and resolves the target
+case-insensitively through the auth object's private `/auth/account/dm-identity`
+route. That route also supplies each account's immutable random `uid` (stored in
+the accounts row, lazily created for legacy rows). The room id is the first 32 hex
+characters of `SHA-256('tcpchat-direct-v1\0' + sortedUidA + '\0' + sortedUidB)`, so
+one pair always resolves to one conversation and a deleted nickname registered
+again gets a different id. `/index/dm-ensure` records the row with `kind = 'dm'`,
+`dm_a`, `dm_b`, no title/creator/group number/join verifier, and refuses to reuse
+that id for a different pair or a group. Both accounts then receive membership
+rows idempotently; a failure adding the second is rolled back only for the row
+this request created. No `/internal/join` history watermark is written, so both
+participants always read the complete conversation.
+
+The API returns the room id and peer name; the client opens it with the ordinary
+`POST /api/rooms/open`, which keeps the normal attachment-cookie and protocol
+path. In a direct room the open answer forces `admin: false`, `isOwner: false`,
+`owner: null`, `canManage: false`, `kind: 'dm'`, `groupNo: null`, and the room
+session carries neither admin nor owner power, even when the account is a global
+admin. `GET /api/rooms` marks direct rows for their two participants only and
+never lets a global admin's flag make them manageable. Direct rows are omitted
+from `/api/admin/rooms` and every admin room route answers 404 for them; public
+title/group-number lookup, join-by-name, group management, announcements and
+admin rename/clear/delete all exclude or refuse them. Removing a direct room only
+deletes that account's membership row and history stays; a third account cannot
+list, open, remove or discover it.
+
 The account object gained four private routes that only the Worker calls:
 `/auth/account/rooms` (the membership list for the token's account),
 `/auth/account/rooms/add` (idempotent and capped), `/auth/account/rooms/remove`
 (one membership row) and `/auth/account/rooms/member` (membership plus the
 account's name and admin flag, which is what the open route builds a session
-from). Each verifies the account token itself and answers `{ "ok": false }` for
+from). The dm-identity route described above and the profile/contacts routes are
+also private. Each verifies the account token itself and answers `{ "ok": false }` for
 a bad or expired one, which the Worker maps to 401. They are not API routes: the
 public router forwards nothing under `/auth/*`, so a direct request gets 404.
 
@@ -497,6 +551,10 @@ result is capped at **500 contacts** and **5000 raw (room, co-member) pair rows*
 It is answered before the room-session check, like the room-list routes, because
 it is an account surface; an unknown or expired token is 401
 `{ "ok": false, "error": "未登录或登录已过期" }`.
+
+Direct rooms contribute their peer to the `contacts` aggregate (so the 发起私聊
+picker can show them), but are omitted from `roomMembers`: a private chat is not a
+group and must never feed a group-avatar collage or a member list.
 
 ### Room ownership and moderation
 
@@ -572,11 +630,11 @@ because the membership write is what made the removal true.
 `POST /api/room/rename { title }` renames the room for every member. The title is
 required here — 400 `{ "ok": false, "error": "房间名称需为 1-40 个字符" }` for an
 empty, over-long or control-character title — and only the index row changes, so
-every member's next `GET /api/rooms` shows the new name. Renaming follows the same
-uniqueness rule as creation: a name another indexed room already uses is 400
-`{ "ok": false, "error": "房间名称已被使用，请换一个名称" }`, while keeping the
-room's own current name (or case only) is allowed. A room the index no longer
-knows is 404 `{ "ok": false, "error": "房间不存在" }`.
+every member's next `GET /api/rooms` shows the new name. Ordinary groups may
+share a display name; their group numbers keep them distinct. Renaming another
+group to the reserved title `BIG群` is refused with 400
+`{ "ok": false, "error": "「BIG群」是系统保留名称，不能使用" }`. A room the
+index no longer knows is 404 `{ "ok": false, "error": "房间不存在" }`.
 
 `POST /api/room/password { password }` replaces the room's join password. The
 password is 1-200 characters (400 otherwise), the caller must be the owner or a
@@ -630,11 +688,13 @@ GET    /api/config        (no token, public)                    -> { ok, turnsti
 POST   /api/room/open     (Bearer account token) { "password": "..." }
                                                                 -> { ok, token, name, admin, room }
 GET    /api/rooms         (Bearer account token)                -> { ok, rooms }
-POST   /api/rooms/add     (Bearer account token) { "password": "...", "title": "...", "joinMode": "free"|"approval" }
-                                                                -> { ok, room, token, name, admin, title, created, joinMode }
-                                                                -> { ok, pending: true, room, title, joinMode: "approval", requestedAt } for an approval room
+POST   /api/rooms/add     (Bearer account token) { "password": "...", "title": "...", "groupNo"?: "...", "create"?: true, "joinMode": "free"|"approval" }
+                                                                -> { ok, room, token, name, admin, title, created, joinMode, groupNo, announcement... }
+                                                                -> { ok, pending: true, room, title, joinMode: "approval", groupNo, requestedAt } for an approval room
 POST   /api/rooms/open    (Bearer account token) { "room": "...", "sessionOnly"?: true }
-                                                                -> { ok, room, token, name, admin, title, joinMode }
+                                                                -> { ok, room, token, name, admin, title, joinMode, kind, groupNo, announcement..., peer? }
+POST   /api/dm/open       (Bearer account token) { "name": "peer nickname" }
+                                                                -> { ok, room, title, peer, kind: "dm", created }
 POST   /api/rooms/remove  (Bearer account token) { "room": "..." }
                                                                 -> { ok }
 GET    /api/rooms/join-status?room=ROOM (Bearer account token)
@@ -653,8 +713,11 @@ POST   /api/room/join-mode     { "mode": "free"|"approval" }
                                                                 -> { ok, joinMode, approvedCount }
 GET    /api/room/mention-members (Bearer room token; any member)
                                                                 -> { ok, room, members: ["name", ...] }
+GET    /api/room/announcement (Bearer room token; any member)    -> { ok, announcement, announcementUpdatedAt, announcementUpdatedBy }
+POST   /api/room/announcement (Bearer room token, admin or owner) { "announcement": "..." }
+                                                                -> { ok, announcement, announcementUpdatedAt, announcementUpdatedBy }
 GET    /api/room/members  (Bearer room token, admin or owner)
-                                                                -> { ok, room, title, owner, isOwner, globalAdmin, members }
+                                                                -> { ok, room, title, groupNo, announcement, owner, isOwner, globalAdmin, members }
 POST   /api/room/members/add (Bearer room token, admin or owner) { "name": "..." }
                                                                 -> { ok, name, added }
 POST   /api/room/members/remove (Bearer room token, admin or owner) { "name": "..." }
@@ -1380,42 +1443,48 @@ Durable Object class, named `index`, created idempotently in the constructor:
 
 ```
 rooms(room TEXT PRIMARY KEY, created_at TEXT NOT NULL, last_seen TEXT NOT NULL,
-      title TEXT, creator TEXT)
+      last_activity TEXT, title TEXT, creator TEXT, reserved INTEGER,
+      join_mode TEXT, join_hash TEXT, kind TEXT, dm_a TEXT, dm_b TEXT,
+      group_no INTEGER, announcement TEXT, announcement_updated_at TEXT,
+      announcement_updated_by TEXT)
 ```
 
 `/index/seen` is called both by `POST /api/room/open` and by
 `POST /api/rooms/add`. The first insert writes `created_at`, `last_seen`, the
-optional `title` and `creator`; every later call refreshes only `last_seen` and
+optional `title`, `creator` and a new `group_no`; every later call refreshes only `last_seen` and
 fills `title` only when it is still missing, so an old client's open can never
 erase a name somebody has already given the room. `creator` is written only by
 the insert — `/api/rooms/add` passes it only when it is creating the room — so
 joining a room never changes its owner. The Worker calls that route through the
 object binding, so these paths never assume the index is already awake.
-`/index/rooms` and `/index/get` include `title` and `creator`, both `null` for a
-room that has never been named. `/index/rename { room, title }` sets the title
-of an existing row and answers `{ ok, updated }`.
+`/index/rooms` and `/index/get` include `title`, `creator`, `kind`, the direct
+pair, `groupNo` and the announcement fields. `groupNo` starts at `100000`; the
+constructor backfills missing numbers for pre-existing groups in creation order
+and keeps a unique index on the column. Direct rows use kind `dm` and have no
+group number. `/index/rename { room, title }` sets the title of an existing group
+and answers `{ ok, updated }`; names may repeat, so there is no title-uniqueness
+check for ordinary groups. `BIG群` remains the one reserved singleton: `/index/seen`
+refuses a second non-direct row with that title and `/index/rename` refuses to
+give the reserved name to another group.
 
-Both writes enforce the room-name uniqueness rule inside the object: a title that
-another indexed row already has (case-insensitive) is refused and nothing is
-written. `/index/seen` (creation) answers
-`{ ok: false, error: "房间名称「…」已存在，请输入该房间的密码加入" }`, because the
-caller can still join that room with its own password; `/index/rename` (the room
-already has its name) answers `{ ok: false, error: "房间名称已被使用，请换一个名称" }`. `/index/seen` only checks a title it would actually write (a new row, or
-filling a legacy room's empty title) and excludes the row's own current title, so
-joining or re-saving a room's own name keeps working. Because both the check and
-the write run in one serialized Durable Object request, two creations racing with
-the same name cannot both succeed; the Worker turns the object's refusal into a
-400 with that sentence.
+`/index/find-title` returns every non-direct group with the name (`room` keeps the
+first match and `rooms` holds the full list), `/index/find-group-no` returns the
+one non-direct group with that number, `/index/dm-ensure` creates or verifies one
+direct room idempotently, and `/index/announcement` is the sole announcement
+writer. `/index/find-title`, `/index/find-group-no` and join paths all exclude
+`kind = 'dm'`, so no public lookup can find a private conversation.
 
 The room object also gained three private routes that only the Worker calls:
 `/internal/stats` (count, last message time and sender), `/internal/clear`
 (delete every message and tombstone, broadcast `messages-reset`, return the
 removed count) and `/internal/recent?limit=20` (newest page, newest first), plus
 the management routes `/internal/revoke` and `/internal/dissolve` described
-above. They are not API routes: the public router forwards nothing under
+above, and `/internal/announcement` (broadcast a saved announcement frame). They
+are not API routes: the public router forwards nothing under
 `/internal/*` or `/index/*`, so a direct request gets 404.
 
-`GET /api/admin/rooms` reads the index and asks every room's
+`GET /api/admin/rooms` reads the index (filtering out direct rows before this
+point) and asks every group's
 `/internal/stats` in parallel, then answers
 `{ ok, rooms: [{ room, title, creator, createdAt, lastSeen, messages, lastTime }] }`
 sorted by `lastSeen` descending. `title` and `creator` are empty strings for a
@@ -1428,6 +1497,11 @@ answers 500 instead of pretending the room is empty.
 1..100. `POST /api/admin/rooms/clear { "room": "..." }` answers
 `{ ok, removed }` and broadcasts `messages-reset` to that room's sockets; the
 room stays in the index with 0 messages.
+
+Every admin room detail route answers **404 `房间不存在`** for a direct row
+(messages, clear, delete, members, member removal and rename). The list omits
+direct rows entirely, so the dashboard cannot enumerate or inspect a private
+conversation even with its id.
 
 `POST /api/admin/rooms/delete { "room": "..." }` now dissolves the room through
 the same path the owner's delete uses: the log and tombstones are deleted, every

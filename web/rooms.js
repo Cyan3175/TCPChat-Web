@@ -19,6 +19,7 @@
 /** What the sidebar calls when the user acts on a room. Installed once. */
 const handlers = {
   onAdd: () => {},
+  onStartDirect: () => {},
   onSelect: () => {},
   onRemove: () => {},
   onManage: () => {},
@@ -128,6 +129,7 @@ export function setAccountName(name) {
 export function mountRoomsUI(next) {
   if (next && typeof next === 'object') {
     if (typeof next.onAdd === 'function') handlers.onAdd = next.onAdd
+    if (typeof next.onStartDirect === 'function') handlers.onStartDirect = next.onStartDirect
     if (typeof next.onSelect === 'function') handlers.onSelect = next.onSelect
     if (typeof next.onRemove === 'function') handlers.onRemove = next.onRemove
     if (typeof next.onManage === 'function') handlers.onManage = next.onManage
@@ -169,13 +171,33 @@ export function renderRoomList(rooms, activeRoom) {
   list.replaceChildren()
 
   const entries = Array.isArray(rooms) ? rooms : []
-  if (entries.length === 0) {
-    list.append(el('p', 'room-empty', '还没有房间'))
-    return
+  const valid = entries.filter((room) => room && typeof room.room === 'string' && room.room !== '')
+  const directRooms = valid
+    .filter((room) => room.kind === 'dm')
+    .sort((left, right) => {
+      const leftTime = String(left.lastActivity || '') || String(left.createdAt || '') || String(left.joinedAt || '')
+      const rightTime = String(right.lastActivity || '') || String(right.createdAt || '') || String(right.joinedAt || '')
+      return rightTime.localeCompare(leftTime) || String(left.room).localeCompare(String(right.room))
+    })
+  const groupRooms = valid.filter((room) => room.kind !== 'dm')
+
+  const sectionHead = (title, withAdd) => {
+    const head = el('div', 'room-section-head')
+    head.append(el('span', 'room-section-title', title))
+    if (withAdd) {
+      const add = el('button', 'room-section-add dm-start', '＋')
+      add.type = 'button'
+      add.id = 'dm-start'
+      add.title = '发起私聊'
+      add.setAttribute('aria-label', '发起私聊')
+      add.addEventListener('click', () => handlers.onStartDirect())
+      head.append(add)
+    }
+    return head
   }
 
-  for (const room of entries) {
-    if (!room || typeof room.room !== 'string' || room.room === '') continue
+  const roomRow = (room) => {
+    const direct = room.kind === 'dm'
 
     const item = el('div', 'room-item')
     item.dataset.room = room.room
@@ -190,6 +212,13 @@ export function renderRoomList(rooms, activeRoom) {
     const main = el('div', 'room-item-main')
     const titleRow = el('div', 'room-item-title-row')
     titleRow.append(el('span', 'room-item-title', displayTitleOf(room)))
+    if (direct) {
+      titleRow.append(el('span', 'room-item-tag is-dm', '私聊'))
+    } else if (Number.isSafeInteger(Number(room.groupNo)) && Number(room.groupNo) > 0) {
+      const tag = el('span', 'room-item-tag is-group-no', '#' + Number(room.groupNo))
+      tag.title = '群号 ' + Number(room.groupNo)
+      titleRow.append(tag)
+    }
     /* A red dot means "this room's 群管理 has applications waiting". The server
        only sends a non-zero count to the room's owner and to global admins, so
        the render does not re-check the permission. */
@@ -206,15 +235,15 @@ export function renderRoomList(rooms, activeRoom) {
     if (meta) main.append(el('span', 'room-item-meta', meta))
     item.append(main)
 
-    if (room.isOwner) item.append(el('span', 'room-item-owner', '群主'))
+    if (!direct && room.isOwner) item.append(el('span', 'room-item-owner', '群主'))
 
     /* BIG群 is mandatory: the server refuses to remove it, so the cross is not
        offered at all. */
     if (!room.reserved) {
       const remove = el('button', 'room-item-del', '×')
       remove.type = 'button'
-      remove.title = '从我的列表删除'
-      remove.setAttribute('aria-label', '删除房间 ' + displayTitleOf(room))
+      remove.title = direct ? '从列表移除私聊' : '从我的列表删除'
+      remove.setAttribute('aria-label', (direct ? '从列表移除私聊 ' : '删除房间 ') + displayTitleOf(room))
       remove.addEventListener('click', (event) => {
         /* The row underneath selects the room; removing one is a different act. */
         event.stopPropagation()
@@ -232,6 +261,19 @@ export function renderRoomList(rooms, activeRoom) {
     })
 
     list.append(item)
+  }
+
+  list.append(sectionHead('私聊', true))
+  if (directRooms.length === 0) {
+    list.append(el('p', 'dm-empty-hint', '还没有私聊，点 ＋ 发起'))
+  } else {
+    for (const room of directRooms) roomRow(room)
+  }
+  list.append(sectionHead('群聊', false))
+  if (groupRooms.length === 0) {
+    list.append(el('p', 'room-empty', '还没有房间'))
+  } else {
+    for (const room of groupRooms) roomRow(room)
   }
 }
 
@@ -313,7 +355,7 @@ function dialogActions(cancelLabel, confirmLabel, danger) {
  * that is already a member only closes the dialog.
  *
  * @param {{
- *   onSubmit: (values: { title: string, password: string, joinMode?: 'free'|'approval' }) => Promise<any>,
+ *   onSubmit: (values: { title: string, password: string, groupNo?: string, create?: boolean, joinMode?: 'free'|'approval' }) => Promise<any>,
  *   onJoinStatus?: (room: string) => Promise<object>,
  *   onOpenRoom?: (room: string) => Promise<void>,
  * }} options
@@ -342,6 +384,21 @@ export function openAddRoomDialog(options) {
     titleInput.spellcheck = false
     titleLabel.append(titleInput)
     card.append(titleLabel)
+
+    /* 群号 identifies one group when several share a name, and can also be used
+       on its own with the password. It is optional for a unique name. */
+    const groupNoLabel = el('label')
+    groupNoLabel.append(el('span', '', '群号（可选）'))
+    const groupNoInput = document.createElement('input')
+    groupNoInput.type = 'text'
+    groupNoInput.name = 'room-group-no'
+    groupNoInput.inputMode = 'numeric'
+    groupNoInput.maxLength = 10
+    groupNoInput.autocomplete = 'off'
+    groupNoInput.spellcheck = false
+    groupNoInput.placeholder = '同名群或已知群号时填写'
+    groupNoLabel.append(groupNoInput)
+    card.append(groupNoLabel)
 
     const passwordLabel = el('label')
     passwordLabel.append(el('span', '', '密码'))
@@ -380,6 +437,13 @@ export function openAddRoomDialog(options) {
     joinModeSection.append(joinModeOptions)
     card.append(joinModeSection)
 
+    const createLabel = el('label', 'web-room-create')
+    const createInput = document.createElement('input')
+    createInput.type = 'checkbox'
+    createInput.name = 'room-create'
+    createLabel.append(createInput, el('span', '', '创建新群（即使已有同名群）'))
+    card.append(createLabel)
+
     /* The waiting card replaces the action row while an approval application
        is outstanding. */
     const waitBox = el('div', 'web-room-wait')
@@ -405,14 +469,29 @@ export function openAddRoomDialog(options) {
 
     const modal = openModal(card, () => finish(null))
 
-    /* The button is disabled until both fields hold something; there is no
-       other validation copy in the dialog. */
+    const syncCreateMode = () => {
+      const creating = createInput.checked
+      groupNoInput.disabled = creating || Boolean(wait)
+      groupNoInput.placeholder = creating ? '创建新群时不使用群号' : '同名群或已知群号时填写'
+    }
+
+    /* A group number can replace the name when joining an existing group. When
+       creating, a name is always required. */
     const refreshSubmit = () => {
-      const filled = titleInput.value.trim() !== '' && passwordInput.value !== ''
+      const hasTitle = titleInput.value.trim() !== ''
+      const hasGroupNo = groupNoInput.value.trim() !== ''
+      const filled = passwordInput.value !== ''
+        && (createInput.checked ? hasTitle : (hasTitle || hasGroupNo))
       confirm.disabled = !filled || sending
     }
     titleInput.addEventListener('input', refreshSubmit)
+    groupNoInput.addEventListener('input', refreshSubmit)
     passwordInput.addEventListener('input', refreshSubmit)
+    createInput.addEventListener('change', () => {
+      syncCreateMode()
+      refreshSubmit()
+    })
+    syncCreateMode()
     refreshSubmit()
 
     function stopWaitTimers() {
@@ -441,7 +520,13 @@ export function openAddRoomDialog(options) {
     }
 
     function dialogValues() {
-      return { title: titleInput.value.trim(), password: passwordInput.value, joinMode }
+      return {
+        title: titleInput.value.trim(),
+        password: passwordInput.value,
+        groupNo: groupNoInput.value.trim(),
+        create: createInput.checked,
+        joinMode,
+      }
     }
 
     function waitSecondsSince(iso) {
@@ -458,7 +543,9 @@ export function openAddRoomDialog(options) {
 
     function lockForm(locked) {
       titleInput.disabled = locked
+      groupNoInput.disabled = locked || createInput.checked
       passwordInput.disabled = locked
+      createInput.disabled = locked
       joinModeSection.hidden = locked
       row.hidden = locked
     }
@@ -471,6 +558,14 @@ export function openAddRoomDialog(options) {
         finish(pending)
         return
       }
+      /* The server names the group it matched. Keep that number for the
+         re-submission after approval so a same-name group created in the
+         meantime cannot make the approved join ambiguous. */
+      if (Number.isSafeInteger(Number(pending.groupNo)) && Number(pending.groupNo) > 0) {
+        groupNoInput.value = String(Number(pending.groupNo))
+      }
+      createInput.checked = false
+      syncCreateMode()
       wait = {
         room: pending.room,
         requestedAt: typeof pending.requestedAt === 'string' ? pending.requestedAt : '',
@@ -708,6 +803,290 @@ export function openAddRoomDialog(options) {
     titleInput.focus()
   })
 }
+
+/**
+ * "发起私聊": pick a familiar contact or type an exact nickname.
+ *
+ * The contact list is co-members from /api/contacts, but the input is not
+ * limited to it: a valid nickname can start a conversation with any existing
+ * account. The host owns the request and opening the resulting room; this
+ * dialog only collects a name, shows inline progress/errors and closes after
+ * the host reports success.
+ *
+ * @param {{
+ *   selfName?: string,
+ *   loadContacts?: () => Promise<object>,
+ *   onStart: (name: string) => Promise<any>,
+ * }} options
+ * @returns {Promise<any|null>}
+ */
+export function openDirectDialog(options) {
+  const opts = options || {}
+  return new Promise((resolve) => {
+    let settled = false
+    let busy = false
+    let loading = true
+    let loadError = ''
+    let contacts = []
+    let modal = null
+
+    const card = document.createElement('form')
+    card.className = 'web-gate-card web-room-dialog web-direct-dialog'
+    card.autocomplete = 'off'
+    card.append(el('h1', '', '发起私聊'))
+    card.append(el('p', 'web-gate-note', '私聊只有你和对方能看到，不会出现在群聊或管理后台里。'))
+
+    const searchLabel = el('label')
+    searchLabel.append(el('span', '', '搜索联系人或输入完整昵称'))
+    const searchInput = document.createElement('input')
+    searchInput.type = 'search'
+    searchInput.name = 'direct-name'
+    searchInput.maxLength = 32
+    searchInput.autocomplete = 'off'
+    searchInput.autocapitalize = 'off'
+    searchInput.spellcheck = false
+    searchInput.placeholder = '输入昵称'
+    searchLabel.append(searchInput)
+    card.append(searchLabel)
+
+    const listBox = el('div', 'web-direct-list')
+    listBox.setAttribute('role', 'listbox')
+    listBox.setAttribute('aria-label', '联系人')
+
+    const hint = el('p', 'web-gate-hint')
+    const { row, cancel, confirm } = dialogActions('取消', '开始私聊', false)
+    card.append(listBox, row, hint)
+
+    function finish(value) {
+      if (settled) return
+      settled = true
+      if (modal) modal.close()
+      resolve(value)
+    }
+
+    modal = openModal(card, () => {
+      if (!busy) finish(null)
+    })
+
+    function setHint(text, isError) {
+      hint.textContent = text || ''
+      hint.classList.toggle('is-error', Boolean(isError))
+    }
+
+    function updateButtons() {
+      confirm.disabled = busy || searchInput.value.trim() === ''
+      cancel.disabled = busy
+      searchInput.disabled = busy
+      for (const button of listBox.querySelectorAll('.direct-contact')) button.disabled = busy
+    }
+
+    function contactButton(contact, byName) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'direct-contact' + (byName ? ' is-by-name' : '')
+      button.dataset.name = contact.name
+      button.disabled = busy
+
+      const avatar = el('span', 'direct-contact-avatar')
+      if (byName) {
+        avatar.textContent = '＋'
+        avatar.setAttribute('aria-hidden', 'true')
+      } else {
+        avatar.dataset.avatarName = contact.name
+        avatar.setAttribute('aria-hidden', 'true')
+      }
+
+      const main = el('span', 'direct-contact-main')
+      main.append(el('span', 'direct-contact-name', contact.name))
+      if (byName) main.append(el('span', 'direct-contact-meta', '按昵称查找并开始私聊'))
+      else if (contact.admin) main.append(el('span', 'direct-contact-meta', '管理员'))
+      button.append(avatar, main)
+      button.addEventListener('click', () => {
+        void start(byName ? searchInput.value.trim() : contact.name)
+      })
+      return button
+    }
+
+    function renderList() {
+      if (settled) return
+      const query = searchInput.value.trim()
+      const lower = query.toLowerCase()
+      const matches = contacts.filter((contact) => contact.name.toLowerCase().includes(lower))
+      listBox.replaceChildren()
+      if (loading && contacts.length === 0) {
+        listBox.append(el('p', 'direct-empty', '正在加载联系人…'))
+        updateButtons()
+        return
+      }
+      if (query !== '' && !contacts.some((contact) => contact.name.toLowerCase() === lower)) {
+        listBox.append(contactButton({ name: query }, true))
+      }
+      for (const contact of matches) listBox.append(contactButton(contact, false))
+      if (listBox.childElementCount === 0) {
+        listBox.append(el('p', 'direct-empty', '还没有可聊天的联系人；输入对方完整昵称即可发起私聊。'))
+      }
+      if (loadError) {
+        listBox.prepend(el('p', 'direct-empty', '联系人加载失败，仍可输入完整昵称发起私聊：' + loadError))
+      }
+      updateButtons()
+    }
+
+    async function start(rawName) {
+      if (busy || settled) return
+      const typed = String(rawName == null ? '' : rawName).trim()
+      if (typed === '') {
+        setHint('请输入对方昵称。', true)
+        searchInput.focus()
+        return
+      }
+      const exact = contacts.find((contact) => contact.name.toLowerCase() === typed.toLowerCase())
+      const target = exact ? exact.name : typed
+      busy = true
+      updateButtons()
+      setHint('正在发起私聊…')
+      try {
+        const result = await opts.onStart(target)
+        finish(result || true)
+      } catch (err) {
+        if (settled) return
+        busy = false
+        updateButtons()
+        setHint(err && err.message ? err.message : '发起私聊失败，请重试', true)
+      }
+    }
+
+    searchInput.addEventListener('input', () => {
+      setHint('')
+      renderList()
+    })
+    card.addEventListener('submit', (event) => {
+      event.preventDefault()
+      if (busy || settled) return
+      const query = searchInput.value.trim()
+      if (query === '') {
+        updateButtons()
+        return
+      }
+      void start(query)
+    })
+    cancel.addEventListener('click', () => {
+      if (!busy) finish(null)
+    })
+
+    renderList()
+    const loader = typeof opts.loadContacts === 'function'
+      ? Promise.resolve().then(() => opts.loadContacts())
+      : Promise.resolve({ contacts: [] })
+    loader
+      .then((payload) => {
+        if (settled) return
+        const seen = new Set()
+        const self = typeof opts.selfName === 'string' ? opts.selfName.toLowerCase() : ''
+        contacts = (Array.isArray(payload && payload.contacts) ? payload.contacts : [])
+          .filter((contact) => contact && typeof contact.name === 'string' && contact.name !== '')
+          .map((contact) => ({
+            name: contact.name,
+            admin: contact.admin === true,
+          }))
+          .filter((contact) => {
+            const key = contact.name.toLowerCase()
+            if (key === self || seen.has(key)) return false
+            seen.add(key)
+            return true
+          })
+        loading = false
+        renderList()
+      })
+      .catch((err) => {
+        if (settled) return
+        loading = false
+        loadError = err && err.message ? err.message : '请检查网络'
+        renderList()
+      })
+
+    searchInput.focus()
+  })
+}
+
+/**
+ * "编辑群公告": owner/global-admin text editor, including clearing.
+ *
+ * @param {{
+ *   announcement?: string,
+ *   onSave: (text: string) => Promise<any>,
+ * }} options
+ * @returns {Promise<any|null>}
+ */
+export function openAnnouncementDialog(options) {
+  const opts = options || {}
+  return new Promise((resolve) => {
+    let settled = false
+    let busy = false
+    let modal = null
+
+    const card = document.createElement('form')
+    card.className = 'web-gate-card web-room-dialog web-announcement-dialog'
+    card.autocomplete = 'off'
+    card.append(el('h1', '', '编辑群公告'))
+    card.append(el('p', 'web-gate-note', '群公告会显示在群聊顶部，所有成员可见；留空保存即可清空。'))
+
+    const label = el('label')
+    label.append(el('span', '', '群公告内容'))
+    const textarea = document.createElement('textarea')
+    textarea.name = 'room-announcement'
+    textarea.rows = 8
+    textarea.maxLength = 2000
+    textarea.placeholder = '输入群公告内容…'
+    textarea.value = typeof opts.announcement === 'string' ? opts.announcement : ''
+    label.append(textarea)
+    card.append(label)
+
+    const hint = el('p', 'web-gate-hint')
+    const { row, cancel, confirm } = dialogActions('取消', '保存公告', false)
+    card.append(row, hint)
+
+    function finish(value) {
+      if (settled) return
+      settled = true
+      if (modal) modal.close()
+      resolve(value)
+    }
+
+    modal = openModal(card, () => {
+      if (!busy) finish(null)
+    })
+
+    card.addEventListener('submit', async (event) => {
+      event.preventDefault()
+      if (busy || settled) return
+      busy = true
+      confirm.disabled = true
+      cancel.disabled = true
+      textarea.disabled = true
+      hint.classList.remove('is-error')
+      hint.textContent = '正在保存…'
+      try {
+        const result = await opts.onSave(textarea.value.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim())
+        finish(result || true)
+      } catch (err) {
+        if (settled) return
+        busy = false
+        confirm.disabled = false
+        cancel.disabled = false
+        textarea.disabled = false
+        hint.classList.add('is-error')
+        hint.textContent = err && err.message ? err.message : '保存群公告失败，请重试'
+      }
+    })
+    cancel.addEventListener('click', () => {
+      if (!busy) finish(null)
+    })
+
+    textarea.focus()
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+  })
+}
+
 /**
  * "Remove from my list" confirmation.
  *
@@ -813,6 +1192,11 @@ export function openRoomManageDialog(options) {
         : '你是这个房间的群主（或总管理员），可以改群名、修改群密码、新增和移除成员、清空聊天记录或解散群聊。',
     ),
   )
+  if (Number.isSafeInteger(Number(options.groupNo)) && Number(options.groupNo) > 0) {
+    const groupNoNote = el('p', 'web-manage-groupno', '群号：' + Number(options.groupNo))
+    groupNoNote.id = 'manage-group-no'
+    card.append(groupNoNote)
+  }
 
   /* Rename. */
   const renameSection = el('div', 'web-manage-section')

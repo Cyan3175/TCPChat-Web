@@ -69,8 +69,11 @@
  *                                      (sessionOnly omits the history page for
  *                                      forwarding targets)
  *   POST   /api/rooms/remove        -> Auth, forget one room in that list
+ *   POST   /api/dm/open             -> Auth, Index and room memberships, open a one-to-one chat
  *   POST   /api/rooms/preview       -> Auth and Index, would this password join or create?
  *   POST   /api/rooms/name-check    -> Auth and Index, is this room name still free?
+ *   GET    /api/room/announcement   -> Index, any group member
+ *   POST   /api/room/announcement   -> Index and room, owner or global admin
  *   GET    /api/room/members        -> Auth and rooms, moderator only
  *   POST   /api/room/members/add    -> Auth and rooms, moderator only
  *   POST   /api/room/members/remove -> Auth and rooms, moderator only
@@ -257,6 +260,17 @@ const MAX_PASSWORD_LENGTH = 200;
 
 /** A room's display name is optional, trimmed, 40 characters at the ceiling. */
 const MAX_TITLE_LENGTH = 40;
+
+/**
+ * Group numbers start at 100000 and are allocated monotonically by the index.
+ * They are the stable, shareable handle for joining a group: unlike a name,
+ * which several groups may share, a group number identifies exactly one room.
+ */
+const FIRST_GROUP_NO = 100000;
+const MAX_GROUP_NO = 9999999999;
+
+/** Group announcement ceiling, in characters (newlines/tabs are allowed). */
+const MAX_ANNOUNCEMENT_LENGTH = 2000;
 
 /**
  * The one group every account belongs to.
@@ -1165,13 +1179,32 @@ async function roomIdFor(password) {
 }
 
 /**
+ * The stable room id of one direct-message pair.
+ *
+ * Direct rooms are deliberately outside the room-name namespace: their id is
+ * derived from the two accounts' immutable uids rather than from a display name
+ * or a password. Deleting an account and registering the same nickname again
+ * therefore creates a different uid and cannot reopen the previous owner's
+ * private history. The two uids are sorted first, so both directions of the same
+ * pair resolve to one room.
+ *
+ * @param {string} uidA
+ * @param {string} uidB
+ * @returns {Promise<string>} 32 lowercase hex characters
+ */
+async function dmRoomId(uidA, uidB) {
+  const pair = [String(uidA), String(uidB)].sort().join('\0');
+  return (await sha256Hex('tcpchat-direct-v1\0' + pair)).slice(0, ROOM_ID_LENGTH);
+}
+
+/**
  * A fresh room id for the name-first scheme.
  *
- * A room is now identified by its globally unique name, not by its password
- * (the same password may be reused by many rooms), so the id only has to be
- * unique. A random 128-bit id cannot collide with a legacy password-derived id
- * by accident and does not let a dissolved room's old object be reused when a
- * new room is created with the same name.
+ * A group is identified by its unique group number, not by its password or its
+ * (repeatable) display name; the same password may be reused by many rooms, so
+ * the id only has to be unique. A random 128-bit id cannot collide with a legacy
+ * password-derived id by accident and does not let a dissolved room's old object
+ * be reused when a new group is created with the same name.
  *
  * @returns {string} 32 lowercase hex characters
  */
@@ -1264,6 +1297,59 @@ function checkedRoomTitle(value) {
   if (title.length > MAX_TITLE_LENGTH) return { error: '房间名称需为 0-40 个字符' };
   if (/[\u0000-\u001f\u007f]/.test(title)) return { error: '房间名称不能包含控制字符' };
   return { title };
+}
+
+/**
+ * Parse an optional group number from a request.
+ *
+ * Digits only: the UI may send it as a string or a number, and leading or
+ * trailing spaces are forgiven because people copy numbers with whitespace.
+ * An absent/empty value is a successful null, so callers can distinguish
+ * "not supplied" from a malformed number.
+ *
+ * @param {unknown} value
+ * @returns {{ groupNo: number|null }|{ error: string }}
+ */
+function checkedGroupNo(value) {
+  if (value === undefined || value === null) return { groupNo: null };
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 1 || value > MAX_GROUP_NO) {
+      return { error: '群号不正确' };
+    }
+    return { groupNo: value };
+  }
+  if (typeof value !== 'string') return { error: '群号不正确' };
+  const text = value.trim();
+  if (text === '') return { groupNo: null };
+  if (!/^\d{1,10}$/.test(text)) return { error: '群号不正确' };
+  const parsed = Number(text);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_GROUP_NO) {
+    return { error: '群号不正确' };
+  }
+  return { groupNo: parsed };
+}
+
+/**
+ * Validate a group announcement.
+ *
+ * Multi-line text is the point of an announcement, so newlines and tabs are
+ * kept; other control characters are refused for the same reason a room title
+ * refuses them. Outer whitespace is trimmed and an empty result clears the
+ * announcement.
+ *
+ * @param {unknown} value
+ * @returns {{ announcement: string }|{ error: string }}
+ */
+function checkedAnnouncement(value) {
+  if (typeof value !== 'string') return { error: '群公告内容不正确' };
+  const text = value.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  if (text.length > MAX_ANNOUNCEMENT_LENGTH) {
+    return { error: '群公告不能超过 ' + MAX_ANNOUNCEMENT_LENGTH + ' 个字符' };
+  }
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) {
+    return { error: '群公告不能包含控制字符' };
+  }
+  return { announcement: text };
 }
 
 /** Is this an account password? Six characters at least, 200 at most. */
@@ -1833,6 +1919,31 @@ function ownerNameOf(entry) {
 function isRoomOwner(entry, name) {
   const owner = ownerNameOf(entry);
   return owner !== null && sameName(owner, name);
+}
+
+/** Is this indexed row a private one-to-one room? */
+function isDmEntry(entry) {
+  return Boolean(entry) && entry.kind === 'dm';
+}
+
+/**
+ * The other participant of a direct room, or '' when this name is not one of
+ * its two participants. The index stores both canonical names, and membership
+ * is checked separately before an open; this helper is the second guard that
+ * keeps the title and peer derived only from the caller's own conversation.
+ *
+ * @param {Record<string, any>|null|undefined} entry
+ * @param {unknown} name
+ * @returns {string}
+ */
+function dmPeerOf(entry, name) {
+  if (!isDmEntry(entry)) return '';
+  const a = typeof entry.dmA === 'string' ? entry.dmA : '';
+  const b = typeof entry.dmB === 'string' ? entry.dmB : '';
+  if (a === '' || b === '' || sameName(a, b)) return '';
+  if (sameName(a, name)) return b;
+  if (sameName(b, name)) return a;
+  return '';
 }
 
 /** May this identity moderate the room: a global admin or the room's owner. */
@@ -2877,6 +2988,7 @@ async function handleApi(request, env, url, cors, ctx) {
     return withCors(await handleAdmin(request, env, url), cors);
   }
   if (url.pathname === '/api/contacts'
+    || url.pathname === '/api/dm/open'
     || url.pathname === '/api/rooms'
     || url.pathname.startsWith('/api/rooms/')) {
     // The same rule as the admin routes: this is an account surface, so it is
@@ -3331,6 +3443,7 @@ async function handleRoomOpen(request, env) {
 
   const room = await roomIdFor(body.password);
   const entry = await findIndexedRoomQuietly(env, room);
+  if (isDmEntry(entry)) return fail('房间不存在', 404);
   /* A room that has a stored verifier (every room created or renamed under the
      name-first scheme) must match it here too. Without this check a legacy open
      with the id's old password would keep working after a password change, even
@@ -3413,6 +3526,10 @@ async function handleRooms(request, env, url, ctx) {
   const account = await verifyAccountSession(env, token);
   if (!account) return fail('未登录或登录已过期', 401);
 
+  if (url.pathname === '/api/dm/open') {
+    if (request.method !== 'POST') return fail('method not allowed', 405);
+    return await handleDmOpen(request, env, token, account);
+  }
   if (url.pathname === '/api/rooms/add') {
     if (request.method !== 'POST') return fail('method not allowed', 405);
     return handleRoomAdd(request, env, token, account);
@@ -3441,13 +3558,107 @@ async function handleRooms(request, env, url, ctx) {
 }
 
 /**
- * POST /api/rooms/name-check { title }: is this room name still free?
+ * POST /api/dm/open { name }: open (or create) the one-to-one chat with an account.
+ *
+ * The room id is derived from the two accounts' immutable ids, so the same pair
+ * always lands on the same conversation. Both accounts get a membership row and
+ * the room is registered as a direct room in the index; nobody else is added.
+ * No history watermark is stamped: both participants may always read the whole
+ * conversation, even after removing and reopening the row in their sidebar.
+ *
+ * The route returns the room id and peer name, not a room token. The client then
+ * calls the ordinary `/api/rooms/open`, which sets the attachment cookie for the
+ * new room and reuses the entire chat/attachment/websocket path.
+ *
+ * @param {Request} request
+ * @param {Record<string, any>} env
+ * @param {string} token account token, already verified by handleRooms
+ * @param {{ name: string, admin: boolean }} account
+ * @returns {Promise<Response>}
+ */
+async function handleDmOpen(request, env, token, account) {
+  const body = await readJsonBody(request);
+  if (!body) return fail('body must be a JSON object', 400);
+  const name = accountNameOf(body.name);
+  if (!name) return fail('昵称需为 1-32 个字符且不含控制字符', 400);
+  if (sameName(name, account.name)) return fail('不能和自己私聊', 400);
+
+  const identity = await readInternalJson(await callAuth(env, '/auth/account/dm-identity', {
+    token,
+    name,
+  }));
+  if (!identity || identity.ok !== true) {
+    if (identity && typeof identity.error === 'string' && identity.error !== '') {
+      return fail(identity.error, 500);
+    }
+    return fail('未登录或登录已过期', 401);
+  }
+  const selfName = accountNameOf(identity.self && identity.self.name);
+  const selfUid = identity.self && typeof identity.self.uid === 'string' ? identity.self.uid : '';
+  const target = identity.target && typeof identity.target === 'object' ? identity.target : null;
+  if (!selfName || selfUid === '' || !target) {
+    return fail('账号不存在，请确认昵称', 404);
+  }
+  const targetName = accountNameOf(target.name);
+  const targetUid = typeof target.uid === 'string' ? target.uid : '';
+  if (!targetName || targetUid === '') return fail('服务器开小差了，请重试', 500);
+  if (sameName(selfName, targetName)) return fail('不能和自己私聊', 400);
+
+  const room = await dmRoomId(selfUid, targetUid);
+  const ensured = await readInternalJson(await callIndex(env, '/index/dm-ensure', {
+    room,
+    a: selfName,
+    b: targetName,
+  }));
+  if (!ensured) return fail('服务器开小差了，请重试', 500);
+  if (ensured.ok !== true) {
+    return fail('服务器开小差了，请重试', ensured.code === 'conflict' ? 409 : 500);
+  }
+
+  /* Add the caller first: a failed caller membership leaves the target
+     untouched. If the target cannot be added afterwards, undo only the caller
+     row this request created, so an existing membership is never disturbed. */
+  const selfAdded = await readInternalJson(await callAuth(env, '/auth/account/rooms/add', { token, room }));
+  if (!selfAdded) return fail('服务器开小差了，请重试', 500);
+  if (selfAdded.ok !== true) {
+    if (typeof selfAdded.error === 'string' && selfAdded.error !== '') return fail(selfAdded.error, 400);
+    return fail('未登录或登录已过期', 401);
+  }
+  const targetAdded = await readInternalJson(await callAuth(env, '/auth/room/add-member', {
+    room,
+    name: targetName,
+  }));
+  if (!targetAdded || targetAdded.ok !== true) {
+    if (selfAdded.added === true) {
+      try {
+        await callAuth(env, '/auth/account/rooms/remove', { token, room });
+      } catch {
+        /* the refusal below is the answer that matters */
+      }
+    }
+    if (targetAdded && typeof targetAdded.error === 'string' && targetAdded.error !== '') {
+      return fail(targetAdded.error, 400);
+    }
+    return fail('服务器开小差了，请重试', 500);
+  }
+  return json({
+    ok: true,
+    room,
+    title: targetName,
+    peer: targetName,
+    kind: 'dm',
+    created: ensured.created === true,
+  });
+}
+
+/**
+ * POST /api/rooms/name-check { title }: how many groups use this name?
  *
  * The add-room dialog checks the name the same way it checks the password, and
  * the name may be typed before the password exists, so this route answers just
  * the name half: no room, index or membership writes, and the authoritative
- * check still happens atomically inside `/index/seen` when a room is created.
- * The answer deliberately carries no room id — only whether the name is taken.
+ * check stays at the join path, which asks for a group number when more than one
+ * group has the name. The answer carries no room id.
  *
  * @param {Request} request
  * @param {Record<string, any>} env
@@ -3461,10 +3672,17 @@ async function handleRoomNameCheck(request, env) {
   const indexed = await readInternalJson(await getInternal(indexStub(env), '/index/rooms'));
   if (!indexed || indexed.ok !== true) return fail('服务器开小差了，请重试', 500);
   const wanted = checked.title.toLowerCase();
-  const clash = indexed.rooms.some(
-    (row) => typeof row.title === 'string' && row.title.trim().toLowerCase() === wanted,
-  );
-  return json({ ok: true, title: checked.title, taken: clash });
+  const count = indexed.rooms.filter(
+    (row) => row && row.kind !== 'dm'
+      && typeof row.title === 'string' && row.title.trim().toLowerCase() === wanted,
+  ).length;
+  return json({
+    ok: true,
+    title: checked.title,
+    taken: count > 0,
+    count,
+    needsGroupNo: count > 1,
+  });
 }
 
 /**
@@ -3530,6 +3748,28 @@ async function handleRoomList(env, token) {
     if (!membership || !isRoomId(membership.room)) continue;
     const entry = indexByRoom.get(membership.room);
     if (!entry) continue;
+    if (isDmEntry(entry)) {
+      const peer = dmPeerOf(entry, account.name);
+      if (peer === '') continue;
+      rooms.push({
+        room: membership.room,
+        title: peer,
+        kind: 'dm',
+        peer,
+        createdAt: String(entry.createdAt ?? ''),
+        lastSeen: String(entry.lastSeen ?? ''),
+        lastActivity: String(entry.lastActivity || ''),
+        joinedAt: String(membership.joinedAt ?? ''),
+        owner: null,
+        isOwner: false,
+        /* A direct room is not a managed group, even for a global admin. */
+        canManage: false,
+        reserved: false,
+        pendingJoinRequests: 0,
+        groupNo: null,
+      });
+      continue;
+    }
     const isOwner = isRoomOwner(entry, account.name);
     const canManage = account.admin || isOwner;
     const reserved = entry.reserved === true;
@@ -3544,6 +3784,15 @@ async function handleRoomList(env, token) {
       isOwner,
       canManage,
       reserved,
+      kind: 'group',
+      groupNo: Number.isSafeInteger(entry.groupNo) ? entry.groupNo : null,
+      announcement: typeof entry.announcement === 'string' ? entry.announcement : '',
+      announcementUpdatedAt: typeof entry.announcementUpdatedAt === 'string'
+        ? entry.announcementUpdatedAt
+        : null,
+      announcementUpdatedBy: typeof entry.announcementUpdatedBy === 'string'
+        ? entry.announcementUpdatedBy
+        : null,
       /* Only the room's owner and a global admin may see that applications are
          waiting; everybody else gets 0 and never asserts a count they cannot act
          on. */
@@ -3598,8 +3847,12 @@ async function handleContacts(env, token) {
   if (!indexed || !Array.isArray(indexed.rooms)) return fail('服务器开小差了，请重试', 500);
 
   const live = new Set();
+  const directRooms = new Set();
   for (const entry of indexed.rooms) {
-    if (entry && isRoomId(entry.room)) live.add(entry.room);
+    if (entry && isRoomId(entry.room)) {
+      live.add(entry.room);
+      if (isDmEntry(entry)) directRooms.add(entry.room);
+    }
   }
 
   /* The per-room pair rows are the authoritative list of who-is-where: they are
@@ -3624,12 +3877,17 @@ async function handleContacts(env, token) {
       if (held.firstJoined === '' || joinedAt < held.firstJoined) held.firstJoined = joinedAt;
       if (held.lastJoined === '' || joinedAt > held.lastJoined) held.lastJoined = joinedAt;
     }
-    const bucket = roomMembers[row.room] || (roomMembers[row.room] = []);
-    if (bucket.length < 100) {
-      bucket.push({
-        name: row.name,
-        avatar: typeof row.avatar === 'string' && row.avatar !== '' ? row.avatar : null,
-      });
+    /* Direct conversations still contribute their peer to `contacts` (above),
+       but are not group rooms: they must never feed a room's group-avatar
+       collage or look like a room with a visible member list. */
+    if (!directRooms.has(row.room)) {
+      const bucket = roomMembers[row.room] || (roomMembers[row.room] = []);
+      if (bucket.length < 100) {
+        bucket.push({
+          name: row.name,
+          avatar: typeof row.avatar === 'string' && row.avatar !== '' ? row.avatar : null,
+        });
+      }
     }
   }
 
@@ -3657,13 +3915,13 @@ async function handleContacts(env, token) {
 }
 
 /**
- * POST /api/rooms/add { title, password, joinMode? }: enter a room by its name.
+ * POST /api/rooms/add { title, password, joinMode?, groupNo?, create? }.
  *
- * The dialog is name-first now: both fields are required. The name is the
- * globally unique identity, the password is the per-room key and may be reused
- * by many rooms. A name that does not exist creates a room with a fresh random
- * id and the submitted join mode; a name that exists is a join, and the
- * password must match the room's stored verifier (legacy rooms fall back to
+ * A group number selects one group even when display names repeat; a title that
+ * matches several groups is refused with 请输入群号加入. A title matching no group
+ * creates a new one unless an existing number was supplied; create:true forces a
+ * new group even when same-name groups exist. The password is the per-room key
+ * and must match the selected group's stored verifier (legacy rooms fall back to
  * their password-derived id). A wrong password is exactly 密码错误.
  *
  * An account that is already a member performs no membership change, no
@@ -3683,32 +3941,59 @@ async function handleRoomAdd(request, env, token, account) {
   if (!body) return fail('body must be a JSON object', 400);
   const checked = checkedRoomTitle(body.title);
   if (checked.error) return fail(checked.error, 400);
-  if (checked.title === '' || !validRoomPassword(body.password)) {
-    return fail('请填写群名和密码', 400);
-  }
   const typedTitle = checked.title;
+  const groupNoResult = checkedGroupNo(body.groupNo);
+  if (groupNoResult.error) return fail(groupNoResult.error, 400);
+  const groupNo = groupNoResult.groupNo;
+  const forceCreate = body.create === true;
+  const byNumber = !forceCreate && groupNo !== null;
+
+  if (!byNumber) {
+    if (typedTitle === '' || !validRoomPassword(body.password)) {
+      return fail('请填写群名和密码', 400);
+    }
+  } else if (!validRoomPassword(body.password)) {
+    return fail('请填写群号和密码', 400);
+  }
 
   /* BIG群 is the deployment's group: it is created by ensureBigRoom, never by a
      user, and every account is put in it automatically. Refuse the create path
-     so nobody can become its owner by winning the race (a legacy room that
-     already has the name is adopted and reserved by ensureBigRoom instead). */
-  if (typedTitle.toLowerCase() === BIG_ROOM_TITLE.toLowerCase()) {
+     and title-join path so nobody can become its owner by creating a group with
+     its name. Looking it up by its group number still cannot guess its random
+     password. */
+  if (!byNumber && typedTitle.toLowerCase() === BIG_ROOM_TITLE.toLowerCase()) {
     return fail('「BIG群」是系统群，不能手动创建', 400);
   }
 
-  const entry = await findIndexedRoomByTitle(env, typedTitle);
-  if (entry === undefined) return fail('服务器开小差了，请重试', 500);
-  if (entry !== null) {
-    const title = typeof entry.title === 'string' && entry.title.trim() !== ''
-      ? entry.title.trim()
-      : typedTitle;
-    if (!(await roomsJoinPassword(entry, body.password))) return fail('密码错误', 400);
-    return await joinExistingRoom(request, env, token, account, entry, title);
+  if (!forceCreate) {
+    let entry = null;
+    if (byNumber) {
+      entry = await findIndexedRoomByGroupNo(env, groupNo);
+      if (entry === undefined) return fail('服务器开小差了，请重试', 500);
+      if (entry === null) return fail('群号不存在', 404);
+      const entryTitle = typeof entry.title === 'string' ? entry.title.trim() : '';
+      if (typedTitle !== '' && entryTitle.toLowerCase() !== typedTitle.toLowerCase()) {
+        return fail('群号与群名不匹配', 400);
+      }
+    } else {
+      const entries = await findIndexedRoomsByTitle(env, typedTitle);
+      if (entries === undefined) return fail('服务器开小差了，请重试', 500);
+      if (entries.length > 1) {
+        return fail('名称「' + typedTitle + '」有多个群，请输入群号加入；如需新建同名群，请勾选「创建新群」', 400);
+      }
+      if (entries.length === 1) entry = entries[0];
+    }
+    if (entry !== null) {
+      const title = typeof entry.title === 'string' && entry.title.trim() !== ''
+        ? entry.title.trim()
+        : typedTitle;
+      if (!(await roomsJoinPassword(entry, body.password))) return fail('密码错误', 400);
+      return await joinExistingRoom(request, env, token, account, entry, title);
+    }
   }
 
-  /* Create: the name is free. /index/seen performs the title uniqueness check
-     atomically; if another creator wins the race, fall back to joining that
-     room instead of reporting a confusing duplicate. */
+  /* Create: names may repeat, so this always inserts a fresh room. The caller
+     explicitly enters "create" when a same-name group already exists. */
   const room = randomRoomId();
   const joinMode = body.joinMode === 'approval' ? 'approval' : 'free';
   const joinHash = await roomJoinHash(body.password);
@@ -3722,18 +4007,10 @@ async function handleRoomAdd(request, env, token, account) {
   }));
   if (!seen) return fail('服务器开小差了，请重试', 500);
   if (seen.ok !== true) {
-    const raced = await findIndexedRoomByTitle(env, typedTitle);
-    if (raced === undefined) return fail('服务器开小差了，请重试', 500);
-    if (raced === null) {
-      if (typeof seen.error === 'string' && seen.error !== '') return fail(seen.error, 400);
-      return fail('服务器开小差了，请重试', 500);
-    }
-    if (!(await roomsJoinPassword(raced, body.password))) return fail('密码错误', 400);
-    const racedTitle = typeof raced.title === 'string' && raced.title.trim() !== ''
-      ? raced.title.trim()
-      : typedTitle;
-    return await joinExistingRoom(request, env, token, account, raced, racedTitle);
+    if (typeof seen.error === 'string' && seen.error !== '') return fail(seen.error, 400);
+    return fail('服务器开小差了，请重试', 500);
   }
+  const createdGroupNo = Number.isSafeInteger(Number(seen.groupNo)) ? Number(seen.groupNo) : null;
 
   const added = await readInternalJson(await callAuth(env, '/auth/account/rooms/add', { token, room }));
   if (!added) return fail('服务器开小差了，请重试', 500);
@@ -3772,6 +4049,10 @@ async function handleRoomAdd(request, env, token, account) {
     ownerName: account.name,
     isOwner: true,
     joinMode,
+    groupNo: createdGroupNo,
+    announcement: '',
+    announcementUpdatedAt: null,
+    announcementUpdatedBy: null,
     created: true,
     alreadyMember: false,
   });
@@ -3785,6 +4066,14 @@ async function handleRoomAdd(request, env, token, account) {
 async function joinExistingRoom(request, env, token, account, entry, title) {
   const room = entry.room;
   const joinMode = entry.joinMode === 'approval' ? 'approval' : 'free';
+  const groupNo = Number.isSafeInteger(Number(entry.groupNo)) ? Number(entry.groupNo) : null;
+  const announcement = typeof entry.announcement === 'string' ? entry.announcement : '';
+  const announcementUpdatedAt = typeof entry.announcementUpdatedAt === 'string'
+    ? entry.announcementUpdatedAt
+    : null;
+  const announcementUpdatedBy = typeof entry.announcementUpdatedBy === 'string'
+    ? entry.announcementUpdatedBy
+    : null;
   const ownerName = ownerNameOf(entry);
   const isOwner = isRoomOwner(entry, account.name);
   const member = await readInternalJson(await callAuth(env, '/auth/account/rooms/member', { token, room }));
@@ -3799,6 +4088,10 @@ async function joinExistingRoom(request, env, token, account, entry, title) {
       ownerName,
       isOwner,
       joinMode,
+      groupNo,
+      announcement,
+      announcementUpdatedAt,
+      announcementUpdatedBy,
       created: false,
       alreadyMember: true,
     });
@@ -3822,6 +4115,7 @@ async function joinExistingRoom(request, env, token, account, entry, title) {
       room,
       title,
       joinMode: 'approval',
+      groupNo,
       requestedAt: request.request && request.request.requestedAt
         ? request.request.requestedAt
         : new Date().toISOString(),
@@ -3852,6 +4146,10 @@ async function joinExistingRoom(request, env, token, account, entry, title) {
     ownerName,
     isOwner,
     joinMode,
+    groupNo,
+    announcement,
+    announcementUpdatedAt,
+    announcementUpdatedBy,
     created: false,
     alreadyMember: false,
   });
@@ -3892,6 +4190,14 @@ async function roomSessionAnswer(request, env, options) {
     isOwner: options.isOwner,
     canManage: options.account.admin || options.isOwner,
     joinMode: options.joinMode,
+    groupNo: Number.isSafeInteger(Number(options.groupNo)) ? Number(options.groupNo) : null,
+    announcement: typeof options.announcement === 'string' ? options.announcement : '',
+    announcementUpdatedAt: typeof options.announcementUpdatedAt === 'string'
+      ? options.announcementUpdatedAt
+      : null,
+    announcementUpdatedBy: typeof options.announcementUpdatedBy === 'string'
+      ? options.announcementUpdatedBy
+      : null,
   };
   if (opened.seeded) {
     answer.messages = opened.messages;
@@ -3954,9 +4260,17 @@ async function handleRoomOpenById(request, env, token, ctx) {
   if (entry === undefined) return fail('服务器开小差了，请重试', 500);
   if (entry === null) return fail('房间不存在', 404);
 
-  const title = typeof entry.title === 'string' ? entry.title : '';
-  const ownerName = ownerNameOf(entry);
-  const isOwner = isRoomOwner(entry, account.name);
+  const direct = isDmEntry(entry);
+  const peer = direct ? dmPeerOf(entry, account.name) : '';
+  if (direct && peer === '') return fail('房间不存在', 404);
+  const title = direct ? peer : (typeof entry.title === 'string' ? entry.title : '');
+  const ownerName = direct ? null : ownerNameOf(entry);
+  const isOwner = direct ? false : isRoomOwner(entry, account.name);
+  /* A direct room has no moderator. The room session therefore carries neither
+     admin nor owner power, even when the account is a global administrator:
+     the room object's own clear/delete checks then reject group moderation. */
+  const sessionAdmin = direct ? false : account.admin;
+  const sessionOwner = direct ? false : isOwner;
   /*
    * A forward needs only a room credential for each target: it writes one new
    * message and does not draw the target's history. Opening every target with
@@ -3966,8 +4280,8 @@ async function handleRoomOpenById(request, env, token, ctx) {
   const sessionOnly = body.sessionOnly === true;
   const opened = sessionOnly
     ? null
-    : await createSessionWithState(env, body.room, account.name, account.admin, isOwner, MAX_PAGE);
-  const tokenOut = opened ? opened.token : await createSession(env, body.room, account.name, account.admin, isOwner);
+    : await createSessionWithState(env, body.room, account.name, sessionAdmin, sessionOwner, MAX_PAGE);
+  const tokenOut = opened ? opened.token : await createSession(env, body.room, account.name, sessionAdmin, sessionOwner);
   // Best effort, exactly as the legacy open: the session is already durable, so
   // an index hiccup must not turn a usable token into an error. Not awaited when
   // the runtime gives us a waitUntil: the client should not wait for dashboard
@@ -3980,12 +4294,24 @@ async function handleRoomOpenById(request, env, token, ctx) {
     room: body.room,
     token: tokenOut,
     name: account.name,
-    admin: account.admin,
+    admin: sessionAdmin,
     title,
+    kind: direct ? 'dm' : 'group',
+    ...(direct ? { peer } : {}),
     owner: ownerName,
     isOwner,
-    canManage: account.admin || isOwner,
-    joinMode: entry.joinMode === 'approval' ? 'approval' : 'free',
+    canManage: direct ? false : (account.admin || isOwner),
+    joinMode: direct ? 'free' : (entry.joinMode === 'approval' ? 'approval' : 'free'),
+    groupNo: direct
+      ? null
+      : (Number.isSafeInteger(Number(entry.groupNo)) ? Number(entry.groupNo) : null),
+    announcement: direct || typeof entry.announcement !== 'string' ? '' : entry.announcement,
+    announcementUpdatedAt: direct || typeof entry.announcementUpdatedAt !== 'string'
+      ? null
+      : entry.announcementUpdatedAt,
+    announcementUpdatedBy: direct || typeof entry.announcementUpdatedBy !== 'string'
+      ? null
+      : entry.announcementUpdatedBy,
   };
   if (opened && opened.seeded) {
     answer.messages = opened.messages;
@@ -4085,13 +4411,16 @@ async function handleRoomPreview(request, env, token) {
   const checkedTitle = checkedRoomTitle(body.title);
   if (checkedTitle.error) return fail(checkedTitle.error, 400);
   let titleTaken = false;
+  let titleCount = 0;
   if (entry === null && checkedTitle.title !== '') {
     const indexed = await readInternalJson(await getInternal(indexStub(env), '/index/rooms'));
     if (!indexed || indexed.ok !== true) return fail('服务器开小差了，请重试', 500);
     const wanted = checkedTitle.title.toLowerCase();
-    titleTaken = indexed.rooms.some(
-      (row) => row.room !== room && typeof row.title === 'string' && row.title.trim().toLowerCase() === wanted,
-    );
+    titleCount = indexed.rooms.filter(
+      (row) => row && row.kind !== 'dm' && row.room !== room
+        && typeof row.title === 'string' && row.title.trim().toLowerCase() === wanted,
+    ).length;
+    titleTaken = titleCount > 0;
   }
 
   /* An existing approval room needs the mode before the user commits, and its
@@ -4111,9 +4440,12 @@ async function handleRoomPreview(request, env, token) {
     room,
     exists: entry !== null,
     title: entry && typeof entry.title === 'string' ? entry.title : '',
+    groupNo: entry && Number.isSafeInteger(Number(entry.groupNo)) ? Number(entry.groupNo) : null,
     member: member.member === true,
     titleChecked: checkedTitle.title,
     titleTaken,
+    titleCount,
+    needsGroupNo: titleCount > 1,
     joinMode,
     requestState,
   });
@@ -4137,6 +4469,7 @@ async function handleRoomMembers(env, identity) {
   const entry = await findIndexedRoom(env, identity.room);
   if (entry === undefined) return fail('服务器开小差了，请重试', 500);
   if (entry === null) return fail('房间不存在', 404);
+  if (isDmEntry(entry)) return fail('私聊不支持群管理操作', 403);
 
   const ownerName = ownerNameOf(entry);
   const members = await readRoomMembers(env, identity.room, ownerName);
@@ -4145,6 +4478,8 @@ async function handleRoomMembers(env, identity) {
     ok: true,
     room: identity.room,
     title: typeof entry.title === 'string' ? entry.title : '',
+    groupNo: Number.isSafeInteger(Number(entry.groupNo)) ? Number(entry.groupNo) : null,
+    announcement: typeof entry.announcement === 'string' ? entry.announcement : '',
     owner: ownerName,
     isOwner: isRoomOwner(entry, identity.name),
     globalAdmin: identity.admin,
@@ -4177,6 +4512,98 @@ async function handleRoomMentionMembers(env, identity) {
 }
 
 /**
+ * GET /api/room/announcement: the open group's announcement.
+ *
+ * Every member may read it. Direct rooms have no announcement surface and are
+ * refused here as well as on the write path; group callers receive an empty
+ * string until a moderator publishes one.
+ *
+ * @param {Record<string, any>} env
+ * @param {{ room: string, name: string }} identity
+ * @returns {Promise<Response>}
+ */
+async function handleRoomAnnouncementGet(env, identity) {
+  const entry = await findIndexedRoom(env, identity.room);
+  if (entry === undefined) return fail('服务器开小差了，请重试', 500);
+  if (entry === null) return fail('房间不存在', 404);
+  if (isDmEntry(entry)) return fail('私聊不支持群公告', 403);
+  return json({
+    ok: true,
+    room: identity.room,
+    groupNo: Number.isSafeInteger(Number(entry.groupNo)) ? Number(entry.groupNo) : null,
+    announcement: typeof entry.announcement === 'string' ? entry.announcement : '',
+    announcementUpdatedAt: typeof entry.announcementUpdatedAt === 'string'
+      ? entry.announcementUpdatedAt
+      : null,
+    announcementUpdatedBy: typeof entry.announcementUpdatedBy === 'string'
+      ? entry.announcementUpdatedBy
+      : null,
+  });
+}
+
+/**
+ * POST /api/room/announcement { announcement }: publish, edit or clear it.
+ *
+ * Only the room's owner or a global admin may change it, the same canModerate
+ * rule as every other group-management route. Direct rooms are refused both by
+ * that rule (their sessions carry no moderation power) and explicitly. After
+ * the index saves the text, the room object broadcasts the new value so members
+ * already in the chat update without a refresh.
+ *
+ * @param {Request} request
+ * @param {Record<string, any>} env
+ * @param {{ room: string, name: string, admin: boolean, owner: boolean }} identity
+ * @returns {Promise<Response>}
+ */
+async function handleRoomAnnouncementSet(request, env, identity) {
+  if (!canModerate(identity)) return fail('没有权限', 403);
+  const body = await readJsonBody(request);
+  if (!body) return fail('body must be a JSON object', 400);
+  const checked = checkedAnnouncement(body.announcement);
+  if (checked.error) return fail(checked.error, 400);
+  const entry = await findIndexedRoom(env, identity.room);
+  if (entry === undefined) return fail('服务器开小差了，请重试', 500);
+  if (entry === null) return fail('房间不存在', 404);
+  if (isDmEntry(entry)) return fail('私聊不支持群公告', 403);
+
+  const saved = await readInternalJson(await callIndex(env, '/index/announcement', {
+    room: identity.room,
+    announcement: checked.announcement,
+    updatedBy: identity.name,
+  }));
+  if (!saved) return fail('服务器开小差了，请重试', 500);
+  if (saved.ok !== true) {
+    if (typeof saved.error === 'string' && saved.error !== '') return fail(saved.error, 400);
+    return fail('服务器开小差了，请重试', 500);
+  }
+  if (saved.updated !== true) return fail('房间不存在', 404);
+
+  /* The saved index row is authoritative; broadcasting is best effort because
+     a socket relay failure must not turn a successful save into a retry that
+     shows a false error. Reopening always reads the saved announcement. */
+  try {
+    await callRoom(env, identity.room, '/internal/announcement', {
+      announcement: saved.announcement || '',
+      announcementUpdatedAt: saved.announcementUpdatedAt || null,
+      announcementUpdatedBy: saved.announcementUpdatedBy || null,
+    });
+  } catch {
+    /* live delivery is best effort */
+  }
+  return json({
+    ok: true,
+    room: identity.room,
+    announcement: typeof saved.announcement === 'string' ? saved.announcement : '',
+    announcementUpdatedAt: typeof saved.announcementUpdatedAt === 'string'
+      ? saved.announcementUpdatedAt
+      : null,
+    announcementUpdatedBy: typeof saved.announcementUpdatedBy === 'string'
+      ? saved.announcementUpdatedBy
+      : null,
+  });
+}
+
+/**
  * POST /api/room/members/remove { name }: remove one member from this room.
  *
  * The target loses the membership row and every way back in: their room
@@ -4205,6 +4632,7 @@ async function handleRoomMemberRemove(request, env, identity) {
   const entry = await findIndexedRoom(env, identity.room);
   if (entry === undefined) return fail('服务器开小差了，请重试', 500);
   if (entry === null) return fail('房间不存在', 404);
+  if (isDmEntry(entry)) return fail('私聊不支持群管理操作', 403);
   if (isRoomOwner(entry, name) && !identity.admin) return fail('不能移除群主', 403);
 
   const removed = await readInternalJson(await callAuth(env, '/auth/room/remove-member', {
@@ -4291,6 +4719,7 @@ async function handleRoomJoinRequests(env, identity, url) {
   const entry = await findIndexedRoom(env, identity.room);
   if (entry === undefined) return fail('服务器开小差了，请重试', 500);
   if (entry === null) return fail('房间不存在', 404);
+  if (isDmEntry(entry)) return fail('私聊不支持群管理操作', 403);
   const status = await readInternalJson(await callIndex(env, '/index/join-requests', {
     room: identity.room,
     all: url.searchParams.get('state') === 'all',
@@ -4316,6 +4745,7 @@ async function handleRoomJoinRequestDecide(request, env, identity) {
   const entry = await findIndexedRoom(env, identity.room);
   if (entry === undefined) return fail('服务器开小差了，请重试', 500);
   if (entry === null) return fail('房间不存在', 404);
+  if (isDmEntry(entry)) return fail('私聊不支持群管理操作', 403);
   /* Membership first, decision second: add-member is idempotent, so two
      moderators approving at once still create exactly one membership, and the
      conditional request update decides which of them "won". */
@@ -4344,6 +4774,7 @@ async function handleRoomJoinMode(request, env, identity) {
   const entry = await findIndexedRoom(env, identity.room);
   if (entry === undefined) return fail('服务器开小差了，请重试', 500);
   if (entry === null) return fail('房间不存在', 404);
+  if (isDmEntry(entry)) return fail('私聊不支持群管理操作', 403);
   const currentMode = entry.joinMode === 'approval' ? 'approval' : 'free';
   if (request.method === 'GET') {
     return json({ ok: true, joinMode: currentMode });
@@ -4419,6 +4850,7 @@ async function handleRoomMemberAdd(request, env, identity) {
   const entry = await findIndexedRoom(env, identity.room);
   if (entry === undefined) return fail('服务器开小差了，请重试', 500);
   if (entry === null) return fail('房间不存在', 404);
+  if (isDmEntry(entry)) return fail('私聊不支持群管理操作', 403);
   if (isRoomOwner(entry, name)) return fail('该账号是群主，已经在房间里了', 400);
 
   const added = await readInternalJson(await callAuth(env, '/auth/room/add-member', {
@@ -4477,6 +4909,7 @@ async function handleRoomRename(request, env, identity) {
   const entry = await findIndexedRoom(env, identity.room);
   if (entry === undefined) return fail('服务器开小差了，请重试', 500);
   if (entry === null) return fail('房间不存在', 404);
+  if (isDmEntry(entry)) return fail('私聊不支持群管理操作', 403);
 
   const renamed = await readInternalJson(await callIndex(env, '/index/rename', {
     room: identity.room,
@@ -4515,6 +4948,7 @@ async function handleRoomPassword(request, env, identity) {
   const entry = await findIndexedRoom(env, identity.room);
   if (entry === undefined) return fail('服务器开小差了，请重试', 500);
   if (entry === null) return fail('房间不存在', 404);
+  if (isDmEntry(entry)) return fail('私聊不支持群管理操作', 403);
   if (entry.reserved === true) return fail('系统群「BIG群」不能修改密码', 403);
 
   const joinHash = await roomJoinHash(body.password);
@@ -4550,6 +4984,7 @@ async function handleRoomDissolve(env, identity) {
   const entry = await findIndexedRoom(env, identity.room);
   if (entry === undefined) return fail('服务器开小差了，请重试', 500);
   if (entry === null) return fail('房间不存在', 404);
+  if (isDmEntry(entry)) return fail('私聊不支持群管理操作', 403);
   if (entry.reserved === true) return fail('「BIG群」不能解散', 403);
 
   const dissolved = await dissolveRoom(env, identity.room);
@@ -4684,7 +5119,7 @@ async function handleAdminRooms(env) {
   // The index is written only by /index/seen, which validates the same shape,
   // but a damaged row still must not become an object name: an entry that is
   // not a room id is skipped, so it can never address 'auth' or 'index'.
-  const entries = listed.rooms.filter((entry) => entry && isRoomId(entry.room));
+  const entries = listed.rooms.filter((entry) => entry && isRoomId(entry.room) && !isDmEntry(entry));
   const stats = await Promise.all(
     entries.map((entry) => getInternal(roomStub(env, entry.room), '/internal/stats').then(readInternalJson)),
   );
@@ -4729,6 +5164,8 @@ async function handleAdminMessages(env, url) {
   const entry = await findIndexedRoom(env, room);
   if (entry === undefined) return fail('internal error', 500);
   if (entry === null) return fail('房间不存在', 404);
+  const hidden = adminRoomNotVisible(entry);
+  if (hidden) return hidden;
 
   const limit = recentLimit(url.searchParams.get('limit'));
   const body = await readInternalJson(
@@ -4756,6 +5193,8 @@ async function handleAdminClear(request, env) {
   const entry = await findIndexedRoom(env, parsed.room);
   if (entry === undefined) return fail('internal error', 500);
   if (entry === null) return fail('房间不存在', 404);
+  const hidden = adminRoomNotVisible(entry);
+  if (hidden) return hidden;
 
   const body = await readInternalJson(await callRoom(env, parsed.room, '/internal/clear', {}));
   if (!body || body.ok !== true) return fail('internal error', 500);
@@ -4785,6 +5224,8 @@ async function handleAdminDelete(request, env) {
   const entry = await findIndexedRoom(env, parsed.room);
   if (entry === undefined) return fail('internal error', 500);
   if (entry === null) return fail('房间不存在', 404);
+  const hidden = adminRoomNotVisible(entry);
+  if (hidden) return hidden;
   if (entry.reserved === true) return fail('「BIG群」不能删除', 403);
 
   const dissolved = await dissolveRoom(env, parsed.room);
@@ -4810,6 +5251,8 @@ async function handleAdminRoomMembers(env, url) {
   const entry = await findIndexedRoom(env, room);
   if (entry === undefined) return fail('internal error', 500);
   if (entry === null) return fail('房间不存在', 404);
+  const hidden = adminRoomNotVisible(entry);
+  if (hidden) return hidden;
 
   const ownerName = ownerNameOf(entry);
   const members = await readRoomMembers(env, room, ownerName);
@@ -4847,6 +5290,8 @@ async function handleAdminMemberRemove(request, env) {
   const entry = await findIndexedRoom(env, room);
   if (entry === undefined) return fail('internal error', 500);
   if (entry === null) return fail('房间不存在', 404);
+  const hidden = adminRoomNotVisible(entry);
+  if (hidden) return hidden;
 
   const removed = await readInternalJson(await callAuth(env, '/auth/room/remove-member', { room, name }));
   if (!removed) return fail('internal error', 500);
@@ -4879,6 +5324,8 @@ async function handleAdminRoomRename(request, env) {
   const entry = await findIndexedRoom(env, room);
   if (entry === undefined) return fail('internal error', 500);
   if (entry === null) return fail('房间不存在', 404);
+  const hidden = adminRoomNotVisible(entry);
+  if (hidden) return hidden;
 
   const renamed = await readInternalJson(await callIndex(env, '/index/rename', { room, title: checked.title }));
   if (!renamed) return fail('internal error', 500);
@@ -4992,10 +5439,21 @@ async function findIndexedRoom(env, room) {
 }
 
 /**
- * The one room with this name, or null when no room has it.
+ * Direct rooms never exist for the dashboard.
  *
- * Names are globally unique (enforced atomically by /index/seen and /rename),
- * so this is the name-first join's lookup. undefined means the index could not
+ * The list already omits them; every route that receives a room id from the
+ * dashboard applies this second check and answers exactly like an unknown room,
+ * so a guessed id cannot read messages, members or metadata of a private chat.
+ */
+function adminRoomNotVisible(entry) {
+  return isDmEntry(entry) ? fail('房间不存在', 404) : null;
+}
+
+/**
+ * The first room with this name, or null when no room has it.
+ *
+ * Names may repeat; callers that must detect ambiguity use
+ * findIndexedRoomsByTitle instead. undefined means the index could not
  * be read, which the caller must answer as 500 rather than "not found"; that
  * difference is what stops a read hiccup from creating a duplicate room.
  *
@@ -5004,9 +5462,44 @@ async function findIndexedRoom(env, room) {
  * @returns {Promise<object|null|undefined>}
  */
 async function findIndexedRoomByTitle(env, title) {
-  if (typeof title !== 'string' || title.trim() === '') return null;
+  const rooms = await findIndexedRoomsByTitle(env, title);
+  if (rooms === undefined) return undefined;
+  return rooms[0] || null;
+}
+
+/**
+ * Every group with this display name, oldest first.
+ *
+ * Names may repeat. undefined means the index could not be read (the caller
+ * must answer 500 rather than guess there are no matches).
+ *
+ * @param {Record<string, any>} env
+ * @param {string} title
+ * @returns {Promise<object[]|undefined>}
+ */
+async function findIndexedRoomsByTitle(env, title) {
+  if (typeof title !== 'string' || title.trim() === '') return [];
   const answer = await readInternalJson(await callIndex(env, '/index/find-title', { title }));
   if (!answer || answer.ok !== true) return undefined;
+  const rooms = Array.isArray(answer.rooms)
+    ? answer.rooms
+    : answer.room
+      ? [answer.room]
+      : [];
+  return rooms.filter((room) => room && !isDmEntry(room));
+}
+
+/**
+ * The one group with this group number, or null when no group has it.
+ *
+ * @param {Record<string, any>} env
+ * @param {number} groupNo
+ * @returns {Promise<object|null|undefined>}
+ */
+async function findIndexedRoomByGroupNo(env, groupNo) {
+  const answer = await readInternalJson(await callIndex(env, '/index/find-group-no', { groupNo }));
+  if (!answer || answer.ok !== true) return undefined;
+  if (answer.room && isDmEntry(answer.room)) return null;
   return answer.room || null;
 }
 
@@ -5321,6 +5814,11 @@ async function routeApi(request, env, url, identity, ctx) {
   if (url.pathname === '/api/room/join-requests') {
     if (request.method !== 'GET') return fail('method not allowed', 405);
     return handleRoomJoinRequests(env, identity, url);
+  }
+  if (url.pathname === '/api/room/announcement') {
+    if (request.method === 'GET') return handleRoomAnnouncementGet(env, identity);
+    if (request.method === 'POST') return handleRoomAnnouncementSet(request, env, identity);
+    return fail('method not allowed', 405);
   }
   if (url.pathname === '/api/room/join-requests/decide') {
     if (request.method !== 'POST') return fail('method not allowed', 405);
@@ -6485,6 +6983,7 @@ export class Room {
     // 'cyanclay' one name for every lookup and for the primary key.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS accounts (
         name TEXT PRIMARY KEY COLLATE NOCASE,
+        uid TEXT,
         salt TEXT,
         hash TEXT,
         avatar TEXT,
@@ -6492,6 +6991,20 @@ export class Room {
         admin INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
       )`);
+    // An immutable account id used only to derive a direct-message room id.
+    // Nicknames may be reused after an account is cancelled, so hashing the
+    // display name would let a later account inherit the old private history.
+    try {
+      this.sql.exec('ALTER TABLE accounts ADD COLUMN uid TEXT');
+    } catch {
+      // Already present, which is the normal case after the first wake-up.
+    }
+    try {
+      this.sql.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_uid ON accounts(uid)');
+    } catch {
+      // A damaged legacy table with duplicate ids still keeps working; new ids
+      // are random and the direct-room derivation stays stable for existing rows.
+    }
     // The avatar columns predate this CREATE on an existing deployment: the
     // column on the rows of a database from before avatars is added with the
     // swallowed duplicate-column pattern, and an existing account keeps NULL
@@ -6550,7 +7063,14 @@ export class Room {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS rooms (
         room TEXT PRIMARY KEY,
         created_at TEXT NOT NULL,
-        last_seen TEXT NOT NULL
+        last_seen TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'group',
+        dm_a TEXT,
+        dm_b TEXT,
+        group_no INTEGER,
+        announcement TEXT,
+        announcement_updated_at TEXT,
+        announcement_updated_by TEXT
       )`);
     // last_activity is the time of the room's last message or file. Opening,
     // renaming or managing the room does not touch it. last_seen is the
@@ -6576,14 +7096,78 @@ export class Room {
     } catch {
       // Already present, which is the normal case after the first wake-up.
     }
-    // Password verifier for rooms created under the name-first scheme. The room
-    // is looked up by its globally unique name; this hash only answers "is this
-    // the password?". NULL means a room created before this scheme, whose id is
-    // still the legacy hash(password), so the Worker keeps that fallback.
+    // Password verifier for groups created under the name-first scheme. The group
+    // is selected by group number or by a unique name; this hash only answers
+    // "is this the password?". NULL means a room created before this scheme,
+    // whose id is still the legacy hash(password), so the Worker keeps that fallback.
     try {
       this.sql.exec('ALTER TABLE rooms ADD COLUMN join_hash TEXT');
     } catch {
       // Already present, which is the normal case after the first wake-up.
+    }
+    // Direct rooms share the room object's message, attachment and websocket
+    // machinery, but are kept out of every public or administrative room surface.
+    // Existing rows gain the default kind and keep behaving as ordinary groups.
+    try {
+      this.sql.exec("ALTER TABLE rooms ADD COLUMN kind TEXT NOT NULL DEFAULT 'group'");
+    } catch {
+      // Already present, which is the normal case after the first wake-up.
+    }
+    try {
+      this.sql.exec('ALTER TABLE rooms ADD COLUMN dm_a TEXT');
+    } catch {
+      // Already present, which is the normal case after the first wake-up.
+    }
+    try {
+      this.sql.exec('ALTER TABLE rooms ADD COLUMN dm_b TEXT');
+    } catch {
+      // Already present, which is the normal case after the first wake-up.
+    }
+    // Every group gets a stable, unique number. Existing groups receive one in
+    // creation order the first time this build wakes the index; direct rooms
+    // keep NULL because they are not groups and must never be discoverable by a
+    // group number.
+    try {
+      this.sql.exec('ALTER TABLE rooms ADD COLUMN group_no INTEGER');
+    } catch {
+      // Already present, which is the normal case after the first wake-up.
+    }
+    try {
+      this.sql.exec('ALTER TABLE rooms ADD COLUMN announcement TEXT');
+    } catch {
+      // Already present, which is the normal case after the first wake-up.
+    }
+    try {
+      this.sql.exec('ALTER TABLE rooms ADD COLUMN announcement_updated_at TEXT');
+    } catch {
+      // Already present, which is the normal case after the first wake-up.
+    }
+    try {
+      this.sql.exec('ALTER TABLE rooms ADD COLUMN announcement_updated_by TEXT');
+    } catch {
+      // Already present, which is the normal case after the first wake-up.
+    }
+    const missingNumbers = [...this.sql.exec(
+      "SELECT room FROM rooms WHERE kind <> 'dm' AND group_no IS NULL ORDER BY created_at ASC, room ASC",
+    )];
+    if (missingNumbers.length > 0) {
+      const highest = [...this.sql.exec(
+        'SELECT COALESCE(MAX(group_no), ?) AS n FROM rooms',
+        FIRST_GROUP_NO - 1,
+      )];
+      let next = highest.length > 0 && Number.isFinite(Number(highest[0].n))
+        ? Number(highest[0].n)
+        : FIRST_GROUP_NO - 1;
+      for (const row of missingNumbers) {
+        next += 1;
+        this.sql.exec('UPDATE rooms SET group_no = ? WHERE room = ?', next, String(row.room));
+      }
+    }
+    try {
+      this.sql.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_group_no ON rooms(group_no)');
+    } catch {
+      // A damaged legacy table with duplicate numbers must still wake; new
+      // numbers are allocated above the current maximum and stay unique.
     }
     // Pending join applications for approval rooms. One live pending request
     // per (room, account); a rejected account may apply again. The table lives
@@ -6846,6 +7430,7 @@ export class Room {
       if (url.pathname === '/auth/account/admin-revoke') return await this._accountAdminRevokeRoute(request);
       if (url.pathname === '/auth/account/profile') return await this._accountProfileRoute(request);
       if (url.pathname === '/auth/account/contacts') return await this._accountContactsRoute(request);
+      if (url.pathname === '/auth/account/dm-identity') return await this._accountDmIdentityRoute(request);
     }
     if (url.pathname === '/auth/room/members') return await this._roomMembers(request);
     if (url.pathname === '/auth/room/add-member') return await this._roomAddMember(request);
@@ -6995,8 +7580,9 @@ export class Room {
     // OR IGNORE lets the loser finish without a constraint error, and the
     // winner's row is still the one that stays; the second salt never matters.
     this.sql.exec(
-      'INSERT OR IGNORE INTO accounts (name, salt, hash, avatar, admin, created_at) VALUES (?, ?, ?, NULL, 1, ?)',
+      'INSERT OR IGNORE INTO accounts (name, uid, salt, hash, avatar, admin, created_at) VALUES (?, ?, ?, ?, NULL, 1, ?)',
       ADMIN_NAME,
+      randomRoomId(),
       salt,
       hash,
       new Date().toISOString(),
@@ -7029,8 +7615,9 @@ export class Room {
     const hash = await hashPassword(body.password, salt);
     try {
       this.sql.exec(
-        'INSERT INTO accounts (name, salt, hash, avatar, admin, created_at, keep_signed_in) VALUES (?, ?, ?, NULL, 0, ?, 1)',
+        'INSERT INTO accounts (name, uid, salt, hash, avatar, admin, created_at, keep_signed_in) VALUES (?, ?, ?, ?, NULL, 0, ?, 1)',
         name,
+        randomRoomId(),
         salt,
         hash,
         new Date().toISOString(),
@@ -7530,6 +8117,80 @@ export class Room {
   }
 
   /**
+   * Resolve both sides of a direct-message pair to immutable account ids.
+   *
+   * The Worker calls this only after checking the caller's account token. The
+   * caller's own row is selected by that token, never by the request body, so a
+   * client cannot start a conversation as somebody else. A missing target is a
+   * successful answer with target:null so the Worker can distinguish "no such
+   * nickname" from a failed object read.
+   *
+   * The ids are internal: they never travel to page script. Legacy account rows
+   * gain one on first use, which keeps the migration lazy and idempotent.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _accountDmIdentityRoute(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    const account = await this._accountIdentity(body.token);
+    if (!account) return json({ ok: false });
+    const name = accountNameOf(body.name);
+    if (!name) return json({ ok: false, error: '昵称需为 1-32 个字符且不含控制字符' });
+    const selfUid = this._accountUid(account.name);
+    if (selfUid === '') return json({ ok: false, error: '服务器开小差了，请重试' });
+    const rows = [...this.sql.exec('SELECT name, avatar FROM accounts WHERE name = ?', name)];
+    if (rows.length === 0) {
+      return json({ ok: true, self: { name: account.name, uid: selfUid }, target: null });
+    }
+    const targetName = String(rows[0].name);
+    const targetUid = this._accountUid(targetName);
+    if (targetUid === '') return json({ ok: false, error: '服务器开小差了，请重试' });
+    return json({
+      ok: true,
+      self: { name: account.name, uid: selfUid },
+      target: {
+        name: targetName,
+        uid: targetUid,
+        avatar: rows[0].avatar != null && String(rows[0].avatar) !== '' ? String(rows[0].avatar) : null,
+      },
+    });
+  }
+
+  /**
+   * One account's immutable id, created lazily for a legacy row.
+   *
+   * @param {string} name canonical or case-insensitive account name
+   * @returns {string}
+   */
+  _accountUid(name) {
+    const rows = [...this.sql.exec('SELECT name, uid FROM accounts WHERE name = ?', name)];
+    if (rows.length === 0) return '';
+    const canonical = String(rows[0].name);
+    const existing = rows[0].uid != null ? String(rows[0].uid) : '';
+    if (existing !== '') return existing;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const uid = randomRoomId();
+      try {
+        this.sql.exec(
+          "UPDATE accounts SET uid = ? WHERE name = ? AND (uid IS NULL OR uid = '')",
+          uid,
+          canonical,
+        );
+      } catch {
+        // A random collision with the unique index: try another id.
+        continue;
+      }
+      const again = [...this.sql.exec('SELECT uid FROM accounts WHERE name = ?', canonical)];
+      if (again.length > 0 && again[0].uid != null && String(again[0].uid) !== '') {
+        return String(again[0].uid);
+      }
+    }
+    return '';
+  }
+
+  /**
    * /auth/account/rooms: every room this account has added, with when.
    *
    * The account object is the only holder of the membership table, so the Worker
@@ -7909,6 +8570,10 @@ export class Room {
       if (request.method !== 'POST') return fail('method not allowed', 405);
       return await this._internalJoin(request);
     }
+    if (url.pathname === '/internal/announcement') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._internalAnnouncement(request);
+    }
     if (url.pathname === '/internal/revoke') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
       return await this._internalRevoke(request);
@@ -7935,6 +8600,10 @@ export class Room {
     if (url.pathname === '/index/seen') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
       return await this._indexSeen(request);
+    }
+    if (url.pathname === '/index/dm-ensure') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexEnsureDm(request);
     }
     if (url.pathname === '/index/activity') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
@@ -7963,6 +8632,14 @@ export class Room {
     if (url.pathname === '/index/find-title') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
       return await this._indexFindTitle(request);
+    }
+    if (url.pathname === '/index/find-group-no') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexFindGroupNo(request);
+    }
+    if (url.pathname === '/index/announcement') {
+      if (request.method !== 'POST') return fail('method not allowed', 405);
+      return await this._indexAnnouncement(request);
     }
     if (url.pathname === '/index/remove') {
       if (request.method !== 'POST') return fail('method not allowed', 405);
@@ -8076,6 +8753,101 @@ export class Room {
   }
 
   /**
+   * /index/dm-ensure: register one direct-message room, idempotently.
+   *
+   * The id is derived by the Worker from the two accounts' immutable uids, and
+   * the Worker has already verified both accounts through the auth object. This
+   * route only owns the index row: a direct room gets no title, creator, join
+   * mode or password, because none of the public room surfaces may find it.
+   * Repeating the same pair is the normal reopen path and returns the existing
+   * row; reusing the id for different participants or for a group is refused.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _indexEnsureDm(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
+    const a = accountNameOf(body.a);
+    const b = accountNameOf(body.b);
+    if (!a || !b || sameName(a, b)) {
+      return json({ ok: false, code: 'bad_pair', error: '私聊双方无效' });
+    }
+    const rows = [...this.sql.exec(
+      'SELECT room, kind, dm_a, dm_b, created_at, last_seen, last_activity, title, creator, reserved, ' +
+        "join_mode, join_hash FROM rooms WHERE room = ?",
+      body.room,
+    )];
+    if (rows.length > 0) {
+      const row = rows[0];
+      const samePair =
+        (sameName(row.dm_a, a) && sameName(row.dm_b, b)) ||
+        (sameName(row.dm_a, b) && sameName(row.dm_b, a));
+      if (String(row.kind) !== 'dm' || !samePair) {
+        return json({ ok: false, code: 'conflict', error: '私聊房间冲突' });
+      }
+      return json({
+        ok: true,
+        created: false,
+        room: {
+          room: String(row.room),
+          kind: 'dm',
+          dmA: String(row.dm_a),
+          dmB: String(row.dm_b),
+          createdAt: String(row.created_at),
+          lastSeen: String(row.last_seen),
+          lastActivity: row.last_activity != null ? String(row.last_activity) : null,
+          title: null,
+          creator: null,
+          reserved: false,
+          joinMode: 'free',
+          joinHash: null,
+        },
+      });
+    }
+    const at = new Date().toISOString();
+    this.sql.exec(
+      'INSERT INTO rooms (room, created_at, last_seen, last_activity, title, creator, reserved, ' +
+        "join_mode, join_hash, kind, dm_a, dm_b) VALUES (?, ?, ?, NULL, NULL, NULL, 0, 'free', NULL, 'dm', ?, ?)",
+      body.room,
+      at,
+      at,
+      a,
+      b,
+    );
+    return json({
+      ok: true,
+      created: true,
+      room: {
+        room: body.room,
+        kind: 'dm',
+        dmA: a,
+        dmB: b,
+        createdAt: at,
+        lastSeen: at,
+        lastActivity: null,
+        title: null,
+        creator: null,
+        reserved: false,
+        joinMode: 'free',
+        joinHash: null,
+      },
+    });
+  }
+
+  /** The next unused group number; callers serialise through this object. */
+  _nextGroupNo() {
+    const rows = [...this.sql.exec(
+      'SELECT COALESCE(MAX(group_no), ?) AS n FROM rooms',
+      FIRST_GROUP_NO - 1,
+    )];
+    const current = rows.length > 0 ? Number(rows[0].n) : FIRST_GROUP_NO - 1;
+    const safe = Number.isSafeInteger(current) && current >= FIRST_GROUP_NO - 1 ? current : FIRST_GROUP_NO - 1;
+    return safe + 1;
+  }
+
+  /**
    * /index/seen: note that a room was opened, and record its name if it is new.
    *
    * One upsert does both halves: the first open inserts created_at, last_seen,
@@ -8105,34 +8877,43 @@ export class Room {
     const creator = typeof body.creator === 'string' && body.creator.trim() !== ''
       ? body.creator.trim()
       : null;
-    /* Room names are unique across the index, like a display identity: two rooms
-       with the same name would make the sidebar ambiguous and make "the room
-       called X" unresolvable. Only a title that would actually be written is
-       checked (a new row, or filling a legacy room's empty title), and the room
-       itself is excluded so a join/rename to its own name is not a clash.
-       Doing this inside the index object makes the check and the write one
-       serialized step, so two creations cannot both pass. */
-    const existingTitleRows = [...this.sql.exec('SELECT title FROM rooms WHERE room = ?', body.room)];
-    const currentTitle = existingTitleRows.length > 0 && existingTitleRows[0].title != null
-      ? String(existingTitleRows[0].title)
-      : '';
-    const effectiveTitle = currentTitle === '' && title !== null ? title : currentTitle;
-    if (effectiveTitle !== '' && effectiveTitle !== currentTitle) {
-      const clash = [...this.sql.exec(
-        'SELECT room FROM rooms WHERE title = ? COLLATE NOCASE AND room <> ? LIMIT 1',
-        effectiveTitle,
+    /* Room names are no longer unique: a group is identified by its number, so
+       several groups may share a display name. The old clash check deliberately
+       moved to the join path, which asks for a group number when needed. */
+    const existingRows = [...this.sql.exec(
+      'SELECT title, kind, group_no FROM rooms WHERE room = ?',
+      body.room,
+    )];
+    if (existingRows.length > 0 && String(existingRows[0].kind) === 'dm') {
+      /* Opening a direct room still updates its dashboard-internal last_seen,
+         but the open bookkeeping must never give it a title or creator. */
+      this.sql.exec('UPDATE rooms SET last_seen = ? WHERE room = ?', at, body.room);
+      return json({ ok: true, direct: true, groupNo: null });
+    }
+    const existingGroupNo =
+      existingRows.length > 0 && existingRows[0].group_no != null
+        ? Number(existingRows[0].group_no)
+        : null;
+    const groupNo = existingGroupNo !== null && Number.isSafeInteger(existingGroupNo)
+      ? existingGroupNo
+      : this._nextGroupNo();
+    /* Ordinary names may repeat now, but BIG群 is still a singleton because the
+       deployment auto-adds every account to it. Keep that title unique at the
+       same serialized write point that previously enforced all names, so two
+       concurrent first list reads cannot create two BIG群 rows. */
+    if (title !== null && title.toLowerCase() === BIG_ROOM_TITLE.toLowerCase()) {
+      const reservedClash = [...this.sql.exec(
+        "SELECT room FROM rooms WHERE title = ? COLLATE NOCASE AND room <> ? AND kind <> 'dm' LIMIT 1",
+        title,
         body.room,
       )];
-      if (clash.length > 0) {
-        return json({
-          ok: false,
-          error: '房间名称「' + effectiveTitle + '」已存在，请输入该房间的密码加入',
-        });
+      if (reservedClash.length > 0) {
+        return json({ ok: false, error: '系统群「BIG群」已存在' });
       }
     }
     this.sql.exec(
-      'INSERT INTO rooms (room, created_at, last_seen, last_activity, title, creator, join_mode, join_hash) ' +
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?) ' +
+      'INSERT INTO rooms (room, created_at, last_seen, last_activity, title, creator, join_mode, join_hash, group_no) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
         'ON CONFLICT(room) DO UPDATE SET last_seen = excluded.last_seen, ' +
         "title = CASE WHEN (title IS NULL OR title = '') AND excluded.title IS NOT NULL " +
         'THEN excluded.title ELSE title END, ' +
@@ -8146,14 +8927,18 @@ export class Room {
       creator,
       body.joinMode === 'approval' ? 'approval' : 'free',
       typeof body.joinHash === 'string' && body.joinHash !== '' ? body.joinHash.slice(0, 200) : null,
+      groupNo,
     );
+    if (existingRows.length > 0 && existingGroupNo === null) {
+      this.sql.exec('UPDATE rooms SET group_no = ? WHERE room = ?', groupNo, body.room);
+    }
     // A brand-new room row means a fresh room (the same password can create a
     // new room after a dissolve); stale requests from the old room id must not
     // apply to it.
-    if (existingTitleRows.length === 0) {
+    if (existingRows.length === 0) {
       this.sql.exec('DELETE FROM join_requests WHERE room = ?', body.room);
     }
-    return json({ ok: true });
+    return json({ ok: true, groupNo });
   }
 
   /**
@@ -8226,8 +9011,11 @@ export class Room {
     if (typeof body.joinHash !== 'string' || !/^[0-9a-f]{64}$/.test(body.joinHash)) {
       return fail('joinHash must be 64 lowercase hex characters', 400);
     }
-    const rows = [...this.sql.exec('SELECT reserved FROM rooms WHERE room = ?', body.room)];
+    const rows = [...this.sql.exec('SELECT reserved, kind FROM rooms WHERE room = ?', body.room)];
     if (rows.length === 0) return json({ ok: true, updated: false });
+    if (String(rows[0].kind) === 'dm') {
+      return json({ ok: false, error: '私聊不支持修改密码' });
+    }
     if (Number(rows[0].reserved) === 1) {
       return json({ ok: false, error: '系统群「BIG群」不能修改密码' });
     }
@@ -8261,6 +9049,43 @@ export class Room {
   }
 
   /**
+   * Map one index row to the shape the Worker consumes.
+   *
+   * Includes both the group metadata (stable group number, announcement) and
+   * the direct-message pair fields. Direct rows have no group number; callers
+   * that expose group data to people must filter kind first.
+   *
+   * @param {Record<string, any>} row
+   * @returns {object}
+   */
+  _indexRoomRow(row) {
+    return {
+      room: String(row.room),
+      createdAt: String(row.created_at),
+      lastSeen: String(row.last_seen),
+      lastActivity: row.last_activity != null ? String(row.last_activity) : null,
+      title: row.title != null ? String(row.title) : null,
+      creator: row.creator != null ? String(row.creator) : null,
+      reserved: Number(row.reserved) === 1,
+      joinMode: row.join_mode === 'approval' ? 'approval' : 'free',
+      joinHash: row.join_hash != null ? String(row.join_hash) : null,
+      kind: String(row.kind) === 'dm' ? 'dm' : 'group',
+      dmA: row.dm_a != null ? String(row.dm_a) : null,
+      dmB: row.dm_b != null ? String(row.dm_b) : null,
+      groupNo: row.group_no != null && Number.isFinite(Number(row.group_no))
+        ? Number(row.group_no)
+        : null,
+      announcement: row.announcement != null ? String(row.announcement) : '',
+      announcementUpdatedAt: row.announcement_updated_at != null
+        ? String(row.announcement_updated_at)
+        : null,
+      announcementUpdatedBy: row.announcement_updated_by != null
+        ? String(row.announcement_updated_by)
+        : null,
+    };
+  }
+
+  /**
    * /index/rooms: every indexed room, last message/file time first.
    *
    * The Worker fans out for counts after this; the index holds no message
@@ -8274,19 +9099,15 @@ export class Room {
   _indexRooms() {
     const rows = [...this.sql.exec(
       'SELECT r.room, r.created_at, r.last_seen, r.last_activity, r.title, r.creator, r.reserved, ' +
+        'r.kind, r.dm_a, r.dm_b, r.join_mode, r.join_hash, r.group_no, ' +
+        'r.announcement, r.announcement_updated_at, r.announcement_updated_by, ' +
         '(SELECT COUNT(*) FROM join_requests j WHERE j.room = r.room AND j.state = \'pending\') AS pending ' +
         'FROM rooms r ORDER BY r.last_activity DESC, r.room ASC',
     )];
     return json({
       ok: true,
       rooms: rows.map((row) => ({
-        room: String(row.room),
-        createdAt: String(row.created_at),
-        lastSeen: String(row.last_seen),
-        lastActivity: row.last_activity != null ? String(row.last_activity) : null,
-        title: row.title != null ? String(row.title) : null,
-        creator: row.creator != null ? String(row.creator) : null,
-        reserved: Number(row.reserved) === 1,
+        ...this._indexRoomRow(row),
         pending: Number(row.pending) || 0,
       })),
     });
@@ -8306,35 +9127,25 @@ export class Room {
     const room = url.searchParams.get('room');
     if (!isRoomId(room)) return fail('room must be 32 lowercase hex characters', 400);
     const rows = [...this.sql.exec(
-      'SELECT room, created_at, last_seen, last_activity, title, creator, reserved, join_mode, join_hash ' +
+      'SELECT room, created_at, last_seen, last_activity, title, creator, reserved, join_mode, join_hash, ' +
+        'kind, dm_a, dm_b, group_no, announcement, announcement_updated_at, announcement_updated_by ' +
         'FROM rooms WHERE room = ?',
       room,
     )];
     if (rows.length === 0) return json({ ok: true, room: null });
     return json({
       ok: true,
-      room: {
-        room: String(rows[0].room),
-        createdAt: String(rows[0].created_at),
-        lastSeen: String(rows[0].last_seen),
-        lastActivity: rows[0].last_activity != null ? String(rows[0].last_activity) : null,
-        title: rows[0].title != null ? String(rows[0].title) : null,
-        creator: rows[0].creator != null ? String(rows[0].creator) : null,
-        reserved: Number(rows[0].reserved) === 1,
-        joinMode: rows[0].join_mode === 'approval' ? 'approval' : 'free',
-        joinHash: rows[0].join_hash != null ? String(rows[0].join_hash) : null,
-      },
+      room: this._indexRoomRow(rows[0]),
     });
   }
 
   /**
-   * /index/find-title: the one room with this globally unique name.
+   * /index/find-title: every group with this display name.
    *
-   * The name-first join path needs a room a caller knows only by name and
-   * password: this is the atomic lookup, answered as a successful null when no
-   * room has the name (the Worker must tell "not found" from a read failure).
-   * The password verifier rides back because the Worker compares it; the hash
-   * never reaches an API response or a client.
+   * Room names are no longer unique. A caller gets all matches (oldest first)
+   * and can tell a unique name from an ambiguous one before asking for a group
+   * number. `room` stays as the first match for older callers; new callers use
+   * `rooms`. Direct rooms are never included, regardless of what a client asks.
    *
    * @param {Request} request
    * @returns {Promise<Response>}
@@ -8343,27 +9154,86 @@ export class Room {
     const body = await readJsonBody(request);
     if (!body) return fail('body must be a JSON object', 400);
     const title = typeof body.title === 'string' ? body.title.trim() : '';
-    if (title === '' || title.length > MAX_TITLE_LENGTH) return json({ ok: true, room: null });
+    if (title === '' || title.length > MAX_TITLE_LENGTH) {
+      return json({ ok: true, room: null, rooms: [] });
+    }
     const rows = [...this.sql.exec(
-      'SELECT room, created_at, last_seen, last_activity, title, creator, reserved, join_mode, join_hash ' +
-        'FROM rooms WHERE title = ? COLLATE NOCASE ORDER BY created_at ASC LIMIT 1',
+      'SELECT room, created_at, last_seen, last_activity, title, creator, reserved, join_mode, join_hash, ' +
+        'kind, dm_a, dm_b, group_no, announcement, announcement_updated_at, announcement_updated_by ' +
+        "FROM rooms WHERE title = ? COLLATE NOCASE AND kind <> 'dm' ORDER BY created_at ASC LIMIT 200",
       title,
     )];
-    if (rows.length === 0) return json({ ok: true, room: null });
-    const row = rows[0];
+    const rooms = rows.map((row) => this._indexRoomRow(row));
+    return json({ ok: true, room: rooms[0] || null, rooms });
+  }
+
+  /**
+   * /index/find-group-no: the one group with this number.
+   *
+   * Group numbers are unique across groups; a direct room never has one and is
+   * explicitly excluded, so this lookup can never reveal a private chat.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _indexFindGroupNo(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    const raw = body.groupNo;
+    const valid = typeof raw === 'number'
+      ? Number.isSafeInteger(raw) && raw > 0
+      : typeof raw === 'string' && /^\d{1,10}$/.test(raw.trim());
+    if (!valid) return fail('groupNo must be a positive integer', 400);
+    const groupNo = typeof raw === 'number' ? raw : Number(raw.trim());
+    const rows = [...this.sql.exec(
+      'SELECT room, created_at, last_seen, last_activity, title, creator, reserved, join_mode, join_hash, ' +
+        'kind, dm_a, dm_b, group_no, announcement, announcement_updated_at, announcement_updated_by ' +
+        "FROM rooms WHERE group_no = ? AND kind <> 'dm' LIMIT 1",
+      groupNo,
+    )];
     return json({
       ok: true,
-      room: {
-        room: String(row.room),
-        createdAt: String(row.created_at),
-        lastSeen: String(row.last_seen),
-        lastActivity: row.last_activity != null ? String(row.last_activity) : null,
-        title: row.title != null ? String(row.title) : null,
-        creator: row.creator != null ? String(row.creator) : null,
-        reserved: Number(row.reserved) === 1,
-        joinMode: row.join_mode === 'approval' ? 'approval' : 'free',
-        joinHash: row.join_hash != null ? String(row.join_hash) : null,
-      },
+      room: rows.length > 0 ? this._indexRoomRow(rows[0]) : null,
+    });
+  }
+
+  /**
+   * /index/announcement: replace or clear one group's announcement.
+   *
+   * The Worker has already checked that the room token belongs to a moderator
+   * and is not a direct room. This route is the single writer, so the text and
+   * its last-editor metadata are always updated together. An empty string
+   * clears the announcement without deleting the room.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _indexAnnouncement(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
+    const checked = checkedAnnouncement(body.announcement);
+    if (checked.error) return json({ ok: false, error: checked.error });
+    const rows = [...this.sql.exec('SELECT kind FROM rooms WHERE room = ?', body.room)];
+    if (rows.length === 0) return json({ ok: true, updated: false });
+    if (String(rows[0].kind) === 'dm') {
+      return json({ ok: false, error: '私聊不支持群公告' });
+    }
+    const by = accountNameOf(body.updatedBy) || '';
+    const at = new Date().toISOString();
+    this.sql.exec(
+      'UPDATE rooms SET announcement = ?, announcement_updated_at = ?, announcement_updated_by = ? WHERE room = ?',
+      checked.announcement === '' ? null : checked.announcement,
+      checked.announcement === '' ? null : at,
+      checked.announcement === '' ? null : by,
+      body.room,
+    );
+    return json({
+      ok: true,
+      updated: true,
+      announcement: checked.announcement,
+      announcementUpdatedAt: checked.announcement === '' ? null : at,
+      announcementUpdatedBy: checked.announcement === '' ? null : by,
     });
   }
 
@@ -8386,7 +9256,10 @@ export class Room {
     /* BIG群 is permanent: removing its index row would dissolve the only group
        every account is supposed to be in. The Worker refuses earlier with a
        friendlier message; this is the last line of defence. */
-    const rows = [...this.sql.exec('SELECT reserved FROM rooms WHERE room = ?', body.room)];
+    const rows = [...this.sql.exec('SELECT reserved, kind FROM rooms WHERE room = ?', body.room)];
+    if (rows.length > 0 && String(rows[0].kind) === 'dm') {
+      return json({ ok: false, error: '私聊不能删除' });
+    }
     if (rows.length > 0 && Number(rows[0].reserved) === 1) {
       return json({ ok: false, error: '系统群「BIG群」不能删除' });
     }
@@ -8418,24 +9291,21 @@ export class Room {
     if (checked.error || checked.title === '') {
       return fail('room title must be 1-' + MAX_TITLE_LENGTH + ' characters', 400);
     }
-    const existing = [...this.sql.exec('SELECT reserved FROM rooms WHERE room = ?', body.room)];
+    const existing = [...this.sql.exec('SELECT reserved, kind FROM rooms WHERE room = ?', body.room)];
     if (existing.length === 0) return json({ ok: true, updated: false });
+    if (String(existing[0].kind) === 'dm') {
+      return json({ ok: false, error: '私聊不能改名' });
+    }
     /* BIG群 is the deployment's group: its name is part of the feature and every
        member finds it by that name, so even its owner/admin cannot rename it. */
     if (Number(existing[0].reserved) === 1) {
       return json({ ok: false, error: '系统群「BIG群」不能改名' });
     }
-    /* Renames follow the same uniqueness rule as creation: a room may not take a
-       name another indexed room already has (case-insensitively). Its own current
-       name is fine, so saving an unchanged name keeps working. */
-    const clash = [...this.sql.exec(
-      'SELECT room FROM rooms WHERE title = ? COLLATE NOCASE AND room <> ? LIMIT 1',
-      checked.title,
-      body.room,
-    )];
-    if (clash.length > 0) {
-      return json({ ok: false, error: '房间名称已被使用，请换一个名称' });
+    if (checked.title.toLowerCase() === BIG_ROOM_TITLE.toLowerCase()) {
+      return json({ ok: false, error: '「BIG群」是系统保留名称，不能使用' });
     }
+    /* Names are no longer identity: several groups may share one, and the
+       stable group number is what keeps them apart. */
     this.sql.exec('UPDATE rooms SET title = ? WHERE room = ?', checked.title, body.room);
     return json({ ok: true, updated: true });
   }
@@ -8459,10 +9329,13 @@ export class Room {
     if (!body) return fail('body must be a JSON object', 400);
     if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
     if (body.mode !== 'free' && body.mode !== 'approval') return fail('加入方式不正确', 400);
+    const before = [...this.sql.exec('SELECT join_mode, kind FROM rooms WHERE room = ?', body.room)];
+    if (before.length > 0 && String(before[0].kind) === 'dm') {
+      return json({ ok: false, error: '私聊不支持修改加入方式' });
+    }
     this.sql.exec('UPDATE rooms SET join_mode = ? WHERE room = ?', body.mode, body.room);
-    const rows = [...this.sql.exec('SELECT join_mode FROM rooms WHERE room = ?', body.room)];
-    if (rows.length === 0) return json({ ok: true, updated: false, joinMode: 'free' });
-    return json({ ok: true, updated: true, joinMode: String(rows[0].join_mode) === 'approval' ? 'approval' : 'free' });
+    if (before.length === 0) return json({ ok: true, updated: false, joinMode: 'free' });
+    return json({ ok: true, updated: true, joinMode: body.mode === 'approval' ? 'approval' : 'free' });
   }
 
   /** Map one join_requests row to the public shape. */
@@ -8493,8 +9366,9 @@ export class Room {
     if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
     const name = accountNameOf(body.name);
     if (!name) return fail('name is required', 400);
-    const roomRows = [...this.sql.exec('SELECT join_mode FROM rooms WHERE room = ?', body.room)];
+    const roomRows = [...this.sql.exec('SELECT join_mode, kind FROM rooms WHERE room = ?', body.room)];
     if (roomRows.length === 0) return json({ ok: false, code: 'room_missing' });
+    if (String(roomRows[0].kind) === 'dm') return json({ ok: false, code: 'dm_room' });
     const existing = [...this.sql.exec(
       "SELECT * FROM join_requests WHERE room = ? AND name = ? AND state = 'pending'",
       body.room,
@@ -9677,6 +10551,33 @@ export class Room {
     const rows = [...this.sql.exec('SELECT join_seq FROM member_joins WHERE name = ?', name)];
     const joinSeq = rows.length > 0 ? Number(rows[0].join_seq) : 0;
     return json({ ok: true, joinSeq: Number.isSafeInteger(joinSeq) && joinSeq > 0 ? joinSeq : 0 });
+  }
+
+  /**
+   * /internal/announcement: relay a saved group announcement to open sockets.
+   *
+   * The Worker has already persisted the announcement in the index; this room
+   * object owns no announcement copy and only broadcasts the new value. Clients
+   * that were not connected receive it with their next room open.
+   *
+   * @param {Request} request
+   * @returns {Promise<Response>}
+   */
+  async _internalAnnouncement(request) {
+    const body = await readJsonBody(request);
+    if (!body) return fail('body must be a JSON object', 400);
+    const frame = {
+      type: 'announcement-changed',
+      announcement: typeof body.announcement === 'string' ? body.announcement : '',
+      announcementUpdatedAt: typeof body.announcementUpdatedAt === 'string'
+        ? body.announcementUpdatedAt
+        : null,
+      announcementUpdatedBy: typeof body.announcementUpdatedBy === 'string'
+        ? body.announcementUpdatedBy
+        : null,
+    };
+    this._broadcast(frame);
+    return json({ ok: true });
   }
 
   /**
