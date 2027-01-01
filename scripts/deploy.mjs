@@ -133,7 +133,12 @@ const adminFile = path.join(root, '.admin-password')
 let adminPassword = process.env.ROOM_ADMIN_PASSWORD
 if (!adminPassword && fs.existsSync(adminFile)) adminPassword = fs.readFileSync(adminFile, 'utf8').trim()
 if (!adminPassword) {
-  adminPassword = 'crypto.randomBytes(18).toString('base64url')'
+  /*
+   * Never ship a hard-coded password: a fresh checkout generates a random one
+   * and keeps it in the gitignored .admin-password file, so the only copy is
+   * local (or in ROOM_ADMIN_PASSWORD for an explicit choice).
+   */
+  adminPassword = crypto.randomBytes(18).toString('base64url')
   fs.writeFileSync(adminFile, adminPassword + '\n', 'utf8')
   step('generated a random admin password (kept in .admin-password)')
 } else {
