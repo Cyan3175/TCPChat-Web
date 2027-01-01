@@ -48,6 +48,7 @@ import {
 import { configureSettings, openSettings } from './settings-ui.js'
 import { closeMenu, isMenuOpen, showToast } from './overlays.js'
 import { installControlMotion } from './control-motion.js'
+import { applyPlainBackground, initBackground } from './background.js'
 
 /**
  * Zoom bounds. Mirrored from the main process (which clamps persisted values)
@@ -539,6 +540,8 @@ function applyFilesState(options) {
 function applyGlassMode() {
   const mode = state.glass.mode ?? 'off'
   document.body.dataset.glass = mode === 'on' ? 'on' : 'off'
+  /* The wallpaper belongs to the plain theme; glass is the native panel. */
+  applyPlainBackground()
   if (mode !== 'on') {
     // No panel, no backdrop to adapt the text contrast to.
     delete document.body.dataset.luma
@@ -1033,6 +1036,7 @@ async function boot() {
   applyFont()
   applyZoom()
   applyGlassMode()
+  initBackground()
 
   /*
    * Bubble panels track their bubbles, so anything that moves them must ask for

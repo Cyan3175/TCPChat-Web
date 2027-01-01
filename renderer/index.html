@@ -24,6 +24,9 @@
   </head>
   <body data-glass="off">
     <!-- The backdrop is the native glass panel pinned below this window. -->
+    <!-- The user's wallpaper, behind #app and shown only with liquid glass off.
+         It is decoration: pointer-events and drag are disabled in CSS/JS. -->
+    <div id="plain-bg" hidden><img id="plain-bg-img" alt="" draggable="false" /></div>
 
     <div id="app">
       <header class="titlebar">

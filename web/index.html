@@ -92,6 +92,9 @@
     <link rel="stylesheet" href="./styles/controls.css" />
   </head>
   <body data-glass="off" data-web="on">
+    <!-- The wallpaper chosen in settings. It sits behind #app so the title bar,
+         composer and sidebar stay readable; only the transcript lets it show. -->
+    <div id="plain-bg" hidden><img id="plain-bg-img" alt="" draggable="false" /></div>
     <!--
       The boot card owns the first paint.
 

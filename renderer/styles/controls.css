@@ -1356,3 +1356,42 @@ html[data-ui='site'] .web-video-stage.is-minimized .web-video-bar .btn {
 html[data-ui='site'] .lightbox .close {
   position: absolute;
 }
+
+/* Background preview and crop dialog follow the site pack's panel radius and
+   shadows. The dialog is created by renderer/js/background.js, not by the
+   settings modal markup, so it needs these explicit site-theme values. */
+html[data-ui='site'] .bg-preview-frame {
+  border-radius: var(--site-radius-input);
+  border-color: var(--site-border-subtle);
+}
+
+html[data-ui='site'] .bg-crop {
+  border-radius: var(--site-radius-panel);
+  border-color: var(--site-border-subtle);
+  box-shadow: var(--site-shadow-card);
+}
+
+html[data-ui='site'] .bg-crop-host {
+  border-radius: var(--site-radius-panel);
+}
+
+html[data-ui='site'] .bg-crop-step {
+  border-color: var(--site-border-subtle);
+  background: var(--site-bg-surface-1);
+  color: var(--site-text-primary);
+}
+
+html[data-ui='site'] .bg-crop-step:hover {
+  background: var(--site-bg-hover);
+  border-color: var(--site-border-default);
+}
+
+html[data-ui='site'] .bg-crop-reset {
+  border-color: var(--site-border-subtle);
+  color: var(--site-text-secondary);
+}
+
+html[data-ui='site'] .bg-crop-reset:hover {
+  background: var(--site-bg-hover);
+  color: var(--site-text-primary);
+}

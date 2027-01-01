@@ -8,6 +8,13 @@
 
 import { $, h, clear, show, clamp } from './dom.js'
 import { showToast, confirmDialog } from './overlays.js'
+import {
+  BACKGROUND_CHANGED_EVENT,
+  clearStoredBackground,
+  getStoredBackground,
+  isBackgroundCropperOpen,
+  openBackgroundCropper,
+} from './background.js'
 
 let current = null
 let pickers = {}
@@ -488,6 +495,67 @@ function buildDialog(state) {
     ]),
   )
 
+  // ---- background ----
+  const initialBackground = getStoredBackground()
+  const bgPreviewImage = h('img', {
+    class: 'bg-preview-image',
+    id: 'set-bg-preview',
+    alt: '',
+    draggable: 'false',
+  })
+  if (initialBackground?.url) bgPreviewImage.src = initialBackground.url
+  body.append(
+    h('div', { class: 'settings-group' }, [
+      h('div', { class: 'settings-group-title', text: '背景' }),
+      h('div', { class: 'bg-settings' }, [
+        h(
+          'div',
+          {
+            class: `bg-preview-frame${initialBackground?.url ? '' : ' is-empty'}`,
+            id: 'set-bg-preview-frame',
+          },
+          [
+            bgPreviewImage,
+            h('div', { class: 'bg-preview-empty', id: 'set-bg-empty', text: '未设置背景' }),
+          ],
+        ),
+        h('div', { class: 'bg-settings-copy' }, [
+          h('div', {
+            class: 'bg-preview-summary',
+            id: 'set-bg-summary',
+            text: initialBackground?.url ? '已设置背景' : '未设置背景',
+          }),
+          h('div', { class: 'settings-row' }, [
+            h('button', { class: 'btn', id: 'set-bg-pick', type: 'button', text: '选择图片…' }),
+            h('button', {
+              class: 'btn',
+              id: 'set-bg-clear',
+              type: 'button',
+              text: '清除',
+              disabled: true,
+            }),
+          ]),
+          h('div', {
+            class: 'caption',
+            id: 'set-bg-ratio',
+            text: `取景框与当前窗口同比例 · 当前窗口 ${Math.max(1, window.innerWidth)} × ${Math.max(1, window.innerHeight)}`,
+          }),
+          h('input', {
+            class: 'hidden',
+            id: 'set-bg-file',
+            type: 'file',
+            accept: 'image/*',
+            'aria-label': '选择背景图片',
+          }),
+        ]),
+      ]),
+      h('div', {
+        class: 'caption',
+        text: '选择图片后可拖动选择范围并缩放大小；确认后立即生效。背景只保存在这台设备上，不随账号同步，开启液态玻璃时不显示。',
+      }),
+    ]),
+  )
+
   // ---- liquid glass ----
   const qualityRange = h('input', {
     class: 'slider',
@@ -636,6 +704,90 @@ export async function openSettings(state) {
   const mask = h('div', { class: 'modal-mask' }, [dialog])
   document.body.append(mask)
 
+  /*
+   * Background preview and controls.
+   *
+   * The preview keeps the current window's aspect ratio and is sized to fit
+   * the settings card. Picking a file opens the shared crop dialog; the crop is
+   * confirmed inside that dialog and stored immediately, so this card only
+   * reflects the stored picture (Save/Cancel below concern the other settings).
+   */
+  const bgFrame = dialog.querySelector('#set-bg-preview-frame')
+  const bgImage = dialog.querySelector('#set-bg-preview')
+  const bgEmpty = dialog.querySelector('#set-bg-empty')
+  const bgSummary = dialog.querySelector('#set-bg-summary')
+  const bgRatio = dialog.querySelector('#set-bg-ratio')
+  const bgPick = dialog.querySelector('#set-bg-pick')
+  const bgClear = dialog.querySelector('#set-bg-clear')
+  const bgFile = dialog.querySelector('#set-bg-file')
+
+  const refreshBackground = () => {
+    const stored = getStoredBackground()
+    const has = Boolean(stored?.url)
+    const viewportWidth = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1)
+    const viewportHeight = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1)
+
+    if (bgFrame) {
+      const available = Math.max(
+        72,
+        Math.min(280, bgFrame.parentElement?.clientWidth || 280),
+      )
+      let width = available
+      let height = width / (viewportWidth / viewportHeight)
+      if (height > 160) {
+        height = 160
+        width = height * (viewportWidth / viewportHeight)
+      }
+      bgFrame.style.width = `${Math.round(width)}px`
+      bgFrame.style.height = `${Math.round(height)}px`
+      bgFrame.classList.toggle('is-empty', !has)
+    }
+
+    if (bgImage) {
+      bgImage.classList.toggle('hidden', !has)
+      if (has) {
+        if (bgImage.getAttribute('src') !== stored.url) bgImage.src = stored.url
+      } else {
+        bgImage.removeAttribute('src')
+      }
+    }
+    bgEmpty?.classList.toggle('hidden', has)
+
+    if (bgSummary) {
+      const parts = []
+      if (has && stored.width && stored.height) parts.push(`${stored.width} × ${stored.height} 像素`)
+      if (has && stored.name) parts.push(stored.name)
+      bgSummary.textContent = has ? parts.join(' · ') || '已设置背景' : '未设置背景'
+      bgSummary.title = has ? parts.join(' · ') : ''
+    }
+    if (bgPick) bgPick.textContent = has ? '更换图片…' : '选择图片…'
+    if (bgClear) bgClear.disabled = !has
+    if (bgRatio) {
+      bgRatio.textContent = `取景框与当前窗口同比例 · 当前窗口 ${viewportWidth} × ${viewportHeight}`
+    }
+  }
+
+  const onBackgroundChanged = () => refreshBackground()
+  window.addEventListener(BACKGROUND_CHANGED_EVENT, onBackgroundChanged)
+  window.addEventListener('resize', onBackgroundChanged)
+  refreshBackground()
+
+  bgPick?.addEventListener('click', () => bgFile?.click())
+  bgFile?.addEventListener('change', async () => {
+    const file = bgFile.files?.[0]
+    /* Clearing the input lets the same file be picked again after cancelling. */
+    bgFile.value = ''
+    if (!file) return
+    await openBackgroundCropper(file)
+    refreshBackground()
+  })
+  bgClear?.addEventListener('click', () => {
+    if (!getStoredBackground()) return
+    clearStoredBackground()
+    showToast('背景已清除')
+    refreshBackground()
+  })
+
   // Populate the full system font list asynchronously so opening the dialog
   // never waits on it.
   void queryFontFamilies().then((families) => {
@@ -647,9 +799,17 @@ export async function openSettings(state) {
     dialog._fontPicker?.closeList?.()
     mask.remove()
     window.removeEventListener('keydown', onKey, true)
+    window.removeEventListener(BACKGROUND_CHANGED_EVENT, onBackgroundChanged)
+    window.removeEventListener('resize', onBackgroundChanged)
   }
   const onKey = (event) => {
     if (event.key === 'Escape') {
+      /* The crop dialog owns Escape while it is open; it is layered above this
+         dialog and closes itself from its own window-capture listener. */
+      if (isBackgroundCropperOpen()) {
+        event.stopPropagation()
+        return
+      }
       if (dialog._fontPicker?.isOpen?.()) {
         dialog._fontPicker.closeList()
         event.stopPropagation()
