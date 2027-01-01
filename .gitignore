@@ -1,5 +1,9 @@
-node_modules/
-dist/
+# Only the root install; vendor/node_modules is the project's committed build
+# dependency (markdown-it, highlight.js, katex) and must stay tracked.
+/node_modules/
+/dist/
+# Built desktop renderer bundle (not the vendored packages' dist/ files).
+/renderer/dist/
 .wrangler/
 .dev.vars
 *.log
