@@ -719,16 +719,23 @@ mark.find {
   inset: 0;
   z-index: 400;
   background: var(--dsw-alias-bg-mask-photo);
-  display: grid;
-  place-items: center;
+  /* A flex container gives percentage max-height a definite height. With the
+     old grid + auto row, max-height:100% resolved against the growing row, so
+     tall or 4:3 images overflowed the screen and could not be fully viewed. */
+  display: flex;
+  align-items: center;
+  justify-content: center;
   padding: 28px;
   -webkit-app-region: no-drag;
 }
 
 .lightbox img,
 .lightbox video {
+  width: auto;
+  height: auto;
   max-width: 100%;
   max-height: 100%;
+  object-fit: contain;
   border-radius: var(--dsw-radius-sm);
   box-shadow: var(--dsw-elevation-prominent);
 }

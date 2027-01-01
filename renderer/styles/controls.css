@@ -1308,3 +1308,11 @@ html[data-ui='site'] .web-video-stage.is-minimized .web-video-bar .btn {
   padding: 0 8px;
   font-size: 11px;
 }
+
+/* The lightbox close button is anchored to the overlay's corner, not laid out
+   as a flex item. The generic control rule above (which sets position:relative
+   with higher specificity than app.css's .lightbox .close) made it participate
+   in the viewer layout and pushed the image off-centre. */
+html[data-ui='site'] .lightbox .close {
+  position: absolute;
+}
