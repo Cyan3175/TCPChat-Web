@@ -497,10 +497,11 @@ html[data-ui='site'] .titlebar-actions .btn.close:hover {
   background: transparent;
 }
 
-/* The phone drawer toggle is the same ghost icon control as the window
-   buttons; web.css already positions it, this gives it the shared shape. */
+/* The room-list toggle is the same ghost icon control as the window buttons.
+   On a wide window it collapses the sidebar; on a phone it opens the drawer;
+   web.css handles the layout while this gives it the shared shape. */
 html[data-ui='site'] .titlebar-menu {
-  display: none;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   width: var(--ctl-icon);

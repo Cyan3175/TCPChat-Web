@@ -147,13 +147,42 @@ html[data-input-modality='pointer'] :focus:not(:read-write) {
   display: none !important;
 }
 
-/* These three only exist in the phone layout. Keeping them in the markup on a
-   wide window (hidden here) means the desktop sidebar is still the same fixed
-   column the shim has always filled. */
-.titlebar-menu,
+/* These two only exist in the phone drawer layout. The titlebar-menu button is
+   visible on desktop too: there it collapses and expands the room sidebar. */
 .room-sidebar-close,
 .room-sidebar-backdrop {
   display: none;
+}
+
+/* Desktop sidebar toggle. The phone layout below replaces these dimensions with
+   touch-sized ones. */
+.titlebar-menu {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-xs, 6px);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 16px;
+  line-height: 1;
+}
+
+.titlebar-menu:hover,
+.titlebar-menu:active {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.titlebar-menu:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: -2px;
 }
 
 /* The composer textarea grows with its text; in a page it must also never push
@@ -420,6 +449,14 @@ body[data-web='on']:not([data-human='ready']) #app {
   border-right: 1px solid var(--hairline);
   background: var(--dsw-specific-sidebar-fill, var(--surface-chrome));
   color: var(--dsw-alias-label-primary);
+}
+
+/* Wide windows only: the phone drawer must stay usable regardless of the
+   remembered desktop collapse preference. */
+@media (min-width: 721px) {
+  body.rooms-collapsed .room-sidebar {
+    display: none;
+  }
 }
 
 .room-sidebar-head {
