@@ -580,6 +580,11 @@ mark.find {
 }
 
 .composer-mention .mention-item {
+  /* The picker is a capped-height flex column. Without this, a full list of
+     members shrinks every button instead of scrolling: the 12px of vertical
+     padding survives while the text line is squeezed to a few pixels. Keep
+     each candidate at its natural height so overflow-y scrolls the list. */
+  flex: 0 0 auto;
   padding: 6px 10px;
   border-radius: var(--dsw-radius-sm);
   text-align: left;

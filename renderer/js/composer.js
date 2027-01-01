@@ -111,7 +111,28 @@ function closeMention() {
   if (box) {
     clear(box)
     show(box, false)
+    box.scrollTop = 0
   }
+}
+
+/**
+ * Keep the keyboard-highlighted candidate inside the picker's viewport.
+ *
+ * The list is capped at 220px, so a full set of candidates scrolls. Rebuilding
+ * the buttons resets the scroll offset; without this, ArrowDown past the fold
+ * would move the highlight to a row that is not on screen.
+ */
+function revealActiveMention() {
+  const box = mentionBox()
+  if (!box || box.classList.contains('hidden')) return
+  const active = box.querySelector('.mention-item.is-active')
+  if (!active) return
+  const boxRect = box.getBoundingClientRect()
+  const itemRect = active.getBoundingClientRect()
+  const top = boxRect.top + box.clientTop
+  const bottom = top + box.clientHeight
+  if (itemRect.top < top) box.scrollTop -= top - itemRect.top
+  else if (itemRect.bottom > bottom) box.scrollTop += itemRect.bottom - bottom
 }
 
 function renderMentionItems() {
@@ -136,6 +157,7 @@ function renderMentionItems() {
     })
     box.append(item)
   }
+  revealActiveMention()
 }
 
 async function openMention(query) {
@@ -180,6 +202,7 @@ function renderMentionFromState() {
   if (mention.active >= mention.items.length) mention.active = 0
   renderMentionItems()
   show(box, true)
+  revealActiveMention()
 }
 
 /**
