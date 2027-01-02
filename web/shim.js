@@ -3943,6 +3943,9 @@ async function handleEditAnnouncement() {
       try {
         answer = await apiJson('/api/room/announcement', {
           method: 'POST',
+          /* Long announcements can be several megabytes of Markdown. Give the
+             save its own generous timeout instead of the 20s JSON default. */
+          timeoutMs: 120000,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ announcement: text }),
         })

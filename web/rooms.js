@@ -7,9 +7,6 @@ import {
   decodeAnnouncementFile,
 } from './announcement-files.js'
 
-/** Must match MAX_ANNOUNCEMENT_LENGTH in worker/src/index.js. */
-const MAX_ANNOUNCEMENT_CHARS = 20000
-
 /** Human-readable size for an embedded announcement file card. */
 function formatFileSize(bytes) {
   const value = Number(bytes) || 0
@@ -1187,9 +1184,7 @@ export function openAnnouncementDialog(options) {
       el(
         'p',
         'web-gate-note',
-        '支持 Markdown：可直接输入、上传 .md 文件，或嵌入图片和文件；保存后所有成员都会看到自动渲染的公告。最多 ' +
-          MAX_ANNOUNCEMENT_CHARS +
-          ' 个字符，留空保存即可清空。',
+        '支持 Markdown：可直接输入、上传 .md 文件，或嵌入图片和文件；保存后所有成员都会看到自动渲染的公告。留空保存即可清空。',
       ),
     )
 
@@ -1237,10 +1232,6 @@ export function openAnnouncementDialog(options) {
         setUploadStatus('只支持 .md 文件', true)
         return
       }
-      if (file.size > 1024 * 1024) {
-        setUploadStatus('这个文件太大，公告最多 ' + MAX_ANNOUNCEMENT_CHARS + ' 个字符', true)
-        return
-      }
       let raw = ''
       try {
         raw = await file.text()
@@ -1255,10 +1246,6 @@ export function openAnnouncementDialog(options) {
         .trim()
       if (text === '') {
         setUploadStatus('这个 .md 文件没有内容', true)
-        return
-      }
-      if (text.length > MAX_ANNOUNCEMENT_CHARS) {
-        setUploadStatus('公告最多 ' + MAX_ANNOUNCEMENT_CHARS + ' 个字符，这个文件有 ' + text.length + ' 个字符', true)
         return
       }
       if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) {
@@ -1296,13 +1283,11 @@ export function openAnnouncementDialog(options) {
       const lead = before === '' || before.endsWith('\n') ? '' : '\n'
       const tail = after === '' || after.startsWith('\n') ? '' : '\n'
       const next = before + lead + markdown + tail + after
-      if (next.length > MAX_ANNOUNCEMENT_CHARS) return null
       textarea.value = next
       textarea.focus({ preventScroll: true })
       const cursor = (before + lead + markdown).length
       textarea.setSelectionRange(cursor, cursor)
       textarea.scrollTop = textarea.scrollHeight
-      return next
     }
 
     function releaseSessionEmbeds(savedText) {
@@ -1372,15 +1357,7 @@ export function openAnnouncementDialog(options) {
             setUploadStatus('「' + meta.name + '」已经在公告中')
             continue
           }
-          const next = insertEmbedMarkdown(announcementFileMarkdown(meta))
-          if (next === null) {
-            releasePath(meta.path, attach.token)
-            setUploadStatus(
-              '公告最多 ' + MAX_ANNOUNCEMENT_CHARS + ' 个字符，无法再嵌入「' + meta.name + '」',
-              true,
-            )
-            break
-          }
+          insertEmbedMarkdown(announcementFileMarkdown(meta))
           sessionEmbeds.set(meta.path, { token: attach.token })
           hint.classList.remove('is-error')
           hint.textContent = ''
@@ -1421,7 +1398,6 @@ export function openAnnouncementDialog(options) {
     const textarea = document.createElement('textarea')
     textarea.name = 'room-announcement'
     textarea.rows = 8
-    textarea.maxLength = MAX_ANNOUNCEMENT_CHARS
     textarea.placeholder = '输入群公告内容，上传 .md 文件，或嵌入图片和文件…'
     textarea.value = typeof opts.announcement === 'string' ? opts.announcement : ''
     label.append(textarea)
@@ -1553,7 +1529,7 @@ export function openAnnouncementViewer(options) {
        Render into an inert template first so embedded file markers can become
        rich cards before any image requests are made. */
     const template = document.createElement('template')
-    template.innerHTML = renderMarkdown(typeof opts.text === 'string' ? opts.text : '').html
+    template.innerHTML = renderMarkdown(typeof opts.text === 'string' ? opts.text : '', { allowLong: true }).html
     enhanceAnnouncementEmbeds(template.content, opts.fileUrl)
     body.append(template.content)
 

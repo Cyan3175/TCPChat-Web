@@ -271,14 +271,13 @@ const FIRST_GROUP_NO = 100000;
 const MAX_GROUP_NO = 9999999999;
 
 /**
- * Group announcement ceiling, in characters (newlines/tabs are allowed).
- * Larger than a chat message so a whole Markdown notice can be uploaded as a
- * .md file, while still keeping the room list and announcement broadcasts small.
+ * The single-request JSON ceiling for an announcement save. There is no
+ * character limit on the announcement itself: this only keeps one save well
+ * below the Durable Object SQLite row and Worker memory ceilings while still
+ * allowing very long Markdown notices. The same boundary applies end to end:
+ * public save, Index write and the live relay to open sockets.
  */
-const MAX_ANNOUNCEMENT_LENGTH = 20000;
-
-/** JSON overhead is tiny, but escapes and CJK UTF-8 need more than 16 KiB. */
-const MAX_ANNOUNCEMENT_BODY_BYTES = 256 * 1024;
+const MAX_ANNOUNCEMENT_BODY_BYTES = 4 * 1024 * 1024;
 
 /**
  * The one group every account belongs to.
@@ -1343,7 +1342,8 @@ function checkedGroupNo(value) {
  * Multi-line text is the point of an announcement, so newlines and tabs are
  * kept; other control characters are refused for the same reason a room title
  * refuses them. Outer whitespace is trimmed and an empty result clears the
- * announcement.
+ * announcement. There is no character limit here; the request body boundary is
+ * the only size guard and lives at the route edge.
  *
  * @param {unknown} value
  * @returns {{ announcement: string }|{ error: string }}
@@ -1351,9 +1351,6 @@ function checkedGroupNo(value) {
 function checkedAnnouncement(value) {
   if (typeof value !== 'string') return { error: '群公告内容不正确' };
   const text = value.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
-  if (text.length > MAX_ANNOUNCEMENT_LENGTH) {
-    return { error: '群公告不能超过 ' + MAX_ANNOUNCEMENT_LENGTH + ' 个字符' };
-  }
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) {
     return { error: '群公告不能包含控制字符' };
   }

@@ -26,7 +26,11 @@ import ins from 'markdown-it-ins'
 import hljs from 'highlight.js'
 import katex from 'katex'
 
-/** Above this length a message is shown verbatim, to keep scrolling smooth. */
+/**
+ * Above this length a chat message is shown verbatim, to keep scrolling smooth.
+ * The announcement viewer opts out: a notice is opened on purpose and keeps its
+ * Markdown rendering no matter how long the saved announcement is.
+ */
 const PLAIN_TEXT_LIMIT = 20000
 
 const ESCAPE_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
@@ -852,14 +856,18 @@ md.renderer.rules.image = (tokens, idx, options, env, self) => {
 /**
  * Render one message body to HTML.
  * @param {string} text raw message text
+ * @param {{ allowLong?: boolean }} [options] allowLong skips the chat-message
+ *   verbatim fallback (used by the announcement viewer)
  * @returns {{html: string, plain: boolean}}
  */
-export function renderMarkdown(text) {
+export function renderMarkdown(text, options = {}) {
   const source = String(text ?? '').replace(/\r\n?/g, '\n')
   if (source.length === 0) return { html: '', plain: true }
 
-  // Long messages skip parsing entirely so the list stays responsive.
-  if (source.length > PLAIN_TEXT_LIMIT || !hasMarkdownSyntax(source)) {
+  // Long chat messages skip parsing entirely so the list stays responsive.
+  // Announcements pass allowLong so a long notice still renders its Markdown.
+  const allowLong = Boolean(options && options.allowLong === true)
+  if ((!allowLong && source.length > PLAIN_TEXT_LIMIT) || !hasMarkdownSyntax(source)) {
     return { html: renderPlainText(source), plain: true }
   }
 
