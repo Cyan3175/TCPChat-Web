@@ -32,7 +32,7 @@ export function configureSettings(handlers) {
   onChange = handlers.onChange ?? onChange
 }
 
-/** Common CJK-capable families offered when the font list is unavailable. */
+/** Windows families offered when the browser cannot enumerate installed fonts. */
 const FALLBACK_FONTS = [
   'Microsoft YaHei',
   'Microsoft YaHei UI',
@@ -48,6 +48,149 @@ const FALLBACK_FONTS = [
   'Source Han Sans SC',
   'Noto Sans SC',
 ]
+
+/**
+ * Common families for the current OS when Chromium's Local Font Access API is
+ * unavailable (Safari, Firefox, iOS/Android WebViews) or permission is denied.
+ * Every browser can still type any family name freely; these lists make the
+ * dropdown useful outside Windows instead of offering only Windows fonts that
+ * silently fall back to the default face.
+ */
+const PLATFORM_FONTS = {
+  windows: FALLBACK_FONTS,
+  macos: [
+    ['PingFang SC', '苹方'],
+    ['PingFang TC', '苹方（繁体）'],
+    ['Hiragino Sans GB', '冬青黑体'],
+    ['Heiti SC', '黑体'],
+    ['Songti SC', '宋体'],
+    ['Kaiti SC', '楷体'],
+    ['Yuanti SC', '圆体'],
+    ['STHeiti', '华文黑体'],
+    ['STSong', '华文宋体'],
+    ['STKaiti', '华文楷体'],
+    ['Helvetica Neue', ''],
+    ['Helvetica', ''],
+    ['Arial', ''],
+    ['Times New Roman', ''],
+    ['Georgia', ''],
+    ['Courier New', ''],
+    ['Menlo', ''],
+    ['Monaco', ''],
+  ],
+  ios: [
+    ['PingFang SC', '苹方'],
+    ['PingFang TC', '苹方（繁体）'],
+    ['Hiragino Sans GB', '冬青黑体'],
+    ['Heiti SC', '黑体'],
+    ['Songti SC', '宋体'],
+    ['Kaiti SC', '楷体'],
+    ['Yuanti SC', '圆体'],
+    ['Arial', ''],
+    ['Helvetica Neue', ''],
+    ['Times New Roman', ''],
+    ['Georgia', ''],
+    ['Courier New', ''],
+  ],
+  linux: [
+    ['Noto Sans SC', '思源黑体'],
+    ['Noto Sans CJK SC', '思源黑体'],
+    ['Source Han Sans SC', '思源黑体'],
+    ['Noto Serif SC', '思源宋体'],
+    ['Noto Serif CJK SC', '思源宋体'],
+    ['WenQuanYi Micro Hei', '文泉驿微米黑'],
+    ['WenQuanYi Zen Hei', '文泉驿正黑'],
+    ['Droid Sans Fallback', ''],
+    ['AR PL UMing CN', '文鼎明体'],
+    ['AR PL UKai CN', '文鼎楷体'],
+    ['DejaVu Sans', ''],
+    ['Liberation Sans', ''],
+    ['Ubuntu', ''],
+    ['Cantarell', ''],
+    ['FreeSans', ''],
+    ['Noto Sans', ''],
+    ['Noto Serif', ''],
+    ['DejaVu Sans Mono', ''],
+    ['Liberation Mono', ''],
+    ['Ubuntu Mono', ''],
+    ['Noto Sans Mono', ''],
+  ],
+  android: [
+    ['Roboto', ''],
+    ['Noto Sans CJK SC', '思源黑体'],
+    ['Noto Sans SC', '思源黑体'],
+    ['Noto Serif CJK SC', '思源宋体'],
+    ['Noto Serif SC', '思源宋体'],
+    ['Droid Sans Fallback', ''],
+    ['Noto Sans', ''],
+    ['Noto Sans Mono', ''],
+    ['Droid Sans Mono', ''],
+  ],
+  chromeos: [
+    ['Roboto', ''],
+    ['Noto Sans SC', '思源黑体'],
+    ['Noto Sans CJK SC', '思源黑体'],
+    ['Noto Serif SC', '思源宋体'],
+    ['Noto Serif CJK SC', '思源宋体'],
+    ['DejaVu Sans', ''],
+    ['Arimo', ''],
+    ['Tinos', ''],
+    ['Cousine', ''],
+  ],
+  other: [
+    ['Arial', ''],
+    ['Helvetica Neue', ''],
+    ['Times New Roman', ''],
+    ['Georgia', ''],
+    ['Courier New', ''],
+    ['Verdana', ''],
+    ['Tahoma', ''],
+    ['Noto Sans SC', '思源黑体'],
+    ['Noto Sans CJK SC', '思源黑体'],
+    ['Source Han Sans SC', '思源黑体'],
+    ['PingFang SC', '苹方'],
+    ['Microsoft YaHei', '微软雅黑'],
+    ['DejaVu Sans', ''],
+    ['Liberation Sans', ''],
+    ['Roboto', ''],
+    ['Ubuntu', ''],
+    ['Noto Sans', ''],
+  ],
+}
+
+/** Font-name examples used in the field's hint on each platform. */
+const FONT_EXAMPLES = {
+  windows: 'Microsoft YaHei、SimSun',
+  macos: 'PingFang SC、Songti SC',
+  ios: 'PingFang SC、Songti SC',
+  linux: 'Noto Sans SC、DejaVu Sans',
+  android: 'Roboto、Noto Sans SC',
+  chromeos: 'Roboto、Noto Sans SC',
+  other: 'Arial、Noto Sans SC',
+}
+
+/**
+ * Which family list fits this device. iPadOS can report MacIntel, so a Mac with
+ * touch points is treated as iOS; Android and ChromeOS identify themselves in
+ * the user agent before the generic Linux check.
+ */
+function detectFontPlatform() {
+  try {
+    const nav = globalThis.navigator || {}
+    const ua = String(nav.userAgent || '')
+    const platform = String(nav.platform || '')
+    const touch = Number(nav.maxTouchPoints) || 0
+    if (/Android/i.test(ua)) return 'android'
+    if (/iPhone|iPad|iPod/i.test(ua) || (/Mac/i.test(platform) && touch > 1)) return 'ios'
+    if (/CrOS/i.test(ua)) return 'chromeos'
+    if (/Mac/i.test(platform) || /Mac OS X/i.test(ua)) return 'macos'
+    if (/Linux/i.test(platform) || /Linux/i.test(ua)) return 'linux'
+    if (/Win/i.test(platform) || /Windows/i.test(ua)) return 'windows'
+    return 'other'
+  } catch {
+    return 'other'
+  }
+}
 
 /** Ask Chromium for the installed font families; [] when unavailable. */
 async function queryFontFamilies() {
@@ -102,6 +245,7 @@ function switchRow(id, checked, label) {
 
 function buildDialog(state) {
   const body = h('div', { class: 'modal-body' })
+  const fontPlatform = detectFontPlatform()
 
   /*
    * ---- connection (desktop only) ----
@@ -236,7 +380,10 @@ function buildDialog(state) {
     fontOptions.push({ value, note })
     return true
   }
-  for (const family of FALLBACK_FONTS) addFontOption(family)
+  for (const entry of PLATFORM_FONTS[fontPlatform] || PLATFORM_FONTS.other) {
+    if (Array.isArray(entry)) addFontOption(entry[0], entry[1] || '')
+    else addFontOption(entry)
+  }
   if (state.fontFamily) addFontOption(state.fontFamily)
 
   let fontListOpen = false
@@ -484,7 +631,15 @@ function buildDialog(state) {
   body.append(
     h('div', { class: 'settings-group' }, [
       h('div', { class: 'settings-group-title', text: '外观' }),
-      field('界面字体', fontPickerWrap, '点击右侧三角形展开字体列表，也可以直接输入字体名；留空使用系统默认'),
+      field(
+        '界面字体',
+        fontPickerWrap,
+        (typeof window.queryLocalFonts === 'function'
+          ? '点击右侧三角形展开字体列表，也可以直接输入本机字体名（如 '
+          : '当前浏览器不能读取完整字体列表，已列出当前系统的常见字体；也可直接输入本机字体名（如 ') +
+          (FONT_EXAMPLES[fontPlatform] || FONT_EXAMPLES.other) +
+          '）；留空使用系统默认',
+      ),
       fontPreview,
       field('主题', themeSelect),
       h('div', { class: 'field' }, [
