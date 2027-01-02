@@ -100,6 +100,7 @@
  *                                      byte ranges + HEAD + ETag caching (browser
  *                                      previews stream, downloads resume)
  *   DELETE /api/files/<name>        -> R2 and Index, always allowed
+ *   POST   /api/files/release       -> Index and R2, moderator-only release of one attachment reference
  *   GET    /api/files-status        -> Index, the account's R2 quota stats
  *   GET    /api/admin/files         -> Index, the same stats, dashboard admin only
  *   GET    /ws                      -> Room, WebSocket upgrade
@@ -1357,6 +1358,53 @@ function checkedAnnouncement(value) {
     return { error: '群公告不能包含控制字符' };
   }
   return { announcement: text };
+}
+
+/**
+ * Attachment names referenced by file embeds in one announcement.
+ *
+ * The Web client stores a small `/__tcpchat_file__/<base64url JSON>` marker in
+ * the Markdown for every embedded file. Only the `p` field matters here: it is
+ * the room attachment key whose bytes the announcement still displays. A
+ * malformed marker is ignored rather than treated as a delete instruction so a
+ * hand-edited announcement can never make cleanup remove arbitrary data.
+ *
+ * @param {unknown} text
+ * @returns {Set<string>}
+ */
+function announcementEmbeddedFiles(text) {
+  const names = new Set();
+  for (const match of String(text ?? '').matchAll(/\/__tcpchat_file__\/([A-Za-z0-9_-]+)/g)) {
+    try {
+      let base64 = match[1].replace(/-/g, '+').replace(/_/g, '/');
+      while (base64.length % 4 !== 0) base64 += '=';
+      const binary = atob(base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+      const meta = JSON.parse(new TextDecoder().decode(bytes));
+      const path = meta && typeof meta.p === 'string' ? meta.p : '';
+      if (isSafeKey(path)) names.add(path);
+    } catch {
+      /* not a valid embed marker: nothing to preserve */
+    }
+  }
+  return names;
+}
+
+/**
+ * The attachment names a message clear has to keep because the group
+ * announcement still embeds them. null means the room could not be read, in
+ * which case callers must skip cleanup rather than risk deleting those files.
+ *
+ * @param {Record<string, any>} env
+ * @param {string} room
+ * @returns {Promise<Set<string>|null>}
+ */
+async function announcementPreservedFiles(env, room) {
+  const entry = await findIndexedRoom(env, room);
+  if (entry === undefined) return null;
+  if (!entry || typeof entry.announcement !== 'string') return new Set();
+  return announcementEmbeddedFiles(entry.announcement);
 }
 
 /** Is this an account password? Six characters at least, 200 at most. */
@@ -5205,9 +5253,14 @@ async function handleAdminClear(request, env) {
 
   const body = await readInternalJson(await callRoom(env, parsed.room, '/internal/clear', {}));
   if (!body || body.ok !== true) return fail('internal error', 500);
-  // The log is gone, so the room's attachment objects and file rows are garbage
-  // too. Best effort and after the clear: the clear's answer is already decided.
-  await cleanupRoomFiles(env, parsed.room);
+  // The log is gone, so message-only attachment objects and file rows are
+  // garbage too. Files embedded in the surviving announcement are not: keep
+  // those rows and objects so the notice does not lose its pictures or cards.
+  // Best effort and after the clear: the clear's answer is already decided.
+  const keep = typeof entry.announcement === 'string'
+    ? announcementEmbeddedFiles(entry.announcement)
+    : new Set();
+  await cleanupRoomFiles(env, parsed.room, keep);
   return json({ ok: true, removed: Number.isSafeInteger(body.removed) ? body.removed : 0 });
 }
 
@@ -5817,6 +5870,10 @@ async function routeApi(request, env, url, identity, ctx) {
     if (request.method !== 'POST') return fail('method not allowed', 405);
     return await handleFileUploadAbort(request, env, identity);
   }
+  if (url.pathname === '/api/files/release') {
+    if (request.method !== 'POST') return fail('method not allowed', 405);
+    return await handleFileRelease(request, env, identity);
+  }
   if (url.pathname.startsWith('/api/files/')) return handleFile(request, env, url, identity);
 
   if (url.pathname === '/api/room/join-requests') {
@@ -5878,12 +5935,18 @@ async function routeApi(request, env, url, identity, ctx) {
     }
   }
 
-  // A clear removes every message, so every attachment object and ledger row of
-  // the room is garbage afterwards. The room object's answer is the clear's
-  // answer; the bucket cleanup is best effort and cannot fail it.
+  // A clear removes every message, so message-only attachment objects and
+  // ledger rows of the room are garbage afterwards. Attachment keys still
+  // embedded in the group announcement are kept: clearing chat history must not
+  // break the notice. The room object's answer is the clear's answer; the
+  // bucket cleanup is best effort and cannot fail it.
   if (url.pathname === '/api/messages/clear') {
     const response = await roomStub(env, identity.room).fetch(withIdentity(request, identity));
-    if (response.ok) await cleanupRoomFiles(env, identity.room);
+    if (response.ok) {
+      const keep = await announcementPreservedFiles(env, identity.room);
+      if (keep) await cleanupRoomFiles(env, identity.room, keep);
+      else console.error('room file cleanup skipped for ' + identity.room + ': announcement could not be read');
+    }
     return response;
   }
 
@@ -6261,6 +6324,56 @@ async function handleFile(request, env, url, identity) {
   }
 
   return fail('method not allowed', 405);
+}
+
+/**
+ * POST /api/files/release { name }: drop one reference to a stored attachment.
+ *
+ * Used when a file embedded in a group announcement is removed or replaced.
+ * Announcement embeds reuse the ordinary attachment upload, so each upload
+ * added one reference. Releasing through the Index keeps deduplicated chat
+ * attachments alive until their last reference is gone; only when the Index
+ * answers delete:true does this route remove the R2 object and its ledger row.
+ * The action is moderator-only, matching announcement editing.
+ *
+ * @param {Request} request
+ * @param {Record<string, any>} env
+ * @param {{ room: string, name: string, admin: boolean, owner: boolean }} identity
+ * @returns {Promise<Response>}
+ */
+async function handleFileRelease(request, env, identity) {
+  if (!canModerate(identity)) return fail('没有权限', 403);
+  const body = await readJsonBody(request);
+  if (!body) return fail('body must be a JSON object', 400);
+  const name = body.name;
+  if (!isSafeKey(name)) {
+    return fail('file name must be 1-200 characters of letters, digits, dot, underscore or hyphen', 400);
+  }
+  const room = identity.room;
+  let released = null;
+  try {
+    released = await readInternalJson(await callIndex(env, '/index/files/release', { room, name }));
+  } catch {
+    released = null;
+  }
+  if (!released || released.ok !== true) return fail('服务器开小差了，请重试', 500);
+  if (released.delete !== true) {
+    return json({ ok: true, deleted: false, refs: released.refs ?? null });
+  }
+  const objectKey = room + '/' + name;
+  try {
+    await env.FILES.delete(objectKey);
+  } catch (err) {
+    console.error('r2 release delete failed for ' + objectKey + ': ' + (err && err.message ? err.message : String(err)));
+    return json({ ok: true, deleted: false, pending: true });
+  }
+  try {
+    const removed = await readInternalJson(await callIndex(env, '/index/files/delete', { room, name }));
+    if (!removed || removed.ok !== true) console.error('file release ledger cleanup failed for ' + objectKey);
+  } catch (err) {
+    console.error('file release ledger cleanup failed for ' + objectKey + ': ' + (err && err.message ? err.message : String(err)));
+  }
+  return json({ ok: true, deleted: true });
 }
 
 /**
@@ -6711,10 +6824,13 @@ async function handleAdminFiles(env) {
  *
  * @param {Record<string, any>} env
  * @param {string} room
+ * @param {Set<string>} [preserve] attachment names that are still referenced
+ *   outside the message log (file embeds in the announcement) and must remain
  * @returns {Promise<void>}
  */
-async function cleanupRoomFiles(env, room) {
+async function cleanupRoomFiles(env, room, preserve) {
   if (!env.FILES) return;
+  const keep = preserve instanceof Set ? preserve : null;
   // Cancel any chunked upload still in progress for this room first: its parts
   // and reserved bytes must not survive a clear or dissolve.
   try {
@@ -6736,6 +6852,9 @@ async function cleanupRoomFiles(env, room) {
   if (listed.truncated === true) console.error('room file cleanup truncated for ' + room);
   for (const file of listed.files) {
     if (!file || !isSafeKey(file.name)) continue;
+    /* A message clear keeps files the announcement still embeds. Their rows
+       and bytes stay counted; only whole-room dissolution deletes them. */
+    if (keep && keep.has(file.name)) continue;
     const objectKey = room + '/' + file.name;
     const status = String(file.status || 'live');
     /* An expired file's bytes are already gone (rolled out); only its record

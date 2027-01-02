@@ -1,9 +1,130 @@
 'use strict'
 
 import { renderMarkdown } from '../renderer/js/markdown.js'
+import {
+  announcementEmbedPaths,
+  announcementFileMarkdown,
+  decodeAnnouncementFile,
+} from './announcement-files.js'
 
 /** Must match MAX_ANNOUNCEMENT_LENGTH in worker/src/index.js. */
 const MAX_ANNOUNCEMENT_CHARS = 20000
+
+/** Human-readable size for an embedded announcement file card. */
+function formatFileSize(bytes) {
+  const value = Number(bytes) || 0
+  if (value < 1024) return value + ' B'
+  const units = ['KB', 'MB', 'GB', 'TB']
+  let size = value / 1024
+  let unit = 0
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024
+    unit += 1
+  }
+  return (size >= 10 ? size.toFixed(0) : size.toFixed(1)) + ' ' + units[unit]
+}
+
+function announcementFileExtension(name) {
+  const match = /\.([A-Za-z0-9]+)$/.exec(String(name || ''))
+  return match ? match[1].toUpperCase().slice(0, 6) : ''
+}
+
+function announcementFileIcon(meta) {
+  if (meta.kind === 3) return '🎬'
+  if (meta.kind === 4) return '🎵'
+  const ext = announcementFileExtension(meta.name).toLowerCase()
+  if (ext === 'pdf') return '📕'
+  if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) return '🗜️'
+  if (['doc', 'docx', 'txt', 'md', 'rtf'].includes(ext)) return '📄'
+  if (['xls', 'xlsx', 'csv'].includes(ext)) return '📊'
+  return '📎'
+}
+
+/**
+ * Swap the internal embed links/images inside a rendered announcement fragment
+ * for rich cards using URLs from the current room session.
+ */
+function enhanceAnnouncementEmbeds(root, fileUrl) {
+  if (!root || typeof fileUrl !== 'function') return
+  const nodes = root.querySelectorAll('a[href^="/__tcpchat_file__/"], img[src^="/__tcpchat_file__/"]')
+  for (const node of nodes) {
+    const raw = node.tagName === 'IMG' ? node.getAttribute('src') : node.getAttribute('href')
+    const meta = decodeAnnouncementFile(raw)
+    if (!meta) continue
+    const inlineUrl = fileUrl(meta, true)
+    const downloadUrl = fileUrl(meta, false)
+    if (!inlineUrl || !downloadUrl) continue
+
+    if (node.tagName === 'IMG') {
+      const wrap = document.createElement('span')
+      wrap.className = 'announcement-embed announcement-embed-image'
+      const preview = document.createElement('a')
+      preview.className = 'announcement-embed-preview'
+      preview.href = inlineUrl
+      preview.target = '_blank'
+      preview.rel = 'noopener'
+      preview.title = '在新标签页打开图片'
+      const img = document.createElement('img')
+      img.src = inlineUrl
+      img.alt = meta.name
+      img.loading = 'lazy'
+      img.addEventListener('error', () => {
+        const failed = document.createElement('span')
+        failed.className = 'announcement-embed-missing'
+        failed.textContent = '图片无法加载，可能已被清理'
+        preview.replaceChildren(failed)
+        preview.removeAttribute('href')
+        preview.removeAttribute('target')
+        preview.removeAttribute('rel')
+        preview.classList.add('is-missing')
+      })
+      preview.append(img)
+      const caption = document.createElement('span')
+      caption.className = 'announcement-embed-caption'
+      const name = document.createElement('span')
+      name.className = 'announcement-embed-name'
+      name.textContent = meta.name
+      const info = document.createElement('span')
+      info.className = 'announcement-embed-meta'
+      info.textContent = '图片 · ' + formatFileSize(meta.size)
+      const download = document.createElement('a')
+      download.className = 'announcement-embed-action'
+      download.href = downloadUrl
+      download.download = meta.name
+      download.textContent = '下载'
+      download.title = '下载 ' + meta.name
+      caption.append(name, info, download)
+      wrap.append(preview, caption)
+      node.replaceWith(wrap)
+      continue
+    }
+
+    const card = document.createElement('a')
+    card.className = 'announcement-embed announcement-embed-file'
+    card.href = downloadUrl
+    card.download = meta.name
+    card.title = '下载 ' + meta.name
+    const icon = document.createElement('span')
+    icon.className = 'announcement-embed-icon'
+    icon.setAttribute('aria-hidden', 'true')
+    icon.textContent = announcementFileIcon(meta)
+    const copy = document.createElement('span')
+    copy.className = 'announcement-embed-copy'
+    const name = document.createElement('span')
+    name.className = 'announcement-embed-name'
+    name.textContent = meta.name
+    const info = document.createElement('span')
+    info.className = 'announcement-embed-meta'
+    const ext = announcementFileExtension(meta.name)
+    info.textContent = (ext ? ext + ' · ' : '') + formatFileSize(meta.size)
+    copy.append(name, info)
+    const action = document.createElement('span')
+    action.className = 'announcement-embed-action'
+    action.textContent = '下载'
+    card.append(icon, copy, action)
+    node.replaceWith(card)
+  }
+}
 
 /**
  * The room sidebar, and the two dialogs that change what is in it.
@@ -1049,7 +1170,14 @@ export function openAnnouncementDialog(options) {
   return new Promise((resolve) => {
     let settled = false
     let busy = false
+    let uploading = false
+    let uploadController = null
+    let cancelRequested = false
+    let saveAttempted = false
+    let saveFailed = false
     let modal = null
+    const sessionEmbeds = new Map()
+    const initialEmbeds = announcementEmbedPaths(typeof opts.announcement === 'string' ? opts.announcement : '')
 
     const card = document.createElement('form')
     card.className = 'web-gate-card web-room-dialog web-announcement-dialog'
@@ -1059,7 +1187,7 @@ export function openAnnouncementDialog(options) {
       el(
         'p',
         'web-gate-note',
-        '支持 Markdown：可直接输入，或上传 .md 文件；保存后所有成员都会看到自动渲染的公告。最多 ' +
+        '支持 Markdown：可直接输入、上传 .md 文件，或嵌入图片和文件；保存后所有成员都会看到自动渲染的公告。最多 ' +
           MAX_ANNOUNCEMENT_CHARS +
           ' 个字符，留空保存即可清空。',
       ),
@@ -1079,7 +1207,22 @@ export function openAnnouncementDialog(options) {
     fileInput.hidden = true
     const uploadStatus = el('span', 'web-announcement-upload-status')
     uploadStatus.setAttribute('aria-live', 'polite')
-    uploadRow.append(uploadButton, fileInput, uploadStatus)
+    let embedButton = null
+    let embedInput = null
+    if (typeof opts.onEmbedFile === 'function' && typeof opts.onReleaseFile === 'function') {
+      embedButton = el('button', 'btn web-announcement-upload-btn', '嵌入文件')
+      embedButton.type = 'button'
+      embedButton.id = 'web-announcement-embed'
+      embedButton.title = '上传图片或文件并插入公告正文'
+      embedInput = document.createElement('input')
+      embedInput.type = 'file'
+      embedInput.id = 'web-announcement-embed-file'
+      embedInput.multiple = true
+      embedInput.hidden = true
+    }
+    uploadRow.append(
+      ...[uploadButton, embedButton, fileInput, embedInput, uploadStatus].filter(Boolean),
+    )
     card.append(uploadRow)
 
     function setUploadStatus(text, isError) {
@@ -1132,13 +1275,146 @@ export function openAnnouncementDialog(options) {
     }
 
     uploadButton.addEventListener('click', () => {
-      if (!busy) fileInput.click()
+      if (!busy && !uploading) fileInput.click()
     })
     fileInput.addEventListener('change', () => {
       const file = fileInput.files && fileInput.files[0]
       fileInput.value = ''
-      if (file) void loadMarkdownFile(file)
+      if (file && !busy && !uploading) void loadMarkdownFile(file)
     })
+
+    function releasePath(path, token) {
+      if (typeof opts.onReleaseFile !== 'function' || typeof path !== 'string' || path === '') return
+      void Promise.resolve(opts.onReleaseFile(path, token)).catch(() => {})
+    }
+
+    function insertEmbedMarkdown(markdown) {
+      const start = typeof textarea.selectionStart === 'number' ? textarea.selectionStart : textarea.value.length
+      const end = typeof textarea.selectionEnd === 'number' ? textarea.selectionEnd : start
+      const before = textarea.value.slice(0, start)
+      const after = textarea.value.slice(end)
+      const lead = before === '' || before.endsWith('\n') ? '' : '\n'
+      const tail = after === '' || after.startsWith('\n') ? '' : '\n'
+      const next = before + lead + markdown + tail + after
+      if (next.length > MAX_ANNOUNCEMENT_CHARS) return null
+      textarea.value = next
+      textarea.focus({ preventScroll: true })
+      const cursor = (before + lead + markdown).length
+      textarea.setSelectionRange(cursor, cursor)
+      textarea.scrollTop = textarea.scrollHeight
+      return next
+    }
+
+    function releaseSessionEmbeds(savedText) {
+      if (sessionEmbeds.size === 0) return
+      const savedPaths = savedText === null ? new Set() : announcementEmbedPaths(savedText)
+      for (const [path, entry] of sessionEmbeds) {
+        /* Keep this upload's reference only when its marker is in the saved
+           text and the file was not already embedded before this edit. If it
+           was removed and re-uploaded, the old reference survives in the
+           announcement, so this extra one must be released. */
+        if (!savedPaths.has(path) || initialEmbeds.has(path)) releasePath(path, entry.token)
+      }
+      sessionEmbeds.clear()
+    }
+
+    /* Upload each chosen file through the room's attachment pipeline and insert
+       a Markdown embed at the caret. A multi-file pick runs one at a time and
+       reports progress in the status line below the buttons. */
+    async function embedFiles(files) {
+      const list = Array.from(files || [])
+      if (list.length === 0 || uploading || busy || settled || !embedButton || typeof opts.onEmbedFile !== 'function') return
+      uploading = true
+      cancelRequested = false
+      embedButton.disabled = true
+      uploadButton.disabled = true
+      confirm.disabled = true
+      try {
+        for (let i = 0; i < list.length; i += 1) {
+          if (cancelRequested || settled) break
+          const file = list[i]
+          const label = file && file.name ? String(file.name) : '文件'
+          uploadController = new AbortController()
+          setUploadStatus('正在上传 ' + (i + 1) + '/' + list.length + '：' + label + '…')
+          let attach = null
+          try {
+            attach = await opts.onEmbedFile(
+              file,
+              (loaded, total) => {
+                if (settled || cancelRequested) return
+                const percent = Number(total) > 0 ? Math.round(Math.min(100, (Number(loaded) / Number(total)) * 100)) : 0
+                setUploadStatus(
+                  '正在上传 ' + (i + 1) + '/' + list.length + '：' + label + (percent > 0 ? ' ' + percent + '%' : '…'),
+                )
+              },
+              uploadController.signal,
+            )
+          } finally {
+            uploadController = null
+          }
+          if (cancelRequested || settled) {
+            if (attach && attach.path) releasePath(attach.path, attach.token)
+            break
+          }
+          if (!attach || typeof attach.path !== 'string' || attach.path === '') {
+            throw new Error('嵌入文件失败，请重试')
+          }
+          const meta = {
+            path: attach.path,
+            name: typeof attach.name === 'string' && attach.name !== '' ? attach.name : label,
+            size: Number(attach.size) || Number(file && file.size) || 0,
+            kind: Number(attach.kind) || 1,
+            durationMs: Number(attach.durationMs) || 0,
+          }
+          if (announcementEmbedPaths(textarea.value).has(meta.path)) {
+            /* The same bytes are already embedded; drop the extra reference. */
+            releasePath(meta.path, attach.token)
+            setUploadStatus('「' + meta.name + '」已经在公告中')
+            continue
+          }
+          const next = insertEmbedMarkdown(announcementFileMarkdown(meta))
+          if (next === null) {
+            releasePath(meta.path, attach.token)
+            setUploadStatus(
+              '公告最多 ' + MAX_ANNOUNCEMENT_CHARS + ' 个字符，无法再嵌入「' + meta.name + '」',
+              true,
+            )
+            break
+          }
+          sessionEmbeds.set(meta.path, { token: attach.token })
+          hint.classList.remove('is-error')
+          hint.textContent = ''
+          setUploadStatus(
+            '已嵌入「' + meta.name + '」 · ' + formatFileSize(meta.size) + '，点「保存公告」后生效',
+          )
+        }
+      } catch (err) {
+        if (!cancelRequested) {
+          setUploadStatus(err && err.message ? err.message : '嵌入文件失败，请重试', true)
+        }
+      } finally {
+        uploading = false
+        uploadController = null
+        if (embedButton) embedButton.disabled = false
+        uploadButton.disabled = false
+        if (!busy && !settled) confirm.disabled = false
+        if (cancelRequested && !settled) {
+          cancelRequested = false
+          finish(null)
+        }
+      }
+    }
+
+    if (embedButton && embedInput) {
+      embedButton.addEventListener('click', () => {
+        if (!busy && !uploading) embedInput.click()
+      })
+      embedInput.addEventListener('change', () => {
+        const files = Array.from(embedInput.files || [])
+        embedInput.value = ''
+        if (!busy && !uploading) void embedFiles(files)
+      })
+    }
 
     const label = el('label')
     label.append(el('span', '', '群公告内容（Markdown）'))
@@ -1146,7 +1422,7 @@ export function openAnnouncementDialog(options) {
     textarea.name = 'room-announcement'
     textarea.rows = 8
     textarea.maxLength = MAX_ANNOUNCEMENT_CHARS
-    textarea.placeholder = '输入群公告内容，或上传 .md 文件…'
+    textarea.placeholder = '输入群公告内容，上传 .md 文件，或嵌入图片和文件…'
     textarea.value = typeof opts.announcement === 'string' ? opts.announcement : ''
     label.append(textarea)
     card.append(label)
@@ -1157,7 +1433,34 @@ export function openAnnouncementDialog(options) {
 
     function finish(value) {
       if (settled) return
+      if (uploading) {
+        /* Abort the active upload; embedFiles' finally calls finish again once
+           the upload has cleaned up its half-written object. */
+        cancelRequested = true
+        setUploadStatus('正在取消上传…')
+        try {
+          uploadController?.abort()
+        } catch {
+          /* already aborted */
+        }
+        return
+      }
       settled = true
+      if (sessionEmbeds.size > 0) {
+        if (value === null) {
+          /* A failed save may still have reached the server. Keep those objects
+             on this uncertain path rather than deleting a live announcement's
+             file; ordinary cancel/close releases every unused upload. */
+          if (!saveAttempted || !saveFailed) releaseSessionEmbeds(null)
+          else sessionEmbeds.clear()
+        } else {
+          const savedText =
+            value && typeof value === 'object' && typeof value.announcement === 'string'
+              ? value.announcement
+              : textarea.value.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim()
+          releaseSessionEmbeds(savedText)
+        }
+      }
       if (modal) modal.close()
       resolve(value)
     }
@@ -1168,23 +1471,29 @@ export function openAnnouncementDialog(options) {
 
     card.addEventListener('submit', async (event) => {
       event.preventDefault()
-      if (busy || settled) return
+      if (busy || uploading || settled) return
       busy = true
+      saveAttempted = true
+      saveFailed = false
       confirm.disabled = true
       cancel.disabled = true
       uploadButton.disabled = true
+      if (embedButton) embedButton.disabled = true
       textarea.disabled = true
       hint.classList.remove('is-error')
       hint.textContent = '正在保存…'
       try {
         const result = await opts.onSave(textarea.value.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim())
+        saveFailed = false
         finish(result || true)
       } catch (err) {
         if (settled) return
         busy = false
+        saveFailed = true
         confirm.disabled = false
         cancel.disabled = false
         uploadButton.disabled = false
+        if (embedButton) embedButton.disabled = false
         textarea.disabled = false
         hint.classList.add('is-error')
         hint.textContent = err && err.message ? err.message : '保存群公告失败，请重试'
@@ -1213,6 +1522,7 @@ export function openAnnouncementDialog(options) {
  *   updatedAt?: string,
  *   canEdit?: boolean,
  *   hidden?: boolean,
+ *   fileUrl?: (meta: object, inline: boolean) => string,
  * }} options
  * @returns {Promise<'close'|'edit'|'show'>}
  */
@@ -1240,10 +1550,12 @@ export function openAnnouncementViewer(options) {
     body.setAttribute('role', 'article')
     body.setAttribute('aria-label', '群公告内容')
     /* Announcements are Markdown whether typed or loaded from a .md file.
-       renderMarkdown disables raw HTML and reuses the renderer's safe link,
-       code-block, table and math rules, so headings/lists/emphasis appear
-       formatted as soon as the dialog opens. */
-    body.innerHTML = renderMarkdown(typeof opts.text === 'string' ? opts.text : '').html
+       Render into an inert template first so embedded file markers can become
+       rich cards before any image requests are made. */
+    const template = document.createElement('template')
+    template.innerHTML = renderMarkdown(typeof opts.text === 'string' ? opts.text : '').html
+    enhanceAnnouncementEmbeds(template.content, opts.fileUrl)
+    body.append(template.content)
 
     const actions = el('div', 'web-gate-actions')
     const addAction = (label, className, value, id) => {

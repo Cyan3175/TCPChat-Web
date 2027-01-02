@@ -3238,6 +3238,149 @@ body[data-web="on"] .avatar-setting-copy .caption {
   flex-wrap: wrap;
 }
 
+/* Files embedded in an announcement. The marker link/image is replaced with
+   these cards when the viewer opens; images preview inline and every other
+   file is a download card. */
+.announcement-embed {
+  box-sizing: border-box;
+  margin: 8px 0;
+  color: inherit;
+  text-decoration: none;
+}
+
+.announcement-embed-image {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 100%;
+  padding: 8px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-module-platform, #fff);
+}
+
+.announcement-embed-preview {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  border-radius: 8px;
+  cursor: zoom-in;
+}
+
+.announcement-embed-preview.is-missing {
+  cursor: default;
+}
+
+.announcement-embed-preview img {
+  display: block;
+  max-width: 100%;
+  max-height: 340px;
+  width: auto;
+  height: auto;
+  margin: 0;
+  border-radius: 8px;
+}
+
+.announcement-embed-missing {
+  display: block;
+  padding: 18px 12px;
+  color: var(--dsw-alias-label-caption, #888);
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: center;
+  background: var(--dsw-alias-bg-layer-2, #fff);
+}
+
+.announcement-embed-caption {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+}
+
+.announcement-embed-name {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.announcement-embed-image .announcement-embed-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* The file card itself is an anchor; keep the filename readable as body text
+   instead of letting the markdown link color paint the whole card. */
+.announcement-embed-file .announcement-embed-name {
+  color: var(--dsw-alias-label-primary, inherit);
+}
+
+.announcement-embed-meta {
+  flex: none;
+  color: var(--dsw-alias-label-caption, #888);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.announcement-embed-action {
+  flex: none;
+  color: var(--dsw-alias-link, #4d6bfe);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+a.announcement-embed-action:hover,
+.announcement-embed-file:hover .announcement-embed-action {
+  text-decoration: underline;
+}
+
+.announcement-embed-file {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-module-platform, #fff);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.announcement-embed-file:hover {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 35%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 5%, var(--dsw-alias-bg-module-platform, #fff));
+}
+
+.announcement-embed-icon {
+  flex: none;
+  font-size: 20px;
+  line-height: 1;
+}
+
+.announcement-embed-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.announcement-embed-file .announcement-embed-meta {
+  flex: none;
+  white-space: normal;
+}
+
 /* The .md upload control sits above the editable source. The status line reports
    the loaded file or why it was refused, without replacing the save flow. */
 .web-announcement-upload {

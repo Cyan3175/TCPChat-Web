@@ -50,6 +50,10 @@ import {
   showNoRoom as setNoRoomOverlay,
 } from './rooms.js'
 import { toPlainText } from '../renderer/js/markdown.js'
+import {
+  announcementEmbedPaths,
+  replaceAnnouncementEmbedsWithNames,
+} from './announcement-files.js'
 import { createBotCore } from './bot-core.js'
 import { createDownloadModule } from './download.js'
 
@@ -1745,6 +1749,7 @@ async function uploadAttachment(file, kind, durationMs, onProgress, record) {
        no message references. A deduped answer's bytes belong to another message
        and must never be deleted. */
     if (!deduped) discardUploadedAttachment(path, token)
+    else upload.dedupedPath = path
     throw abortError()
   }
   return {
@@ -2791,7 +2796,7 @@ function setAnnouncementHidden(roomId, entry, hidden) {
 
 /** Plain, compact summary for the one-line announcement bar. */
 function announcementSummary(text) {
-  const plain = toPlainText(text)
+  const plain = toPlainText(replaceAnnouncementEmbedsWithNames(text))
     .replace(/^\s*(?:[-*+]|\d+[.)])\s+/gm, '')
     .replace(/^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$/gm, '')
     .replace(/\|/g, ' ')
@@ -3834,13 +3839,104 @@ async function handleStartDirect() {
   })
 }
 
+/**
+ * Upload one file for embedding in the open group's announcement.
+ *
+ * It reuses the room attachment pipeline (quota checks, dedupe, multipart,
+ * abort cleanup) but does not post a message. The returned descriptor is
+ * encoded into the announcement Markdown by the editor; saving the
+ * announcement is what makes it useful. A signal lets the editor cancel during
+ * upload, and the normal upload cleanup removes a half-stored object.
+ */
+async function uploadAnnouncementFile(file, onProgress, signal) {
+  if (!activeRoom || !session || botMode) throw new Error('房间已切换，请重新打开群公告')
+  if (!(file instanceof Blob)) throw new Error('文件数据无效，请重新选择要嵌入的文件')
+  const name = safeDisplayName(file.name || 'file')
+  const kind = resolveKind(0, name, file.type)
+  const progress = throttledProgress(onProgress)
+  const record = beginUpload({ kind })
+  const abort = () => {
+    try {
+      record.controller.abort()
+    } catch {
+      /* already aborted */
+    }
+  }
+  if (signal) {
+    if (signal.aborted) abort()
+    else signal.addEventListener('abort', abort, { once: true })
+  }
+  try {
+    const attach = await uploadAttachment(file, kind, 0, progress.report, record)
+    if (uploadIsStale(record)) {
+      if (attach && attach.path) {
+        if (attach.deduped === true) void releaseAnnouncementFile(attach.path, record.token)
+        else discardUploadedAttachment(attach.path, record.token)
+      }
+      throw abortError()
+    }
+    return {
+      name: attach.name,
+      path: attach.path,
+      size: attach.size,
+      kind: attach.kind,
+      durationMs: attach.durationMs || 0,
+      deduped: attach.deduped === true,
+      token: record.token,
+    }
+  } catch (err) {
+    /* A PUT that was cancelled after the Index had already incremented the
+       reference of an identical live file (dedupe) never reaches the caller
+       with a path; uploadAttachment records it so the extra reference can be
+       returned below. A freshly stored object is removed by uploadAttachment
+       itself and must not be released a second time. */
+    if (record.dedupedPath) void releaseAnnouncementFile(record.dedupedPath, record.token)
+    throw err
+  } finally {
+    if (signal) signal.removeEventListener('abort', abort)
+    progress.flush()
+    endUpload(record)
+    void refreshFilesState(true).catch(() => {})
+  }
+}
+
+/**
+ * Give back one reference acquired by an announcement embed upload.
+ *
+ * The Worker releases one reference; only when it was the last one does it
+ * remove the R2 object and ledger row. Used when an embed is removed, replaced
+ * by another upload, or cancelled before saving. Moderation is checked again
+ * server-side because only the owner/global admin can edit announcements.
+ */
+async function releaseAnnouncementFile(path, token) {
+  const override = typeof token === 'string' && token !== '' ? token : ''
+  if ((!override && (!activeRoom || !session)) || typeof path !== 'string' || path === '') return false
+  try {
+    const answer = await apiJson('/api/files/release', {
+      method: 'POST',
+      token: override || undefined,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: path }),
+    })
+    if (answer && answer.ok === true) void refreshFilesState(true).catch(() => {})
+    return Boolean(answer && answer.ok === true)
+  } catch {
+    return false
+  }
+}
+
 /** Publish, edit or clear the open group's announcement as its moderator. */
 async function handleEditAnnouncement() {
   if (!activeRoom || !roomCanManage) return
   const roomId = activeRoom
+  const roomToken = sessionToken()
   const current = roomAnnouncements.get(roomId)
+  const previousText = current && typeof current.text === 'string' ? current.text : ''
+  const previousPaths = announcementEmbedPaths(previousText)
   const saved = await openAnnouncementDialog({
-    announcement: current && typeof current.text === 'string' ? current.text : '',
+    announcement: previousText,
+    onEmbedFile: (file, onProgress, signal) => uploadAnnouncementFile(file, onProgress, signal),
+    onReleaseFile: (path, token) => releaseAnnouncementFile(path, token || roomToken),
     onSave: async (text) => {
       if (activeRoom !== roomId || !session) throw new Error('房间已切换，请重新打开群公告')
       let answer = null
@@ -3868,6 +3964,14 @@ async function handleEditAnnouncement() {
         setAnnouncementHidden(roomId, null, false)
         renderAnnouncement()
       }
+      /* Only a server-confirmed announcement tells us which previous embeds
+         are gone. A response without the field must not trigger releases. */
+      if (typeof answer.announcement === 'string') {
+        const savedPaths = announcementEmbedPaths(answer.announcement)
+        for (const path of previousPaths) {
+          if (!savedPaths.has(path)) void releaseAnnouncementFile(path, roomToken)
+        }
+      }
       return answer
     },
   })
@@ -3893,6 +3997,7 @@ async function handleAnnouncementEntry() {
     updatedAt: current && typeof current.updatedAt === 'string' ? current.updatedAt : '',
     canEdit: Boolean(roomCanManage),
     hidden: isAnnouncementHidden(roomId, current),
+    fileUrl: (meta, inline) => attachmentFileUrl(meta.path, meta.name, Boolean(inline), true),
   })
   if (activeRoom !== roomId) return
   if (action === 'edit') {
