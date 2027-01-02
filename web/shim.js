@@ -49,6 +49,7 @@ import {
   setManageVisible,
   showNoRoom as setNoRoomOverlay,
 } from './rooms.js'
+import { toPlainText } from '../renderer/js/markdown.js'
 import { createBotCore } from './bot-core.js'
 import { createDownloadModule } from './download.js'
 
@@ -2788,6 +2789,17 @@ function setAnnouncementHidden(roomId, entry, hidden) {
   writeAnnouncementHidden(map)
 }
 
+/** Plain, compact summary for the one-line announcement bar. */
+function announcementSummary(text) {
+  const plain = toPlainText(text)
+    .replace(/^\s*(?:[-*+]|\d+[.)])\s+/gm, '')
+    .replace(/^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$/gm, '')
+    .replace(/\|/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return plain || text.replace(/\s+/g, ' ').trim()
+}
+
 /**
  * Draw the open group's one-line announcement preview.
  *
@@ -2810,7 +2822,9 @@ function renderAnnouncement() {
   const hidden = hasText && isAnnouncementHidden(activeRoom, entry)
   section.classList.toggle('hidden', !hasText || hidden)
   const body = document.getElementById('web-announcement-body')
-  if (body) body.textContent = text
+  /* The bar is one line of readable summary, not raw Markdown syntax. The
+     complete formatted notice is rendered in the announcement dialog. */
+  if (body) body.textContent = hasText ? announcementSummary(text) : ''
   const open = document.getElementById('web-announcement-open')
   if (open) open.title = hasText ? '查看完整群公告' : ''
   const button = document.getElementById('btn-announcement')

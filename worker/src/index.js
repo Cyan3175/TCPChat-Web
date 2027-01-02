@@ -269,8 +269,15 @@ const MAX_TITLE_LENGTH = 40;
 const FIRST_GROUP_NO = 100000;
 const MAX_GROUP_NO = 9999999999;
 
-/** Group announcement ceiling, in characters (newlines/tabs are allowed). */
-const MAX_ANNOUNCEMENT_LENGTH = 2000;
+/**
+ * Group announcement ceiling, in characters (newlines/tabs are allowed).
+ * Larger than a chat message so a whole Markdown notice can be uploaded as a
+ * .md file, while still keeping the room list and announcement broadcasts small.
+ */
+const MAX_ANNOUNCEMENT_LENGTH = 20000;
+
+/** JSON overhead is tiny, but escapes and CJK UTF-8 need more than 16 KiB. */
+const MAX_ANNOUNCEMENT_BODY_BYTES = 256 * 1024;
 
 /**
  * The one group every account belongs to.
@@ -4557,7 +4564,7 @@ async function handleRoomAnnouncementGet(env, identity) {
  */
 async function handleRoomAnnouncementSet(request, env, identity) {
   if (!canModerate(identity)) return fail('没有权限', 403);
-  const body = await readJsonBody(request);
+  const body = await readJsonBodyCapped(request, MAX_ANNOUNCEMENT_BODY_BYTES);
   if (!body) return fail('body must be a JSON object', 400);
   const checked = checkedAnnouncement(body.announcement);
   if (checked.error) return fail(checked.error, 400);
@@ -5746,12 +5753,13 @@ async function readJsonBody(request) {
  * A JSON object from a request whose body is legitimately larger than an auth
  * body, read under an explicit cap.
  *
- * Only the avatar write uses this: an avatar data URL is up to 40 KB, so it
- * cannot travel under MAX_AUTH_BYTES and readJsonBody would refuse a legal
- * profile write. The bytes are read with readBodyCapped, which stops at the cap
- * instead of buffering the whole body, and the same JSON-object rule applies.
- * A null answer means "too large or not a JSON object"; the caller validates
- * the avatar itself and answers 400 either way.
+ * The avatar and announcement writes use this: an avatar data URL is up to
+ * 40 KB, and a large Markdown announcement can exceed 16 KB after UTF-8 and
+ * JSON encoding, so readJsonBody would refuse a legal write. The bytes are read
+ * with readBodyCapped, which stops at the cap instead of buffering the whole
+ * body, and the same JSON-object rule applies. A null answer means "too large
+ * or not a JSON object"; the caller validates the payload itself and answers
+ * 400 either way.
  *
  * @param {Request} request
  * @param {number} cap
@@ -9209,7 +9217,7 @@ export class Room {
    * @returns {Promise<Response>}
    */
   async _indexAnnouncement(request) {
-    const body = await readJsonBody(request);
+    const body = await readJsonBodyCapped(request, MAX_ANNOUNCEMENT_BODY_BYTES);
     if (!body) return fail('body must be a JSON object', 400);
     if (!isRoomId(body.room)) return fail('room must be 32 lowercase hex characters', 400);
     const checked = checkedAnnouncement(body.announcement);
@@ -10564,7 +10572,7 @@ export class Room {
    * @returns {Promise<Response>}
    */
   async _internalAnnouncement(request) {
-    const body = await readJsonBody(request);
+    const body = await readJsonBodyCapped(request, MAX_ANNOUNCEMENT_BODY_BYTES);
     if (!body) return fail('body must be a JSON object', 400);
     const frame = {
       type: 'announcement-changed',

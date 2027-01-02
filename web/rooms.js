@@ -1,5 +1,10 @@
 'use strict'
 
+import { renderMarkdown } from '../renderer/js/markdown.js'
+
+/** Must match MAX_ANNOUNCEMENT_LENGTH in worker/src/index.js. */
+const MAX_ANNOUNCEMENT_CHARS = 20000
+
 /**
  * The room sidebar, and the two dialogs that change what is in it.
  *
@@ -1050,15 +1055,98 @@ export function openAnnouncementDialog(options) {
     card.className = 'web-gate-card web-room-dialog web-announcement-dialog'
     card.autocomplete = 'off'
     card.append(el('h1', '', '编辑群公告'))
-    card.append(el('p', 'web-gate-note', '群公告会在群聊顶部显示一行预览，所有成员可见；点击公告条可查看完整内容。留空保存即可清空。'))
+    card.append(
+      el(
+        'p',
+        'web-gate-note',
+        '支持 Markdown：可直接输入，或上传 .md 文件；保存后所有成员都会看到自动渲染的公告。最多 ' +
+          MAX_ANNOUNCEMENT_CHARS +
+          ' 个字符，留空保存即可清空。',
+      ),
+    )
+
+    /* Uploading a .md file only reads its text into the editor; the normal
+       保存公告 path still validates and broadcasts it. This keeps a bad file
+       from replacing a working announcement until the moderator confirms. */
+    const uploadRow = el('div', 'web-announcement-upload')
+    const uploadButton = el('button', 'btn web-announcement-upload-btn', '上传 .md 文件')
+    uploadButton.type = 'button'
+    uploadButton.id = 'web-announcement-upload'
+    const fileInput = document.createElement('input')
+    fileInput.type = 'file'
+    fileInput.id = 'web-announcement-file'
+    fileInput.accept = '.md,text/markdown'
+    fileInput.hidden = true
+    const uploadStatus = el('span', 'web-announcement-upload-status')
+    uploadStatus.setAttribute('aria-live', 'polite')
+    uploadRow.append(uploadButton, fileInput, uploadStatus)
+    card.append(uploadRow)
+
+    function setUploadStatus(text, isError) {
+      uploadStatus.textContent = text || ''
+      uploadStatus.classList.toggle('is-error', Boolean(isError))
+    }
+
+    async function loadMarkdownFile(file) {
+      if (!file) return
+      const name = typeof file.name === 'string' && file.name !== '' ? file.name : '公告.md'
+      if (!/\.md$/i.test(name)) {
+        setUploadStatus('只支持 .md 文件', true)
+        return
+      }
+      if (file.size > 1024 * 1024) {
+        setUploadStatus('这个文件太大，公告最多 ' + MAX_ANNOUNCEMENT_CHARS + ' 个字符', true)
+        return
+      }
+      let raw = ''
+      try {
+        raw = await file.text()
+      } catch {
+        setUploadStatus('读取文件失败，请重试', true)
+        return
+      }
+      const text = String(raw)
+        .replace(/^\uFEFF/, '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n')
+        .trim()
+      if (text === '') {
+        setUploadStatus('这个 .md 文件没有内容', true)
+        return
+      }
+      if (text.length > MAX_ANNOUNCEMENT_CHARS) {
+        setUploadStatus('公告最多 ' + MAX_ANNOUNCEMENT_CHARS + ' 个字符，这个文件有 ' + text.length + ' 个字符', true)
+        return
+      }
+      if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) {
+        setUploadStatus('文件包含不支持的字符', true)
+        return
+      }
+      textarea.value = text
+      textarea.focus({ preventScroll: true })
+      textarea.setSelectionRange(0, 0)
+      textarea.scrollTop = 0
+      hint.classList.remove('is-error')
+      hint.textContent = ''
+      setUploadStatus('已载入「' + name + '」 · ' + text.length + ' 字符，点「保存公告」后自动渲染')
+    }
+
+    uploadButton.addEventListener('click', () => {
+      if (!busy) fileInput.click()
+    })
+    fileInput.addEventListener('change', () => {
+      const file = fileInput.files && fileInput.files[0]
+      fileInput.value = ''
+      if (file) void loadMarkdownFile(file)
+    })
 
     const label = el('label')
-    label.append(el('span', '', '群公告内容'))
+    label.append(el('span', '', '群公告内容（Markdown）'))
     const textarea = document.createElement('textarea')
     textarea.name = 'room-announcement'
     textarea.rows = 8
-    textarea.maxLength = 2000
-    textarea.placeholder = '输入群公告内容…'
+    textarea.maxLength = MAX_ANNOUNCEMENT_CHARS
+    textarea.placeholder = '输入群公告内容，或上传 .md 文件…'
     textarea.value = typeof opts.announcement === 'string' ? opts.announcement : ''
     label.append(textarea)
     card.append(label)
@@ -1084,6 +1172,7 @@ export function openAnnouncementDialog(options) {
       busy = true
       confirm.disabled = true
       cancel.disabled = true
+      uploadButton.disabled = true
       textarea.disabled = true
       hint.classList.remove('is-error')
       hint.textContent = '正在保存…'
@@ -1095,6 +1184,7 @@ export function openAnnouncementDialog(options) {
         busy = false
         confirm.disabled = false
         cancel.disabled = false
+        uploadButton.disabled = false
         textarea.disabled = false
         hint.classList.add('is-error')
         hint.textContent = err && err.message ? err.message : '保存群公告失败，请重试'
@@ -1145,11 +1235,15 @@ export function openAnnouncementViewer(options) {
     else if (when) meta.textContent = '更新于 ' + when
     meta.hidden = meta.textContent === ''
 
-    const body = el('div', 'web-announcement-viewer-body')
+    const body = el('div', 'web-announcement-viewer-body md')
     body.tabIndex = 0
     body.setAttribute('role', 'article')
     body.setAttribute('aria-label', '群公告内容')
-    body.textContent = typeof opts.text === 'string' ? opts.text : ''
+    /* Announcements are Markdown whether typed or loaded from a .md file.
+       renderMarkdown disables raw HTML and reuses the renderer's safe link,
+       code-block, table and math rules, so headings/lists/emphasis appear
+       formatted as soon as the dialog opens. */
+    body.innerHTML = renderMarkdown(typeof opts.text === 'string' ? opts.text : '').html
 
     const actions = el('div', 'web-gate-actions')
     const addAction = (label, className, value, id) => {

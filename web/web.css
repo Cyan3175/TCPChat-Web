@@ -3197,7 +3197,7 @@ body[data-web="on"] .avatar-setting-copy .caption {
   overflow: hidden;
 }
 
-.web-announcement-viewer h1 {
+.web-announcement-viewer > h1 {
   font-size: 18px;
 }
 
@@ -3220,15 +3220,48 @@ body[data-web="on"] .avatar-setting-copy .caption {
   border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
   border-radius: var(--dsw-radius-md, 12px);
   background: var(--dsw-alias-bg-module-platform, #fff);
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-size: 14px;
   line-height: 1.75;
   user-select: text;
 }
 
+.web-announcement-viewer-body > :first-child {
+  margin-top: 0;
+}
+
+.web-announcement-viewer-body > :last-child {
+  margin-bottom: 0;
+}
+
 .web-announcement-viewer .web-gate-actions {
   flex-wrap: wrap;
+}
+
+/* The .md upload control sits above the editable source. The status line reports
+   the loaded file or why it was refused, without replacing the save flow. */
+.web-announcement-upload {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.web-announcement-upload-btn {
+  flex: none;
+}
+
+.web-announcement-upload-status {
+  flex: 1 1 100%;
+  min-width: 0;
+  color: var(--dsw-alias-label-caption, #888);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.web-announcement-upload-status.is-error {
+  color: var(--dsw-alias-state-error-primary);
 }
 
 @media (max-width: 720px) {
