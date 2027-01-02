@@ -303,6 +303,16 @@ function updateMention() {
   // The query is the run of name characters after the @ up to the caret.
   const after = before.slice(at + 1)
   const query = /^[\p{L}\p{N}_]*/u.exec(after)[0]
+  /* A mention token ends at the first character that cannot be part of a
+     name. When a space, punctuation or newline sits between the @ and the
+     caret, this @ belongs to a finished mention (usually one the picker just
+     inserted as "@name ") — not to an open query. Without this check, typing
+     anything after a completed mention found that old @ again and re-opened
+     the picker filtered to the mention's name. */
+  if (query.length !== after.length) {
+    closeMention()
+    return
+  }
   void openMention(query)
 }
 
